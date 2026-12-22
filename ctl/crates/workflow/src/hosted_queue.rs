@@ -3,8 +3,9 @@
 //!
 //! A candidate is trunk plus the tickets ahead plus the ticket. It is stored as a batch record named
 //! `queue-<ticket>`, so the run is the existing `forgectl run-ci queue-<ticket> --batch` and the landing is the
-//! existing `merge-feature --batch`. This module composes and refuses. It never writes a pass of its own:
-//! [`adopt_tip_verdict`] copies one from flowd's run ledger or refuses.
+//! existing `merge-feature --batch`. This module composes and refuses. It never writes a verdict of its own:
+//! [`adopt_tip_verdict`] and [`adopt_ledger_red`] copy one from flowd's run ledger, and [`adopt_attempt`] and
+//! [`adopt_attempt_red`] take one from a protected attempt that `forge_core::attempt_proof` checked.
 //!
 //! Who merges the tickets is a [`CandidateComposer`]. [`PlainGit`] is `git merge-tree`. [`SharpProgram`] runs
 //! `sharp`. The queue checks what a composer hands back ([`check_report`]) and trusts none.
@@ -15,11 +16,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use forge_core::attempt_proof::{is_red, AttemptProof, AttemptRed};
 use forge_core::batches::{batch_branch, BatchEvidence, BatchMember, BatchRecord, BatchState};
 use forge_core::batches::{FLOWD_SOURCE, PLAIN_GIT};
+use forge_core::bound::wire::LedgerVerdictLine;
 use forge_core::hosted_plan::{HostedPlanError, HostedState};
 use forge_core::lanes::{split_failed_batch, Fault, SplitOutcome, Verdict};
-use forge_core::{hosted_plan, Database, ParkedTicket, QueueEntry, TermAnswer};
+use forge_core::{hosted_plan, Database, FailedRun, ParkedTicket, QueueEntry, TermAnswer};
 
 mod sharp_program;
 pub use sharp_program::SharpProgram;
@@ -375,7 +378,23 @@ pub fn enter(db: &mut Database, ticket: &str, head: &str, by: &str, now: u64) ->
         );
     }
     if let Some(parked) = db.parked.get(ticket) {
-        if parked.branch_sha == head {
+        if let Some(run) = parked
+            .failed_run
+            .as_ref()
+            .filter(|_| parked.branch_sha == head)
+        {
+            // On another trunk the same commit is another candidate, so its run may end another way.
+            let trunk = forge_git::git_head_sha(db.effective_default_branch());
+            if trunk.as_deref().is_none_or(|now| now == run.trunk_oid) {
+                return refused(
+                    "run_failed",
+                    format!(
+                        "{}. Push a commit, or take {ticket} out of the queue and enter it again to run the same commit once more",
+                        failed_text(ticket, run)
+                    ),
+                );
+            }
+        } else if parked.branch_sha == head {
             return refused(
                 "question_open",
                 format!(
@@ -428,12 +447,60 @@ pub fn park(db: &mut Database, ticket: &str, term: &str, path: &str, now: u64) -
             ticket: ticket.to_string(),
             term: term.to_string(),
             path: path.to_string(),
+            failed_run: None,
             branch: entry.branch,
             branch_sha: entry.branch_sha,
             entered_by: entry.entered_by,
             parked_at: now,
         },
     );
+    Ok(())
+}
+
+fn failed_text(ticket: &str, run: &FailedRun) -> String {
+    format!(
+        "flowd's run {} of {ticket}'s candidate {} failed: {}",
+        run.run_id, run.candidate_oid, run.detail
+    )
+}
+
+/// Take `ticket` out of the line because the run of its own candidate failed. The tickets behind it move up. `run` comes
+/// from [`adopt_ledger_red`] or [`adopt_attempt_red`]. A candidate that holds another ticket is refused: its failure
+/// names nobody until it is split.
+pub fn park_failed(
+    db: &mut Database,
+    ticket: &str,
+    run: &FailedRun,
+    dir: &Path,
+    now: u64,
+) -> Outcome<()> {
+    let name = candidate_name(ticket);
+    let alone = db.batch(&name).is_some_and(|b| {
+        b.tip_commit == run.candidate_oid && b.members.len() == 1 && b.members[0].id == ticket
+    });
+    if !alone {
+        return refused(
+            "failure_names_no_ticket",
+            format!("the failed candidate of {ticket} is not {ticket} alone"),
+        );
+    }
+    let Some(entry) = db.queue_remove(ticket) else {
+        return refused("not_in_queue", format!("{ticket} is not in the line"));
+    };
+    db.parked.insert(
+        ticket.to_string(),
+        ParkedTicket {
+            ticket: ticket.to_string(),
+            term: String::new(),
+            path: String::new(),
+            failed_run: Some(run.clone()),
+            branch: entry.branch,
+            branch_sha: entry.branch_sha,
+            entered_by: entry.entered_by,
+            parked_at: now,
+        },
+    );
+    drop_candidate(db, ticket, dir);
     Ok(())
 }
 
@@ -514,6 +581,10 @@ pub fn compose(
     let mut done = Composed::default();
     if db.queue_position(ticket).is_none() {
         return match db.parked.get(ticket) {
+            Some(ParkedTicket {
+                failed_run: Some(run),
+                ..
+            }) => refused("run_failed", failed_text(ticket, run)),
             Some(p) => refused(
                 "question_open",
                 format!("{ticket} waits for an answer on {}", p.path),
@@ -711,9 +782,133 @@ fn record_of(
 /// The plan's record is not enough: anyone who can write the plan can write a pass into it. flowd's ledger is what
 /// `merge-feature` with a push already demands.
 pub fn adopt_tip_verdict(db: &mut Database, name: &str, now: u64) -> Outcome<()> {
-    let Some(mut record) = db.batch(name).cloned() else {
-        return refused("no_candidate", format!("there is no candidate {name}"));
+    let record = recorded(db, name)?;
+    let not_green = |why: String| {
+        refused(
+            "candidate_not_green",
+            format!("{why}; run `forgectl run-ci {name} --batch`"),
+        )
     };
+    let Some(line) = ledger_line(db, &record)? else {
+        return not_green(format!(
+            "flowd ran nothing on {} under this workflow",
+            record.tip_commit
+        ));
+    };
+    if line.exit_code != Some(0) || line.stopped_by.is_some() {
+        return not_green(format!(
+            "flowd's run {} on {} did not pass",
+            line.run_id, record.tip_commit
+        ));
+    }
+    if record.is_green_under(true) {
+        return Ok(());
+    }
+    if line_is_partial(line.workflow_source.as_deref()) {
+        return not_green(format!(
+            "flowd's run {} was one part of a run, and no whole run is recorded",
+            line.run_id
+        ));
+    }
+    keep_verdict(db, record, "pass", line.run_id, now);
+    Ok(())
+}
+
+/// Take the failure of batch `name`'s tip from flowd's own run ledger, or refuse. A run that was stopped, or whose command
+/// could not run, judged nothing.
+pub fn adopt_ledger_red(db: &mut Database, name: &str, now: u64) -> Outcome<FailedRun> {
+    let record = recorded(db, name)?;
+    let line = ledger_line(db, &record)?.filter(|line| line.stopped_by.is_none());
+    let Some((line, code)) = line.and_then(|l| l.exit_code.map(|code| (l, code))) else {
+        return refused(
+            "candidate_not_red",
+            format!("flowd ended no run on {}", record.tip_commit),
+        );
+    };
+    if !is_red(code) {
+        return refused(
+            "candidate_not_red",
+            format!(
+                "flowd's run {} ended with exit code {code}, which fails no check",
+                line.run_id
+            ),
+        );
+    }
+    let run = failed_run(&record, line.run_id.clone(), format!("exit code {code}"));
+    keep_verdict(db, record, "fail", line.run_id, now);
+    Ok(run)
+}
+
+/// Keep what a protected attempt proved about batch `name`'s tip. The proof is flowd's, read by ctl itself.
+pub fn adopt_attempt(db: &mut Database, name: &str, proof: &AttemptProof, now: u64) -> Outcome<()> {
+    let record = recorded(db, name)?;
+    if proof.source_oid() != record.tip_commit {
+        return refused("candidate_not_green", "the attempt passed another commit");
+    }
+    keep_verdict(db, record, "pass", proof.execution_id().to_string(), now);
+    Ok(())
+}
+
+/// Keep that a protected attempt failed batch `name`'s tip.
+pub fn adopt_attempt_red(
+    db: &mut Database,
+    name: &str,
+    red: &AttemptRed,
+    now: u64,
+) -> Outcome<FailedRun> {
+    let record = recorded(db, name)?;
+    if red.source_oid() != record.tip_commit {
+        return refused("candidate_not_red", "the attempt failed another commit");
+    }
+    let id = red.execution_id().to_string();
+    let detail = format!(
+        "step {} ended with exit code {}",
+        red.step(),
+        red.exit_code()
+    );
+    let run = failed_run(&record, id.clone(), detail);
+    keep_verdict(db, record, "fail", id, now);
+    Ok(run)
+}
+
+fn recorded(db: &Database, name: &str) -> Outcome<BatchRecord> {
+    match db.batch(name) {
+        Some(record) => Ok(record.clone()),
+        None => refused("no_candidate", format!("there is no candidate {name}")),
+    }
+}
+
+fn failed_run(record: &BatchRecord, run_id: String, detail: String) -> FailedRun {
+    FailedRun {
+        candidate_oid: record.tip_commit.clone(),
+        trunk_oid: record.expected_trunk.clone(),
+        run_id,
+        detail,
+    }
+}
+
+fn keep_verdict(
+    db: &mut Database,
+    mut record: BatchRecord,
+    verdict: &str,
+    run_id: String,
+    now: u64,
+) {
+    record.evidence = Some(BatchEvidence {
+        verdict: verdict.into(),
+        sha: record.tip_commit.clone(),
+        tree: record.tip_tree.clone(),
+        packages: Vec::new(),
+        not_run: Vec::new(),
+        source: FLOWD_SOURCE.into(),
+        recorded_at: now,
+        run_id: Some(run_id),
+    });
+    db.put_batch(record);
+}
+
+/// The line flowd's v1 ledger holds for the record's tip under this project's workflow. `None` when it holds none.
+fn ledger_line(db: &Database, record: &BatchRecord) -> Outcome<Option<LedgerVerdictLine>> {
     let config = db.config();
     let unavailable = |why: String| {
         Err(HostedPlanError::Refused {
@@ -735,50 +930,11 @@ pub fn adopt_tip_verdict(db: &mut Database, name: &str, now: u64) -> Outcome<()>
     let caller = "forgectl hosted queue";
     let answer =
         forge_core::bound::ledger_verdict(&socket, &project, &record.tip_commit, &hash, caller);
-    let answer = match answer {
-        Ok(Some(answer)) => answer,
-        Ok(None) => return unavailable("this flowd does not know the request".into()),
-        Err(e) => return unavailable(e.to_string()),
-    };
-    let not_green = |why: String| {
-        refused(
-            "candidate_not_green",
-            format!("{why}; run `forgectl run-ci {name} --batch`"),
-        )
-    };
-    let Some(line) = answer.matched else {
-        return not_green(format!(
-            "flowd ran nothing on {} under this workflow",
-            record.tip_commit
-        ));
-    };
-    if line.exit_code != Some(0) || line.stopped_by.is_some() {
-        return not_green(format!(
-            "flowd's run {} on {} did not pass",
-            line.run_id, record.tip_commit
-        ));
+    match answer {
+        Ok(Some(answer)) => Ok(answer.matched),
+        Ok(None) => unavailable("this flowd does not know the request".into()),
+        Err(e) => unavailable(e.to_string()),
     }
-    if record.is_green_under(true) {
-        return Ok(());
-    }
-    if line_is_partial(line.workflow_source.as_deref()) {
-        return not_green(format!(
-            "flowd's run {} was one part of a run, and no whole run is recorded",
-            line.run_id
-        ));
-    }
-    record.evidence = Some(BatchEvidence {
-        verdict: "pass".into(),
-        sha: record.tip_commit.clone(),
-        tree: record.tip_tree.clone(),
-        packages: Vec::new(),
-        not_run: Vec::new(),
-        source: FLOWD_SOURCE.into(),
-        recorded_at: now,
-        run_id: Some(line.run_id),
-    });
-    db.put_batch(record);
-    Ok(())
 }
 
 /// Whether the candidate still holds what the line holds: each of its tickets is in the line, at the same commit and

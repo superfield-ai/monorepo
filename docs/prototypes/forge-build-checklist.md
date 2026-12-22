@@ -21,7 +21,8 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
 - [x] **CI runs:** start runs and list their results (`platform-forge-ci-lists`)
 - [ ] **Green results:** accept flowd's signed receipt, then land the candidate (`platform-forge-serial-queue`)
   - Left: a protected flowd to sign the receipt. Platform's side is written: it verifies the receipt, asks ctl to admit, then moves trunk.
-  - Left: one run for both checks. ctl admits a candidate on flowd's v1 ledger, and Platform needs a v2 receipt, so a candidate has to run twice.
+  - One run serves both checks when a project has `one_run` and its plan service has `--landing-workflow`. ctl then reads the attempt from flowd and verifies the receipt itself. Without both, ctl asks flowd's v1 ledger and a candidate has to run twice.
+  - A landing that was cut off between ctl's trunk and the remote's is finished with `queue.finish_landing`, also after the receipt's 24 hours. With `parks_failed_runs` a ticket whose run failed leaves the head of the line.
 - [x] **CI memory:** use the answers of Sharp and flowd about which checks a change affects (`platform-forge-ci-memory`)
   - One read shows both answers. Every check still runs. Skipping one is the open box under ctl.
 - [x] **Build storage:** call the cache's warm and free commands, then show its size (`platform-forge-build-store`)
@@ -39,7 +40,8 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
   - Left: secret files in a job and a Docker API in a job. FastEnv's PRD refuses both, so closing either needs an owner decision.
   - Left: a readiness command inside a running job. It needs a new launcher and a new host grant.
 - [ ] **A complete record** of the files each step reads (`fastenv-step-read-record`)
-  - Left: a caller. The recorder can make a complete record, and no server or forge job starts one.
+  - The build of trunk starts one, with `build_store.jobs.step_reads`, and `ci.memory` reads it.
+  - Left: a way to pin a mount that is not empty. The build of trunk reads the tenant's store and starts with a folder in its build volume, so each of its records is incomplete. A CI run of flowd's has no record.
 
 ## ctl
 
@@ -53,7 +55,7 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
 ## Melt
 
 - [ ] **The link from flow command steps to forge jobs** (`melt-flow-command-step-run-port`)
-  - Left: a host that installs it. The link is `melt/crates/melt-flow-jobs`. No program in this repository runs a flow with it, so a `run` step is still refused.
+  - Left: a host that installs it. The link is `melt/crates/melt-flow-jobs`. No program in this repository runs a flow with it, so a `run` step is still refused. Its job names now have the form FastEnv's operator socket admits.
 
 ## Sharp
 

@@ -126,7 +126,8 @@ pub fn plan(
 }
 
 /// The files one step of a job read, for CI memory of a check that is not a Rust test. `Ok` only with a
-/// complete record. Always refused: the runtime keeps no record. [`StepReadRecords`] reads the kept ones, and
+/// complete record. Always refused: the runtime keeps no record of its own. A caller that started a record and kept it
+/// asks [`StepReadRecords`] instead, and
 /// [`StepReadRecords::same_inputs`] is the question a consumer must ask: the paths alone are not enough, because a step
 /// also sees names and sizes.
 pub fn complete_step_reads(

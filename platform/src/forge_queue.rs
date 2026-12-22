@@ -5,10 +5,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use superfield_platform::forge::config::ForgeConfig;
 use superfield_platform::forge::members::{queue_run_key, require_queue_run_billing};
 use superfield_platform::forge::queue::{filing_for, MergeQueue, QueuedCandidate};
-use superfield_platform::forge::ForgeError;
+use superfield_platform::forge::{ForgeError, ProjectRef};
 use uuid::Uuid;
 
 use crate::forge_worker::configured_project;
@@ -20,6 +22,8 @@ const EVERY: Duration = Duration::from_secs(30);
 const MAX_PASSED: usize = 20;
 /// The `operation` of a queue's run. An agent's run names its own.
 const OPERATION: &str = "queue-candidate";
+/// The artifact in which ctl's flowd adapter leaves flowd's own state of an attempt.
+const ATTEMPT: &str = "attempt.json";
 
 // Plan: platform-forge-serial-queue and platform-forge-queue-actor-and-billing (forge plan §4.3 "What starts a run",
 //       §4.5 "Order of work", §4.9 steps 6 and 7)
@@ -29,8 +33,12 @@ const OPERATION: &str = "queue-candidate";
 //           entering agent, so quota, price, balance and receipt rules are the ones every request has, and its audit row
 //           names `system:forge-queue`. One candidate and one workflow have one idempotency key, so a repeated look files
 //           and bills nothing twice. Only the head of the line is tested: the queue is serial first.
+//           A head whose run failed leaves the line when the project has `parks_failed_runs`: Platform only says which run
+//           it means, and ctl asks flowd whether a check failed. A run that never judged the commit parks nobody.
 // Status: implemented, compile only, untested. Off until a project's configuration has `runs_queue`. It lands nothing:
-//         an agent asks for that with `queue.land`. A red head waits until its agent leaves the line or pushes again.
+//         an agent asks for that with `queue.land`. Without `parks_failed_runs` a red head waits until its agent leaves
+//         the line or pushes again. The head's candidate holds one ticket, so its failure never needs a split. No split
+//         is started for a longer candidate: `forgectl queue-split` does that by hand.
 /// Look at every configured line now and after each interval, for as long as the worker lives. It does nothing when no
 /// project has `runs_queue`.
 pub fn spawn(pool: melt_pg::Pool, forge: Arc<ForgeConfig>, admitter: Admitter) {
@@ -115,6 +123,23 @@ fn step(
         };
         submission.check()?;
         return match admit(admitter, pool, submission, Some(&run)) {
+            Ok((_, doc)) if doc["status"] == "failed" && forge.parks_failed_runs(&project) => {
+                let request = doc["request_id"].as_str().unwrap_or("");
+                let Some(attempt) =
+                    failed_attempt(pool, admitter, &project, &candidate.candidate_oid, request)?
+                else {
+                    return Ok(());
+                };
+                plan.park_failed_run(
+                    &project,
+                    &head.ticket,
+                    &candidate.candidate_oid,
+                    Some(&attempt),
+                )
+                .map_err(said)?;
+                // The next ticket is the head now.
+                continue;
+            }
             Ok(_) => Ok(()),
             // A 402 body holds the tenant's payment link, so only the refusal's name is logged. A candidate that is not on
             // the remote is `commit_not_on_superfield_remote`: `forgectl-hosted-plan --remote` publishes it.
@@ -126,6 +151,61 @@ fn step(
         };
     }
     Ok(())
+}
+
+/// flowd's attempt of the failed request `request`, from the `attempt.json` its report left. `None` while another run of the
+/// same commit is waiting, running or green: that one may still land the candidate. An error when the report left no
+/// attempt, because then nobody can ask flowd what happened.
+fn failed_attempt(
+    pool: &melt_pg::Pool,
+    admitter: &Admitter,
+    project: &ProjectRef,
+    commit: &str,
+    request: &str,
+) -> Result<Option<String>, String> {
+    let tenant = project.tenant.to_string();
+    let id = project.project.to_string();
+    let mut c = pool
+        .get(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let other = c
+        .query(
+            "select 1 from service_requests
+             where tenant_id = $1::uuid and project_id = $2::uuid and kind = 'ci' and commit_sha = $3
+               and request_id <> $4::uuid and status not in ('failed', 'expired', 'canceled') limit 1",
+            &[Some(&tenant), Some(&id), Some(commit), Some(request)],
+        )
+        .map_err(|e| e.to_string())?;
+    if !other.rows.is_empty() {
+        return Ok(None);
+    }
+    let kept = c
+        .query(
+            "select sha256, incarnation from service_request_artifacts
+             where request_id = $1::uuid and name = $2 and deleted_at is null",
+            &[Some(request), Some(ATTEMPT)],
+        )
+        .map_err(|e| e.to_string())?;
+    drop(c);
+    let none = || format!("the failed run {request} left no attempt of flowd's to ask about");
+    let row = kept.rows.first().ok_or_else(none)?;
+    let (Some(sha256), Some(incarnation)) = (&row[0], &row[1]) else {
+        return Err(none());
+    };
+    let path = admitter
+        .root
+        .join("artifacts")
+        .join(&tenant)
+        .join(request)
+        .join(incarnation)
+        .join(ATTEMPT);
+    let bytes = std::fs::read(&path).map_err(|_| none())?;
+    if hex::encode(Sha256::digest(&bytes)) != sha256.to_ascii_lowercase() {
+        return Err(none());
+    }
+    let state: Value = serde_json::from_slice(&bytes).map_err(|_| none())?;
+    let attempt = state["execution_id"].as_str().ok_or_else(none)?;
+    Ok(Some(attempt.to_string()))
 }
 
 /// The candidate of the head holds the head's ticket and no other, so its one run names one agent.

@@ -17,12 +17,12 @@ use forge_flowd_protocol::forge_host::{
     check_registration, RegisteredWorkflow, ResolvedWorkflow, ReusePredictions,
     WorkflowRegistration,
 };
-use forge_flowd_protocol::GateFlowPin;
+use forge_flowd_protocol::{GateFlowPin, OperationId};
 use serde::{Deserialize, Serialize};
 
 use crate::evidence_reuse::digest_lines;
 use crate::plan::schema::validate_entity_id;
-use crate::{Database, Feature, FeatureStatus};
+use crate::{Database, FailedRun, Feature, FeatureStatus};
 
 /// The name of the contract. A consumer that keeps its own copy of the shapes pins this string.
 pub const HOSTED_PLAN_SCHEMA: &str = "forgectl.hosted-plan.v0";
@@ -345,7 +345,28 @@ pub enum HostedPlanCall {
     AdmitCandidate {
         ticket: String,
         candidate_oid: String,
+        /// The flowd attempt that passed it, by its id. It says where to look and proves nothing: ctl reads that attempt
+        /// from flowd and checks its receipt. A program with no landing workflow ignores it and asks flowd's run ledger.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
         member: String,
+    },
+    /// Whether this plan's trunk already took the candidate on a pass of flowd's. It moves no trunk. A hosted service asks
+    /// it before it finishes a landing that was cut off between the two trunks. The age of the pass does not matter here.
+    ConfirmLanding {
+        ticket: String,
+        candidate_oid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
+        member: String,
+    },
+    /// The run of the ticket's candidate failed, so take the ticket out of the line. flowd has to say so itself. The
+    /// tickets behind it continue, and nothing lands.
+    ParkFailedRun {
+        ticket: String,
+        candidate_oid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
     },
     ReadQuestion {
         ticket: String,
@@ -643,8 +664,11 @@ pub enum HostedPlanReply {
         parked: Vec<String>,
         moved: Vec<String>,
     },
+    /// `failed_run` is there when a failed run took the ticket out of the line. It is no question.
     Question {
         question: Option<HostedQuestion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_run: Option<FailedRun>,
     },
     Landed {
         trunk_oid: String,
@@ -699,6 +723,20 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
         }
         Ok(())
     };
+    let candidate_at = |ticket: &str, oid: &str, execution: Option<&str>| {
+        id("ticket", ticket)?;
+        if !is_hex(oid, 40) {
+            return Err(HostedPlanError::Invalid(
+                "candidate_oid is not a 40-hex commit id".into(),
+            ));
+        }
+        if execution.is_some_and(|e| e.parse::<OperationId>().is_err()) {
+            return Err(HostedPlanError::Invalid(
+                "execution_id is not an attempt's id".into(),
+            ));
+        }
+        Ok(())
+    };
     match &request.call {
         HostedPlanCall::ListTickets {}
         | HostedPlanCall::ReadQueue {}
@@ -743,14 +781,23 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
         HostedPlanCall::AdmitCandidate {
             ticket,
             candidate_oid,
+            execution_id,
+            member,
+        }
+        | HostedPlanCall::ConfirmLanding {
+            ticket,
+            candidate_oid,
+            execution_id,
             member,
         } => {
-            id("ticket", ticket)?;
-            if !is_hex(candidate_oid, 40) {
-                return invalid("candidate_oid is not a 40-hex commit id".into());
-            }
+            candidate_at(ticket, candidate_oid, execution_id.as_deref())?;
             named("member", member)
         }
+        HostedPlanCall::ParkFailedRun {
+            ticket,
+            candidate_oid,
+            execution_id,
+        } => candidate_at(ticket, candidate_oid, execution_id.as_deref()),
         HostedPlanCall::OpenTicket {
             ticket,
             branch,
@@ -973,12 +1020,16 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
         }
         HostedPlanCall::ReadQuestion { ticket } => {
             find(db, ticket)?;
+            let parked = db.parked.get(ticket);
             Ok(HostedPlanReply::Question {
-                question: db.parked.get(ticket).map(|p| HostedQuestion {
-                    ticket: p.ticket.clone(),
-                    term: p.term.clone(),
-                    path: p.path.clone(),
-                }),
+                question: parked
+                    .filter(|p| p.failed_run.is_none())
+                    .map(|p| HostedQuestion {
+                        ticket: p.ticket.clone(),
+                        term: p.term.clone(),
+                        path: p.path.clone(),
+                    }),
+                failed_run: parked.and_then(|p| p.failed_run.clone()),
             })
         }
         _ => Err(HostedPlanError::Invalid("the call is not a read".into())),
@@ -1011,8 +1062,10 @@ pub fn require_shared_records(db: &Database) -> Result<(), HostedPlanUnsupported
 // Intent: the forge ships a plain serial queue first, because the measured evidence says it removes the
 //         largest cost. Batch size, longest wait and split budget arrive later, per project.
 // Approach: a candidate is trunk plus the tickets ahead plus the ticket. `forge_workflow::hosted_queue` composes it
-//           through a trait, stores it as a batch record and lands it through the batch path. Only flowd's run
-//           ledger makes one green.
+//           through a trait, stores it as a batch record and lands it through the batch path. Only flowd makes one green:
+//           by its run ledger, or by a protected attempt that ctl reads and verifies itself (`crate::attempt_proof`). A
+//           failed run parks its ticket when the hosted service asks for it. The head of a serial line is a candidate of
+//           one ticket, so its failure needs no split: `lanes::split_failed_batch` names it at once and runs nothing.
 // Status: implemented for `Serial`, compile only, untested. `Batched` refuses. The split budget is set per project by
 //         `set-queue-policy`, and `forgectl queue-split` reads it.
 /// A project's queue policy.

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use melt_runtime::forge_jobs::StepReadRecords;
 use serde::Deserialize;
 use sharp::forge as sharp_forge;
 use sharp_forge::{ChangedKind, Equivalence, SourceLanguage};
@@ -16,8 +17,9 @@ use super::{Component, ForgeError, ProjectRef, Unsupported};
 //           which files differ by meaning (`sharp::forge::equal_by_meaning`, for compiled Rust tests only), and
 //           which of them the check could see. The forecast is computed from the same commits, and it is never sent to flowd as a claim.
 // Status: implemented, compile only, untested. `src/forge_worker.rs` serves `change_effect`, `reached_tests` and flowd's
-//         shadow predictions as `ci.memory`. `forecast` and `plan_check` have no caller but `flow::walk`, because no
-//         reply says whether a step is a `cargo test`. `plan_check` always answers `Rerun`: `ProtectedReuse` has no
+//         shadow predictions as `ci.memory`. It also serves `forecast` for the build of trunk, from the read record of
+//         `trunk_build`, when the operator turned that on. No other check has a record or a forecast, because no reply
+//         says whether a step is a `cargo test`. `plan_check` has no caller but `flow::walk`. `plan_check` always answers `Rerun`: `ProtectedReuse` has no
 //         value, because no reuse receipt exists. Nothing here reaches a run, so every check still runs.
 /// What kind of check a workflow step is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,8 @@ pub struct ChangeEffect {
     pub changed: Vec<String>,
     /// Paths a check may see as new, gone or renamed. A record of opened files says nothing about them.
     pub came_or_went: Vec<String>,
+    /// Files whose length differs, or could not be compared. A check sees a length without opening the file.
+    pub resized: Vec<String>,
 }
 
 /// Read a change. Nothing is compiled and nothing runs.
@@ -114,6 +118,10 @@ pub fn change_effect(range: &ChangeRange) -> Result<ChangeEffect, ForgeError> {
         }
         if source.kind != ChangedKind::Modified {
             out.came_or_went.push(source.path.clone());
+        } else if !matches!((&source.old, &source.new), (Some(a), Some(b)) if a.len() == b.len() && a != b)
+        {
+            // Equal texts are a change of the file's mode.
+            out.resized.push(source.path.clone());
         }
     }
     Ok(out)
@@ -159,8 +167,13 @@ pub fn reached_tests(range: &ChangeRange) -> Result<Reached, ForgeError> {
     })
 }
 
-/// Forecast one check over one range.
-pub fn forecast(check: &Check, range: &ChangeRange) -> Result<Forecast, ForgeError> {
+/// Forecast one check over one range. `records` are the kept read records of the runs `check` may name. Without them no
+/// command is ever known to miss a change.
+pub fn forecast(
+    check: &Check,
+    range: &ChangeRange,
+    records: Option<&StepReadRecords>,
+) -> Result<Forecast, ForgeError> {
     let effect = change_effect(range)?;
     let mut out = Forecast::default();
     match check.kind {
@@ -197,7 +210,13 @@ pub fn forecast(check: &Check, range: &ChangeRange) -> Result<Forecast, ForgeErr
                 .may_reach
                 .push("the check has no earlier run".to_string()),
             Some(incarnation) => {
-                match melt_runtime::forge_jobs::complete_step_reads(incarnation, &check.step_id) {
+                let reads = match records {
+                    Some(kept) => kept.complete(incarnation, &check.step_id),
+                    None => {
+                        melt_runtime::forge_jobs::complete_step_reads(incarnation, &check.step_id)
+                    }
+                };
+                match reads {
                     Ok(reads) => {
                         for path in &out.changed {
                             if reads.contains(path) {
@@ -208,6 +227,15 @@ pub fn forecast(check: &Check, range: &ChangeRange) -> Result<Forecast, ForgeErr
                         for path in &effect.came_or_went {
                             out.may_reach
                                 .push(format!("added, removed or renamed: {path}"));
+                        }
+                        for path in &effect.resized {
+                            out.may_reach
+                                .push(format!("its size or mode changed: {path}"));
+                        }
+                        // Two commits never have the same Git folder, and no diff of their trees shows that.
+                        if reads.iter().any(|p| p == ".git" || p.starts_with(".git/")) {
+                            out.may_reach
+                                .push("the step read the Git folder".to_string());
                         }
                     }
                     Err(r) => out.may_reach.push(format!("{}: {}", r.code, r.message)),
@@ -301,6 +329,7 @@ pub fn plan_check(check: &Check, range: &ChangeRange) -> CheckPlan {
             Component::Ctl,
             "flowd-reuse-receipt",
         ),
-        forecast: forecast(check, range),
+        // `flow::walk` has no kept record. The worker asks `forecast` itself, with the ones it has.
+        forecast: forecast(check, range, None),
     }
 }

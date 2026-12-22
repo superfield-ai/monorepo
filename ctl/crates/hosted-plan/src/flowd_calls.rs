@@ -1,4 +1,5 @@
-//! The calls flowd answers: a project's workflow versions, and what flowd predicted about reuse.
+//! The calls flowd answers: a project's workflow versions, what flowd predicted about reuse, and the attempt that
+//! tested a candidate.
 
 // Plan: flowd-workflow-registration-by-call and flowd-reuse-receipt (forge plan §4.2, §4.6, §5 ctl)
 // Intent: Platform links no ctl crate and speaks no gRPC, so it asks the hosted plan program for flowd's calls.
@@ -7,17 +8,36 @@
 //           This side holds no policy and keeps no answer.
 // Status: implemented, compile only, untested. Off without `forgectl-hosted-plan --flowd`. flowd refuses too, until
 //         its `policy.yaml` has a `workflow_registration` or a `check_reuse` entry for the project.
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 
+use forge_core::attempt_proof::{self, AttemptSaid};
 use forge_core::hosted_plan::{
     HostedPlanCall, HostedPlanError, HostedPlanReply, HostedPlanUnsupported,
 };
 use forge_flowd_client::{ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient};
-use forge_flowd_protocol::{BearerToken, Endpoint, ProtocolError};
+use forge_flowd_protocol::{
+    BearerToken, Endpoint, GateFlowPin, OperationId, ProtocolError, TrustedExecutor,
+};
 
 /// Where flowd is, and what this program shows it.
 pub struct FlowdCalls {
     config: FlowdClientConfig,
+    credential: PathBuf,
+    landing: Option<LandingRuns>,
+}
+
+// Plan: ctl-serial-queue-for-hosted-plan (forge plan §4.5, §4.9 step 7; `forge_core::attempt_proof`)
+// Intent: the attempt that made a candidate green for the hosted service is the one that admits it here.
+// Approach: the operator names, on this side, the workflow trunk needs and the receipt keys to trust. The hosted service
+//           may only say which attempt to read. flowd shows an attempt to the session that began it and to no other, so
+//           the operator also gives this program that session's credential: the one of `flowd_platform_executor`.
+// Status: implemented, compile only, untested. Off without `--landing-workflow`. A session that may read a project's
+//         attempts and begin none would be the smaller right, and flowd has no such session.
+struct LandingRuns {
+    /// The version's name, `sha256:` and 64 hex characters.
+    workflow: String,
+    keys: Vec<TrustedExecutor>,
     credential: PathBuf,
 }
 
@@ -54,19 +74,82 @@ impl FlowdCalls {
         // Before the program moves into the checkout.
         let credential = std::path::absolute(credential)
             .map_err(|e| format!("--flowd-credential {credential}: {e}"))?;
-        let calls = FlowdCalls { config, credential };
-        calls.token()?;
-        Ok(calls)
+        token_in(&credential)?;
+        Ok(FlowdCalls {
+            config,
+            credential,
+            landing: None,
+        })
     }
 
-    fn token(&self) -> Result<BearerToken, String> {
-        let named =
-            |why: String| format!("--flowd-credential {}: {why}", self.credential.display());
-        let text = std::fs::read_to_string(&self.credential).map_err(|e| named(e.to_string()))?;
-        match text.trim() {
-            "" => Err(named("the file is empty".into())),
-            token => Ok(BearerToken::new(token)),
+    /// Admit a candidate on a protected attempt of `workflow`, too. `keys` are the receipt keys, as
+    /// `<key_id>:<64 hex>` with commas. `credential` holds the token of the session that begins those attempts. Without
+    /// it this program's own is used.
+    pub fn with_landing_runs(
+        mut self,
+        workflow: &str,
+        keys: &str,
+        credential: Option<&str>,
+    ) -> Result<FlowdCalls, String> {
+        if !GateFlowPin::digest_is_sha256(workflow) {
+            return Err(format!(
+                "--landing-workflow {workflow} is not `sha256:` and 64 lowercase hex"
+            ));
         }
+        let keys = attempt_proof::parse_keys(keys)
+            .map_err(|why| format!("--landing-receipt-keys: {why}"))?;
+        let credential = match credential {
+            None => self.credential.clone(),
+            Some(file) => std::path::absolute(file)
+                .map_err(|e| format!("--flowd-runs-credential {file}: {e}"))?,
+        };
+        token_in(&credential)?;
+        self.landing = Some(LandingRuns {
+            workflow: workflow.to_string(),
+            keys,
+            credential,
+        });
+        Ok(self)
+    }
+
+    /// The keys a landing attempt's receipt may be signed with. `None` when a candidate is admitted by the run ledger
+    /// alone.
+    pub(crate) fn landing_keys(&self) -> Option<&[TrustedExecutor]> {
+        self.landing.as_ref().map(|landing| landing.keys.as_slice())
+    }
+
+    /// What flowd says of the attempt `execution` and of the landing workflow at `source_oid`. Nothing is judged here.
+    pub(crate) fn attempt(
+        &self,
+        project: &str,
+        source_oid: &str,
+        execution: OperationId,
+    ) -> Result<AttemptSaid, HostedPlanError> {
+        let landing = self
+            .landing
+            .as_ref()
+            .ok_or(HostedPlanUnsupported::FlowdNotConfigured)?;
+        on_this_thread(async {
+            let own = self.connect(&self.credential).await?;
+            let server = own.get_server_info().await.map_err(refusal)?;
+            let asked = own.resolve_workflow(project, &landing.workflow, source_oid);
+            let resolved = asked.await.map_err(refusal)?;
+            let runs = self.connect(&landing.credential).await?;
+            let state = runs.get_execution(execution).await.map_err(refusal)?;
+            Ok(AttemptSaid {
+                server,
+                resolved,
+                state,
+            })
+        })
+    }
+
+    async fn connect(&self, credential: &Path) -> Result<GrpcFlowdClient, HostedPlanError> {
+        let mut config = self.config.clone();
+        config.bearer_token = Some(token_in(credential).map_err(unsent)?);
+        GrpcFlowdClient::connect(&config)
+            .await
+            .map_err(|e| unsent(format!("flowd at {}: {e}", config.endpoint.address)))
     }
 
     /// Ask flowd. The caller is on a thread that may block.
@@ -75,24 +158,40 @@ impl FlowdCalls {
         project: &str,
         call: &HostedPlanCall,
     ) -> Result<HostedPlanReply, HostedPlanError> {
-        let unsent = |detail: String| HostedPlanError::Refused {
-            code: "flowd_unreachable",
-            detail,
-            retryable: true,
-        };
-        let mut config = self.config.clone();
-        config.bearer_token = Some(self.token().map_err(unsent)?);
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| unsent(format!("tokio runtime: {e}")))?
-            .block_on(async {
-                let client = GrpcFlowdClient::connect(&config)
-                    .await
-                    .map_err(|e| unsent(format!("flowd at {}: {e}", config.endpoint.address)))?;
-                ask(&client, project, call).await
-            })
+        on_this_thread(async {
+            let client = self.connect(&self.credential).await?;
+            ask(&client, project, call).await
+        })
     }
+}
+
+/// The session token in `file`.
+fn token_in(file: &Path) -> Result<BearerToken, String> {
+    let named = |why: String| format!("the flowd credential {}: {why}", file.display());
+    let text = std::fs::read_to_string(file).map_err(|e| named(e.to_string()))?;
+    match text.trim() {
+        "" => Err(named("the file is empty".into())),
+        token => Ok(BearerToken::new(token)),
+    }
+}
+
+/// Nothing reached flowd, or nothing came back from a call that only reads.
+fn unsent(detail: String) -> HostedPlanError {
+    HostedPlanError::Refused {
+        code: "flowd_unreachable",
+        detail,
+        retryable: true,
+    }
+}
+
+fn on_this_thread<T>(
+    work: impl Future<Output = Result<T, HostedPlanError>>,
+) -> Result<T, HostedPlanError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| unsent(format!("tokio runtime: {e}")))?
+        .block_on(work)
 }
 
 async fn ask(

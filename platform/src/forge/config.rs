@@ -41,8 +41,11 @@
 //!       "project": "3f0c2b1e-8a43-4f6e-9f57-0c6b7f1f2a10",
 //!       "repository": "app",
 //!       "plan": "http://127.0.0.1:7071",
+//!       "plan_credential_file": "/srv/platform-secrets/app-plan",
 //!       "landing_workflow": "sha256:<the version whose green lands a candidate>",
+//!       "one_run": true,
 //!       "runs_queue": true,
+//!       "parks_failed_runs": true,
 //!       "readers": ["<the pairing address of a paired browser>"],
 //!       "fills_build_store": true
 //!     }
@@ -50,8 +53,18 @@
 //! }
 //! ```
 //!
+//! `plan_credential_file` names a file with the secret that `forgectl-hosted-plan --credential-file` wants. Without it
+//! Platform shows none, and the program has to be started without one too.
+//!
 //! `runs_queue` lets the worker compose the ticket at the head of the line and file its CI run, which the ticket's tenant
 //! pays for. Without it nothing happens to a line but what an agent asks.
+//!
+//! `one_run` tells the plan service which flowd attempt made a candidate green, so that the service can check that very
+//! attempt and the candidate need not run a second time for it. The service has to be started with `--landing-workflow`
+//! and has to know the field. Without it the service asks flowd's run ledger, as before.
+//!
+//! `parks_failed_runs` needs `runs_queue`. A ticket at the head whose run failed then leaves the line, when flowd itself
+//! tells the plan service that a check failed. Without it such a ticket keeps the head until its agent acts.
 //!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
@@ -63,6 +76,11 @@
 //! `job_prefix` is exactly the `job_prefix` of the principal's controller record in FastEnv, at most 28 characters: a job
 //! name is that prefix and a UUID. `volume_prefix` starts with one of that record's `volume_prefixes`.
 //! `profile` is `native-worker` and `env` is empty when the file does not say.
+//!
+//! `build_store.jobs.step_reads` is optional: `{ "dir": "/abs/folder", "declared_deterministic": false }`. With it the
+//! worker records which files of the checkout each build of trunk reads, and `ci.memory` forecasts from the newest
+//! record. The forecast lets nothing skip. `declared_deterministic` is a person's word that the build needs no clock and
+//! no random number.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -75,11 +93,11 @@ use uuid::Uuid;
 use super::build_store::StoreSettings;
 use super::members::{BrowserRole, ReaderGrant};
 use super::plan_client::HostedPlanClient;
-use super::trunk_build::TrunkJobs;
+use super::trunk_build::{StepReadSettings, TrunkJobs};
 use super::workflows::WorkflowDigest;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
-/// The setting. It names a file and holds no secret.
+/// The setting. It names a file, and that file holds no secret. It may name files that do.
 pub const CONFIG_ENV: &str = "PLATFORM_FORGE_CONFIG";
 /// The settings the API hands its worker for the forge.
 pub const WORKER_ENV: &[&str] = &[CONFIG_ENV];
@@ -100,8 +118,8 @@ const ADDRESS_LEN: usize = 43;
 //       platform-forge-project-reader-role for the grants
 // Intent: an operator turns the forge on for one host, says which plan service holds each project's plan, and names
 //         the browsers that may read a project. Without the file nothing changes.
-// Approach: one file, checked whole. ctl's adapter serves one project per program and takes no credential, so each
-//           project names its own loopback address and Platform only reaches it. Reader grants are listed here and
+// Approach: one file, checked whole. ctl's adapter serves one project per program, so each project names its own loopback
+//           address, and the file with that program's secret when it wants one. Reader grants are listed here and
 //           not in a table, because the forge may not change the schema while it is off. A later feature that needs
 //           a setting adds a field with a default to `File` or `FileProject`.
 // Status: implemented, compile only, untested. A grant is live only while the browser is still paired, which
@@ -166,6 +184,17 @@ struct FileTrunkJobs {
     store_volume: FileVolume,
     build_volume: FileVolume,
     source_volume: FileVolume,
+    #[serde(default)]
+    step_reads: Option<FileStepReads>,
+}
+
+/// A record of the files each trunk build reads.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileStepReads {
+    dir: PathBuf,
+    #[serde(default)]
+    declared_deterministic: bool,
 }
 
 fn native_worker() -> String {
@@ -212,6 +241,10 @@ impl FileTrunkJobs {
             store: self.store_volume.into(),
             build: self.build_volume.into(),
             source: self.source_volume.into(),
+            step_reads: self.step_reads.map(|r| StepReadSettings {
+                dir: r.dir,
+                declared_deterministic: r.declared_deterministic,
+            }),
         };
         jobs.check()
             .map_err(|why| format!("build_store.jobs: {why}"))?;
@@ -267,6 +300,9 @@ struct FileProject {
     /// The loopback address of the project's `forgectl-hosted-plan`.
     #[serde(default)]
     plan: Option<String>,
+    /// An absolute path. The file holds the secret that program wants.
+    #[serde(default)]
+    plan_credential_file: Option<PathBuf>,
     /// The registered workflow whose green lands a candidate. An agent may register any workflow, so the operator
     /// names the one trunk needs. Without it nothing lands.
     #[serde(default)]
@@ -274,6 +310,12 @@ struct FileProject {
     /// Whether the worker composes and tests the head of the project's line (`src/forge_queue.rs`).
     #[serde(default)]
     runs_queue: bool,
+    /// Whether a call about a run names flowd's attempt, so that one run serves both checks.
+    #[serde(default)]
+    one_run: bool,
+    /// Whether a failed run takes its ticket out of the line.
+    #[serde(default)]
+    parks_failed_runs: bool,
     /// The pairing addresses of the browsers that may read the project.
     #[serde(default)]
     readers: Vec<String>,
@@ -289,6 +331,7 @@ struct ProjectConfig {
     plan: Option<HostedPlanClient>,
     landing_workflow: Option<WorkflowDigest>,
     runs_queue: bool,
+    parks_failed_runs: bool,
     readers: Vec<String>,
     fills_build_store: bool,
 }
@@ -342,6 +385,13 @@ impl ForgeConfig {
             if entry.repository.is_empty() {
                 return Err(format!("project {id} names no repository"));
             }
+            if let Some(file) = &entry.plan_credential_file {
+                if entry.plan.is_none() || !file.is_absolute() {
+                    return Err(format!(
+                        "project {id}: plan_credential_file needs a plan and an absolute path"
+                    ));
+                }
+            }
             let plan = match &entry.plan {
                 None => None,
                 Some(base) => {
@@ -350,8 +400,13 @@ impl ForgeConfig {
                         return Err(format!("projects {other} and {id} name one plan service"));
                     }
                     Some(
-                        HostedPlanClient::new(base, Duration::from_secs(secs))
-                            .map_err(|e| format!("project {id}: {e}"))?,
+                        HostedPlanClient::new(
+                            base,
+                            Duration::from_secs(secs),
+                            entry.plan_credential_file.clone(),
+                        )
+                        .map_err(|e| format!("project {id}: {e}"))?
+                        .naming_attempts(entry.one_run),
                     )
                 }
             };
@@ -376,6 +431,16 @@ impl ForgeConfig {
                     "project {id} runs its queue, so it needs a plan and a landing_workflow"
                 ));
             }
+            if entry.one_run && (plan.is_none() || landing_workflow.is_none()) {
+                return Err(format!(
+                    "project {id} has one_run, so it needs a plan and a landing_workflow"
+                ));
+            }
+            if entry.parks_failed_runs && !entry.runs_queue {
+                return Err(format!(
+                    "project {id} parks failed runs, so it needs runs_queue"
+                ));
+            }
             if entry.fills_build_store && (build_store.is_none() || plan.is_none()) {
                 // The plan service names the open tickets, and without them nothing may be freed.
                 return Err(format!(
@@ -387,6 +452,7 @@ impl ForgeConfig {
                 plan,
                 landing_workflow,
                 runs_queue: entry.runs_queue,
+                parks_failed_runs: entry.parks_failed_runs,
                 readers: entry.readers,
                 fills_build_store: entry.fills_build_store,
             };
@@ -423,12 +489,33 @@ impl ForgeConfig {
             .map(|(id, _)| *id)
     }
 
+    /// Whether a failed run takes its ticket out of this project's line.
+    pub fn parks_failed_runs(&self, project: &ProjectRef) -> bool {
+        self.projects
+            .get(&project.project)
+            .is_some_and(|p| p.parks_failed_runs)
+    }
+
     /// The projects whose trunk fills their tenant's build store.
     pub fn build_store_projects(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.projects
             .iter()
             .filter(|(_, p)| p.fills_build_store)
             .map(|(id, _)| *id)
+    }
+
+    /// Where the read records of this project's trunk builds are kept. `None` when it has no such builds, or none is
+    /// recorded.
+    pub fn trunk_build_reads(&self, project: &ProjectRef) -> Option<&StepReadSettings> {
+        self.projects
+            .get(&project.project)
+            .filter(|p| p.fills_build_store)?;
+        self.build_store
+            .as_ref()?
+            .jobs
+            .as_ref()?
+            .step_reads
+            .as_ref()
     }
 
     /// The plan service of a project. The caller has already found the project in its own tenant.

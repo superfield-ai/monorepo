@@ -10,16 +10,21 @@
 //! - `501` names what ctl has not built.
 //! - Any other `4xx` is a definite refusal that changed nothing. Its body has `retryable`: `409 lost_write` says
 //!   another writer saved first, and the same call sent again may succeed. `409 stale_revision` wants a new read.
-//! - `admit-candidate` lands a commit only when flowd's own ledger holds its pass. ctl reads the ledger, and nothing
-//!   this client sends can stand in for it.
+//! - `admit-candidate` lands a commit only on a pass that ctl reads from flowd itself. Nothing this client sends can stand
+//!   in for it. With `one_run` the call also names flowd's attempt, so ctl knows which one to read. A program without
+//!   `--landing-workflow` ignores the name and asks flowd's run ledger.
+//! - `confirm-landing` says that ctl landed a candidate before. `park-failed-run` takes a ticket out of the line when
+//!   flowd tells ctl that its run failed. A program too old for either answers `400`, which changed nothing.
 //! - `register-workflow`, `list-workflows`, `resolve-workflow` and `read-reuse-predictions` are answered by the flowd
 //!   behind ctl's program. A program that names no flowd answers `501`.
+//! - `401` means the program wants a credential and did not get its own. The operator named the wrong file, or none.
 //! - A `5xx`, a lost reply or a reply about another call leaves a write's outcome unknown. The caller repeats the
 //!   same command with the same key. This client never retries.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -31,7 +36,7 @@ use super::ci::{ManifestDigest, ProtectedGreen};
 use super::ci_memory::Predictions;
 use super::members::Command;
 use super::queue::{
-    Composed, Landed, MergeQueue, Question, QueueEntry, QueuePolicy, QueuedCandidate,
+    Composed, FailedRun, Landed, MergeQueue, Question, QueueEntry, QueuePolicy, QueuedCandidate,
 };
 use super::tickets::{
     Criterion, CriterionAt, OpenTicket, PlanStore, Ticket, TicketAt, TicketDetail, TicketState,
@@ -53,7 +58,8 @@ const MAX_REPLY: u64 = 4 * 1024 * 1024;
 //       flowd-workflow-registration-by-call
 // Intent: Platform reads and writes a project's plan and its queue, which forgectl owns.
 // Approach: one client implements `PlanStore`, `MergeQueue` and `WorkflowRegistry`. The base URL must be an http loopback
-//           address, because the client sends no credential. A write's `call_id` is the agent and the command's
+//           address, because a call goes over plain HTTP. With `plan_credential_file` each call shows the secret in
+//           that file, and `forgectl-hosted-plan --credential-file` admits nothing else. A write's `call_id` is the agent and the command's
 //           own idempotency key, so a repeat is the same call.
 // Status: implemented, compile only, untested. `config.rs` builds one per project from `PLATFORM_FORGE_CONFIG`, and
 //         `src/forge_worker.rs` calls it. ctl's program `forgectl-hosted-plan` answers it
@@ -63,6 +69,10 @@ const MAX_REPLY: u64 = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub struct HostedPlanClient {
     base: String,
+    /// Holds the secret the adapter wants. `None` sends none.
+    credential: Option<PathBuf>,
+    /// Whether a call about a run names flowd's attempt. Off, a program too old to know that field still answers.
+    names_attempts: bool,
     agent: ureq::Agent,
 }
 
@@ -180,8 +190,13 @@ fn unreadable(detail: impl std::fmt::Display) -> ForgeError {
 }
 
 impl HostedPlanClient {
-    /// A client of the adapter at `base`, such as `http://127.0.0.1:7071`. Any other shape is refused.
-    pub fn new(base: &str, timeout: Duration) -> Result<HostedPlanClient, ForgeError> {
+    /// A client of the adapter at `base`, such as `http://127.0.0.1:7071`. Any other shape is refused. `credential` names
+    /// the file with the adapter's secret, which has to hold one now.
+    pub fn new(
+        base: &str,
+        timeout: Duration,
+        credential: Option<PathBuf>,
+    ) -> Result<HostedPlanClient, ForgeError> {
         let addr = base
             .strip_prefix("http://")
             .and_then(|rest| rest.parse::<SocketAddr>().ok())
@@ -192,13 +207,50 @@ impl HostedPlanClient {
                 "the adapter's address must be http:// and a loopback address with a port",
             ));
         }
-        Ok(HostedPlanClient {
+        let client = HostedPlanClient {
             base: base.to_string(),
+            credential,
+            names_attempts: false,
             agent: ureq::AgentBuilder::new()
                 .timeout(timeout)
                 .redirects(0)
                 .build(),
-        })
+        };
+        client.authorization()?;
+        Ok(client)
+    }
+
+    /// Name flowd's attempt in each call about a run, so that one run serves ctl's check and Platform's.
+    pub fn naming_attempts(mut self, on: bool) -> HostedPlanClient {
+        self.names_attempts = on;
+        self
+    }
+
+    /// `call` about a run, with flowd's attempt in it when this client names attempts.
+    fn about_run(&self, mut call: Value, execution_id: Option<&str>) -> Value {
+        if let Some(id) = execution_id.filter(|_| self.names_attempts) {
+            call["execution_id"] = id.into();
+        }
+        call
+    }
+
+    /// The header that shows the adapter's secret. The file is read again for each call, so a new secret needs no restart.
+    fn authorization(&self) -> Result<Option<String>, ForgeError> {
+        let Some(file) = &self.credential else {
+            return Ok(None);
+        };
+        let unusable = |why: String| {
+            ForgeError::failed(
+                "forge_plan_credential_unreadable",
+                format!("{}: {why}", file.display()),
+            )
+        };
+        let text = std::fs::read_to_string(file).map_err(|e| unusable(e.to_string()))?;
+        let secret = text.trim();
+        if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(unusable("it holds no one-word secret".to_string()));
+        }
+        Ok(Some(format!("Bearer {secret}")))
     }
 
     /// One call. `write` says what a lost answer means.
@@ -223,11 +275,14 @@ impl HostedPlanClient {
             "project": project.project.to_string(),
             "call": call,
         });
-        let sent = self
+        let mut post = self
             .agent
             .post(&format!("{}/plan/calls", self.base))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
+            .set("Content-Type", "application/json");
+        if let Some(value) = self.authorization()? {
+            post = post.set("Authorization", &value);
+        }
+        let sent = post.send_string(&body.to_string());
         let (status, response) = match sent {
             Ok(r) => (r.status(), r),
             Err(ureq::Error::Status(status, r)) => (status, r),
@@ -254,6 +309,11 @@ impl HostedPlanClient {
             )
             .because(format!("{}: {}", text("error"), text("detail")))
             .into()),
+            // This service's own mistake, and no answer to the agent that asked.
+            401 => Err(ForgeError::failed(
+                "forge_plan_credential_refused",
+                text("detail"),
+            )),
             // The configuration sends this project to a program that serves another one.
             404 if doc["error"] == "unknown_project" => Err(ForgeError::failed(
                 "forge_plan_service_serves_another_project",
@@ -311,6 +371,13 @@ fn part<T: DeserializeOwned>(reply: &Value, kind: &str, name: &str) -> Result<T,
         return Err(unreadable(format!("the reply is not a {kind} reply")));
     }
     serde_json::from_value(reply[name].clone()).map_err(unreadable)
+}
+
+fn landed(reply: &Value) -> Result<Landed, ForgeError> {
+    Ok(Landed {
+        trunk_oid: part(reply, "landed", "trunk_oid")?,
+        tickets: part(reply, "landed", "tickets")?,
+    })
 }
 
 fn done(reply: &Value) -> Result<(), ForgeError> {
@@ -743,21 +810,63 @@ impl MergeQueue for HostedPlanClient {
         green: &ProtectedGreen,
     ) -> Result<Landed, ForgeError> {
         green.require(project, candidate_oid)?;
-        // The receipt is not sent: ctl trusts no word of a caller about a green, and asks flowd's ledger itself.
-        let reply = self.write_call(
-            by,
+        // The receipt is not sent: ctl trusts no word of a caller about a green, and asks flowd itself.
+        let call = json!({
+            "call": "admit-candidate",
+            "ticket": ticket,
+            "candidate_oid": candidate_oid,
+            "member": by.agent_id().to_string(),
+        });
+        let call = self.about_run(call, Some(green.execution_id()));
+        landed(&self.write_call(by, project, call)?)
+    }
+
+    fn confirm_landing(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        candidate_oid: &str,
+        green: &ProtectedGreen,
+    ) -> Result<Landed, ForgeError> {
+        green.require(project, candidate_oid)?;
+        let call = json!({
+            "call": "confirm-landing",
+            "ticket": ticket,
+            "candidate_oid": candidate_oid,
+            "member": by.agent_id().to_string(),
+        });
+        let call = self.about_run(call, Some(green.execution_id()));
+        landed(&self.write_call(by, project, call)?)
+    }
+
+    fn park_failed_run(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+        candidate_oid: &str,
+        execution_id: Option<&str>,
+    ) -> Result<(), ForgeError> {
+        let call = json!({
+            "call": "park-failed-run",
+            "ticket": ticket,
+            "candidate_oid": candidate_oid,
+        });
+        // ctl answers this from the line as it is, so a repeat needs no id of its own.
+        let id = format!("park-failed-{}", Uuid::new_v4());
+        done(&self.call(&id, project, true, self.about_run(call, execution_id))?)
+    }
+
+    fn failed_run(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+    ) -> Result<Option<FailedRun>, ForgeError> {
+        let reply = self.read_call(
             project,
-            json!({
-                "call": "admit-candidate",
-                "ticket": ticket,
-                "candidate_oid": candidate_oid,
-                "member": by.agent_id().to_string(),
-            }),
+            json!({ "call": "read-question", "ticket": ticket }),
         )?;
-        Ok(Landed {
-            trunk_oid: part(&reply, "landed", "trunk_oid")?,
-            tickets: part(&reply, "landed", "tickets")?,
-        })
+        part(&reply, "question", "failed_run")
     }
 
     fn policy(&self, project: &ProjectRef) -> Result<QueuePolicy, ForgeError> {

@@ -17,7 +17,7 @@ use superfield_platform::forge::build_store::{
 };
 use superfield_platform::forge::code::{CodeReader, GitCodeReader};
 use superfield_platform::forge::config::ForgeConfig;
-use superfield_platform::forge::trunk_build::{TrunkBuild, TrunkJobs};
+use superfield_platform::forge::trunk_build::{RunningReads, TrunkBuild, TrunkJobs};
 use superfield_platform::forge::{ForgeError, ProjectRef, RepoRef, ReposRoot};
 use uuid::Uuid;
 
@@ -58,10 +58,11 @@ pub fn spawn_sweep(pool: Pool, forge: Arc<ForgeConfig>, repos: PathBuf) {
         // A build that waits for the same reason says it once.
         let mut said: BTreeMap<Uuid, String> = BTreeMap::new();
         let mut refused = Refused::new();
+        let mut reads = RunningReads::default();
         loop {
             if builds {
                 for project in forge.build_store_projects() {
-                    match step(&pool, &forge, &code, project, &mut refused) {
+                    match step(&pool, &forge, &code, project, &mut refused, &mut reads) {
                         Ok(()) => {
                             said.remove(&project);
                         }
@@ -164,6 +165,7 @@ fn step(
     code: &GitCodeReader,
     id: Uuid,
     refused: &mut Refused,
+    reads: &mut RunningReads,
 ) -> Result<(), String> {
     let (project, repo) = configured_project(&mut *connection(pool)?, forge, id)?;
     let settings = forge.build_store().map_err(text)?;
@@ -176,7 +178,7 @@ fn step(
         let end = match build.end {
             Some(end) => end,
             None => {
-                let Some(end) = jobs.ended(&store, &build).map_err(text)? else {
+                let Some(end) = jobs.ended(&store, tenant, &build, reads).map_err(text)? else {
                     return Ok(());
                 };
                 build.end = Some(end);
@@ -225,7 +227,7 @@ fn step(
     let checkout = jobs.prepare(&source, &build).map_err(text)?;
     build.reservation = Some(hold(pool, tenant, &build.id, jobs.lease_secs())?);
     store.write_job(&build).map_err(text)?;
-    jobs.launch(&store, &source, &checkout, &mut build)
+    jobs.launch(&store, &source, &checkout, &mut build, reads)
         .map_err(text)
 }
 

@@ -14,15 +14,19 @@
 //! Every error body holds `error`, a stable name, `detail` for a reader, and `retryable`: whether the same call,
 //! sent again unchanged, may succeed.
 //!
-//! **The trust boundary.** The hosted service sends no credential, so the listener must be loopback
-//! ([`parse_listen`]). Every process on the host that can open the port can write the plan. The member in a call is a
-//! name the service authenticated. A request with an `Origin` header comes from a page in a browser, never from the
-//! service, and is refused.
+//! **The trust boundary.** The listener must be loopback ([`parse_listen`]). With a [`Credential`], a request must carry
+//! the same secret in `Authorization: Bearer`, or it gets `401` before its body is parsed. The hosted service and this
+//! program read that secret from a file each is configured with. Without one, every process on the host that can open
+//! the port can write the plan, and the program says so when it starts. Whoever holds the secret is the hosted service:
+//! the member in a call is a name the service authenticated. A request with an `Origin` header comes from a page in a
+//! browser, never from the service, and is refused.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use forge_core::evidence_reuse::digest_lines;
 use forge_core::hosted_plan::{
     check, HostedPlanError, HostedPlanReply, HostedPlanRequest, HOSTED_PLAN_SCHEMA,
 };
@@ -44,6 +48,73 @@ const READ_LIMIT: Duration = Duration::from_secs(30);
 /// Opens a project's plan and serves one checked call.
 pub trait PlanService: Send + Sync {
     fn serve(&self, request: &HostedPlanRequest) -> Result<HostedPlanReply, HostedPlanError>;
+}
+
+/// The shortest secret a credential file may hold.
+const MIN_SECRET: usize = 32;
+
+// Plan: ctl-hosted-plan-adapter (forge plan §4.4); found by reading the built adapter: any local process could write
+// Intent: only the hosted service writes the plan, also on a host where other programs run.
+// Approach: one shared secret in a file that both sides name. It is read again for each request, so a new one is taken
+//           up with no restart. The two values are compared as digests, so the time an answer takes tells nothing.
+// Status: implemented, compile only, untested. Off without `forgectl-hosted-plan --credential-file`.
+/// The secret the hosted service shows with every call.
+#[derive(Debug, Clone)]
+pub struct Credential {
+    file: PathBuf,
+}
+
+impl Credential {
+    /// The secret in `file`, which has to hold a usable one now.
+    pub fn from_file(file: &str) -> Result<Credential, String> {
+        // Before the program moves into the checkout.
+        let file = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
+        let credential = Credential { file };
+        credential.secret()?;
+        Ok(credential)
+    }
+
+    fn secret(&self) -> Result<String, String> {
+        let named = |why: &str| format!("the credential file {}: {why}", self.file.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&self.file)
+                .map_err(|e| named(&e.to_string()))?
+                .permissions()
+                .mode();
+            if mode & 0o007 != 0 {
+                return Err(named("every user of this host can open it"));
+            }
+        }
+        let text = std::fs::read_to_string(&self.file).map_err(|e| named(&e.to_string()))?;
+        let secret = text.trim();
+        if secret.len() < MIN_SECRET || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(named(&format!(
+                "it must hold one word of at least {MIN_SECRET} printable characters"
+            )));
+        }
+        Ok(secret.to_string())
+    }
+
+    /// Refuse a request whose `Authorization` header does not hold the secret.
+    fn check(&self, authorization: Option<&str>) -> Result<(), (u16, Value)> {
+        let secret = self.secret().map_err(|why| {
+            eprintln!("hosted plan adapter: {why}");
+            plain(503, "plan_credential_unreadable", "see the adapter's log")
+        })?;
+        let shown = authorization.and_then(|value| value.strip_prefix("Bearer "));
+        let same = |shown: &str| digest_lines([shown]) == digest_lines([secret.as_str()]);
+        if shown.is_some_and(same) {
+            Ok(())
+        } else {
+            Err(plain(
+                401,
+                "plan_credential_refused",
+                "the request does not carry this adapter's credential",
+            ))
+        }
+    }
 }
 
 /// The one route.
@@ -111,14 +182,19 @@ pub fn parse_listen(text: &str) -> Result<SocketAddr, String> {
         Ok(addr)
     } else {
         Err(format!(
-            "{addr} is not a loopback address: the hosted service sends no credential, so the plan adapter must listen on loopback"
+            "{addr} is not a loopback address: a call goes over plain HTTP, so the plan adapter must listen on loopback"
         ))
     }
 }
 
 /// Serve until the process ends. Each request is one call and one connection. A call runs git and waits on the
-/// store's lock, so it runs on a blocking thread.
-pub async fn serve(service: Arc<dyn PlanService>, listener: tokio::net::TcpListener) {
+/// store's lock, so it runs on a blocking thread. Without a `credential` every local process is answered.
+pub async fn serve(
+    service: Arc<dyn PlanService>,
+    credential: Option<Credential>,
+    listener: tokio::net::TcpListener,
+) {
+    let credential = credential.map(Arc::new);
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             // Out of file descriptors, most likely: give the open calls time to end.
@@ -126,8 +202,9 @@ pub async fn serve(service: Arc<dyn PlanService>, listener: tokio::net::TcpListe
             continue;
         };
         let service = Arc::clone(&service);
+        let credential = credential.clone();
         tokio::spawn(async move {
-            let _ = handle(service, stream).await;
+            let _ = handle(service, credential, stream).await;
         });
     }
 }
@@ -136,6 +213,7 @@ struct Incoming {
     method: String,
     path: String,
     from_a_browser: bool,
+    authorization: Option<String>,
     body: Vec<u8>,
 }
 
@@ -180,6 +258,7 @@ async fn receive(
         return Ok(Some(Err(plain(413, "body_too_large", ""))));
     }
     let from_a_browser = header("origin").is_some();
+    let authorization = header("authorization").map(str::to_string);
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < length {
         let n = stream.read(&mut chunk).await?;
@@ -193,12 +272,14 @@ async fn receive(
         method,
         path,
         from_a_browser,
+        authorization,
         body,
     })))
 }
 
 async fn handle(
     service: Arc<dyn PlanService>,
+    credential: Option<Arc<Credential>>,
     mut stream: tokio::net::TcpStream,
 ) -> std::io::Result<()> {
     let Ok(received) = tokio::time::timeout(READ_LIMIT, receive(&mut stream)).await else {
@@ -213,6 +294,11 @@ async fn handle(
             "a browser sent this; the plan adapter answers the hosted service alone",
         ),
         Some(Ok(incoming)) => tokio::task::spawn_blocking(move || {
+            if let Some(Err(refusal)) =
+                credential.map(|c| c.check(incoming.authorization.as_deref()))
+            {
+                return refusal;
+            }
             answer(
                 service.as_ref(),
                 &incoming.method,

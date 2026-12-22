@@ -28,7 +28,7 @@ use superfield_platform::forge::build_cache::{
     require_storage_price, BuildStore, STORAGE_SERVICE, STORAGE_UNIT,
 };
 use superfield_platform::forge::ci::{
-    ManifestDigest, ProtectedGreen, RunRef, RunRow, RunView, StoredGreen,
+    BegunLanding, ManifestDigest, ProtectedGreen, RunRef, RunRow, RunView, StoredGreen,
 };
 use superfield_platform::forge::ci_memory::{self, ChangeRange, PredictedRun};
 use superfield_platform::forge::code::{
@@ -38,7 +38,7 @@ use superfield_platform::forge::config::ForgeConfig;
 use superfield_platform::forge::members::{require_project_reader, Command, Member};
 use superfield_platform::forge::pages::{self, Nav, PageRows};
 use superfield_platform::forge::queue::{
-    Candidate, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy, SharpEngine,
+    Candidate, Landed, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy, SharpEngine,
 };
 use superfield_platform::forge::tickets::{
     overlaps, CriterionAt, OpenTicket, PlanStore, Template, Ticket, TicketAt, WriteSet,
@@ -155,6 +155,7 @@ pub(crate) fn refusal(e: ForgeError) -> Answer {
                 | "forge_trunk_moved"
                 | "forge_landing_refused"
                 | "forge_no_protected_green"
+                | "forge_no_interrupted_landing"
                 | "forge_no_common_ancestor"
                 | "forge_candidate_not_on_superfield_remote" => (409, detail, false),
                 "forge_unknown_workflow" => (404, detail, false),
@@ -337,6 +338,13 @@ struct LandBody {
     candidate_oid: String,
     /// The CI run that made it green.
     request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinishBody {
+    /// The full object id of the candidate whose landing was cut off.
+    candidate_oid: String,
 }
 
 #[derive(Deserialize)]
@@ -587,18 +595,34 @@ impl Forge {
         project: &ProjectRef,
         input: &Value,
     ) -> Result<(), Answer> {
+        self.record_with(op, by, project, input, None)
+    }
+
+    /// [`Forge::record`] with the landing that begins now, so that `queue.finish_landing` can find it.
+    fn record_with(
+        &self,
+        op: &str,
+        by: &Command,
+        project: &ProjectRef,
+        input: &Value,
+        landing: Option<&BegunLanding>,
+    ) -> Result<(), Answer> {
+        let mut detail = json!({
+            "tenant_id": project.tenant.to_string(),
+            "ticket": input["ticket"].as_str().or(input["body"]["ticket"].as_str()).map(|t| clip(t, 256)),
+            "idempotency_key": by.key(),
+            "recorded": "before the plan service was asked",
+        });
+        if let Some(landing) = landing {
+            detail["landing"] = landing.to_json();
+        }
         let row = AuditRow {
             action: format!("forge.{op}"),
             actor_id: format!("agent:{}", by.agent_id()),
             actor_kind: ActorKind::Agent,
             resource_type: "project".to_string(),
             resource_id: project.project.to_string(),
-            detail: Some(json!({
-                "tenant_id": project.tenant.to_string(),
-                "ticket": input["ticket"].as_str().or(input["body"]["ticket"].as_str()).map(|t| clip(t, 256)),
-                "idempotency_key": by.key(),
-                "recorded": "before the plan service was asked",
-            })),
+            detail: Some(detail),
         };
         self.connection()?
             .transaction::<_, PgError>(|tx| row.write(tx))
@@ -844,11 +868,29 @@ impl Forge {
                     .and_then(|plan| plan.candidate(project, ticket))
                     .map_err(refusal)?;
                 // ctl's verdict is what ctl recorded. It is not a green: only a protected receipt makes one.
-                json!({ "candidate": found.map(|c| json!({
-                    "name": c.name, "trunk": short(&c.trunk_oid), "candidate": short(&c.candidate_oid),
-                    "tickets": c.tickets, "ctl_recorded_verdict": c.verdict, "landed": c.landed,
-                    "green_by_receipt": false,
-                })) })
+                match found {
+                    None => json!({ "candidate": null }),
+                    Some(c) => {
+                        let runs = self.candidate_runs(project, &c.candidate_oid)?;
+                        let stored = runs.iter().any(|r| r["receipt_stored"] == true);
+                        let mut doc = json!({
+                            "name": c.name, "trunk": short(&c.trunk_oid), "candidate": short(&c.candidate_oid),
+                            "tickets": c.tickets, "ctl_recorded_verdict": c.verdict, "landed": c.landed,
+                            // A stored receipt for this very commit and workflow. `queue.land` verifies it again.
+                            "green_by_receipt": stored,
+                        });
+                        // Plan: platform-forge-serial-queue (review of 1ecbaf46f, finding 2)
+                        // Intent: an agent lands from this one read: `queue.land` takes `candidate_oid` and a run's
+                        //         `request_id` as they stand here. A browser keeps the short ids and gets no run id.
+                        // Status: implemented, compile only, untested.
+                        if who.agent.is_some() {
+                            doc["candidate_oid"] = c.candidate_oid.as_str().into();
+                            doc["trunk_oid"] = c.trunk_oid.as_str().into();
+                            doc["runs"] = runs.into();
+                        }
+                        json!({ "candidate": doc })
+                    }
+                }
             }
             "queue.questions" => {
                 let list = self.questions(project, after).map_err(refusal)?;
@@ -856,12 +898,18 @@ impl Forge {
                 json!({ "questions": rows, "next": list.next })
             }
             "queue.question" => {
-                let found = self
-                    .config
-                    .plan(project)
-                    .and_then(|plan| plan.question(project, ticket))
-                    .map_err(refusal)?;
-                json!({ "question": found.as_ref().map(question_json) })
+                let plan = self.config.plan(project).map_err(refusal)?;
+                let found = plan.question(project, ticket).map_err(refusal)?;
+                let mut doc = json!({ "question": found.as_ref().map(question_json) });
+                // A failed run parks a ticket too, and no answer brings it back. An agent has to see why it left.
+                if found.is_none() {
+                    let failed = plan.failed_run(project, ticket).map_err(refusal)?;
+                    doc["failed_run"] = json!(failed.map(|f| json!({
+                        "candidate": short(&f.candidate_oid), "trunk": short(&f.trunk_oid),
+                        "run": f.run_id, "detail": scrubbed(&f.detail),
+                    })));
+                }
+                doc
             }
             _ => return Err(dave::fail(404, "unknown_operation")),
         };
@@ -921,7 +969,7 @@ impl Forge {
             Err(e) => unavailable(e),
         };
         let some = |paths: &[String]| paths.iter().take(MAX_PATHS).cloned().collect::<Vec<_>>();
-        Ok(json!({
+        let mut doc = json!({
             "ticket": ticket.id,
             "base": short(&range.base_oid),
             "head": short(&range.head_oid),
@@ -931,7 +979,31 @@ impl Forge {
             "equal_count": effect.equal_by_meaning.len(),
             "rust_tests_reached": tests,
             "flowd_predictions": flowd,
-        }))
+        });
+        // Only a host that records builds says anything about them.
+        if let Some(reads) = self.config.trunk_build_reads(project) {
+            doc["trunk_build"] = match reads.last(project.tenant) {
+                None => {
+                    json!({ "available": false, "why": { "error": "forge_no_step_read_record" } })
+                }
+                Some(last) => {
+                    // The record is about the commit that was built, so the change is read from there.
+                    let since = ChangeRange {
+                        base_oid: last.commit,
+                        ..range
+                    };
+                    match ci_memory::forecast(&last.check, &since, Some(&last.records)) {
+                        Ok(f) => json!({
+                            "available": true, "since": short(&since.base_oid),
+                            "looks_unaffected": f.looks_unaffected(),
+                            "may_reach": some(&f.may_reach), "may_reach_count": f.may_reach.len(),
+                        }),
+                        Err(e) => unavailable(e),
+                    }
+                }
+            };
+        }
+        Ok(doc)
     }
 
     /// A project's open tickets, by id. A cursor is an id, and it need not be an open ticket any more.
@@ -1129,10 +1201,11 @@ impl Forge {
     //           stored: the run must be of this project and this commit, and of the one workflow the operator says trunk
     //           needs, as flowd resolves it now. `ProtectedGreen::prove` then verifies the receipt again. The remote is
     //           asked whether the landing can happen before ctl is told of it. ctl admits on its own second proof, a
-    //           pass in flowd's ledger, and then the remote's trunk moves by compare-and-swap.
+    //           pass that it reads from flowd, and then the remote's trunk moves by compare-and-swap.
     // Status: implemented, compile only, untested. No protected flowd exists on any host, so no receipt verifies and
     //         every landing is refused. The two moves are not one transaction: when the second fails after the first,
-    //         the same command with the same key finishes it.
+    //         the same command with the same key finishes it while the receipt is fresh. `finish_landing` finishes it
+    //         at any later time.
     /// The proof that the run `request_id` made `commit_oid` green. Any doubt is a refusal.
     fn protected_green(
         &self,
@@ -1141,7 +1214,6 @@ impl Forge {
         request_id: &str,
         commit_oid: &str,
     ) -> Result<ProtectedGreen, Answer> {
-        let no_green = |why: &str| refusal(ForgeError::failed("forge_no_protected_green", why));
         let workflow = self.config.landing_workflow(project).map_err(refusal)?;
         if uuid_shape(request_id).is_none() {
             return Err(invalid("request_id is not a request's id"));
@@ -1149,6 +1221,60 @@ impl Forge {
         let run = RunRef {
             request_id: Uuid::parse_str(request_id).map_err(invalid)?,
         };
+        let row = self.green_row(project, repo, request_id)?;
+        if row.commit_oid != commit_oid {
+            return Err(no_green("run_of_another_commit"));
+        }
+        let resolved = self
+            .config
+            .plan(project)
+            .and_then(|plan| plan.resolve(project, workflow, commit_oid))
+            .map_err(refusal)?;
+        ProtectedGreen::prove(
+            project,
+            &resolved,
+            &row.stored(run),
+            &receipt_keys()?,
+            crate::ci_runs::now_secs(),
+        )
+        .map_err(refusal)
+    }
+
+    /// The CI runs of this project on one commit, newest first, at most twenty. `receipt_stored` is true when Platform
+    /// verified and stored a receipt for this very commit and the run's own workflow digest.
+    fn candidate_runs(&self, project: &ProjectRef, oid: &str) -> Result<Vec<Value>, Answer> {
+        let r = self
+            .connection()?
+            .query(
+                "select r.request_id::text, r.status, c.receipt_digest
+                 from service_requests r
+                 left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
+                     and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
+                 where r.tenant_id = $1::uuid and r.project_id = $2::uuid and r.kind = 'ci' and r.commit_sha = $3
+                 order by r.created_at desc, r.request_id desc limit 20",
+                &[
+                    Some(&project.tenant.to_string()),
+                    Some(&project.project.to_string()),
+                    Some(oid),
+                ],
+            )
+            .map_err(dave::pg)?;
+        Ok(r.rows
+            .iter()
+            .map(|row| {
+                let stored = row[1].as_deref() == Some("succeeded") && row[2].is_some();
+                json!({ "request_id": row[0], "status": row[1], "receipt_stored": stored })
+            })
+            .collect())
+    }
+
+    /// What Platform stored for a run of this project and this repository that it ended as green.
+    fn green_row(
+        &self,
+        project: &ProjectRef,
+        repo: &RepoRef,
+        request_id: &str,
+    ) -> Result<GreenRow, Answer> {
         let r = self
             .connection()?
             .query(
@@ -1170,38 +1296,14 @@ impl Forge {
                 "no run of this project with this id is green by a receipt",
             ));
         };
-        let column = |i: usize| row[i].as_deref().unwrap_or("");
-        if column(0) != commit_oid {
-            return Err(no_green("run_of_another_commit"));
-        }
-        let receipt: Value =
-            serde_json::from_str(column(4)).map_err(|_| no_green("receipt_malformed"))?;
-        let keys = crate::ci_runs::TrustedKeys::from_env()
-            .map_err(|_| no_green("the trusted receipt keys cannot be read"))?;
-        if keys.is_empty() {
-            return Err(no_green("this host trusts no receipt key"));
-        }
-        let resolved = self
-            .config
-            .plan(project)
-            .and_then(|plan| plan.resolve(project, workflow, commit_oid))
-            .map_err(refusal)?;
-        let stored = StoredGreen {
-            run,
+        let column = |i: usize| row[i].clone().unwrap_or_default();
+        Ok(GreenRow {
             commit_oid: column(0),
             manifest: column(1),
             policy_version: column(2),
             receipt_digest: column(3),
-            receipt: &receipt,
-        };
-        ProtectedGreen::prove(
-            project,
-            &resolved,
-            &stored,
-            &keys,
-            crate::ci_runs::now_secs(),
-        )
-        .map_err(refusal)
+            receipt: serde_json::from_str(&column(4)).map_err(|_| no_green("receipt_malformed"))?,
+        })
     }
 
     /// Land the candidate of `ticket`.
@@ -1227,10 +1329,100 @@ impl Forge {
         self.engine
             .require_landable(&repo, &trunk, &candidate.trunk_oid, &oid)
             .map_err(refusal)?;
-        self.record("queue.land", by, project, input)?;
+        let begun = BegunLanding::new(
+            &green,
+            &repo,
+            &candidate.trunk_oid,
+            crate::ci_runs::now_secs(),
+        );
+        self.record_with("queue.land", by, project, input, Some(&begun))?;
         let admitted = plan
             .admit(by, project, ticket, &oid, &green)
             .map_err(refusal)?;
+        self.move_remote(&repo, &candidate.trunk_oid, &oid, admitted, &green)
+    }
+
+    // Plan: platform-forge-serial-queue (forge plan §4.9 step 8; PRD P5)
+    // Intent: a landing that moved the plan's trunk and not the remote's never stops the queue for good.
+    // Approach: four things have to agree on one commit. The audit log holds the landing that `land` wrote after it proved
+    //           the green. The stored receipt verifies again under today's keys, as of that moment. ctl says that its own
+    //           trunk took the candidate on a pass of flowd's. The remote's trunk is still where that landing found it.
+    //           Then the same compare-and-swap runs. Only the age of the receipt is not asked about again.
+    // Status: implemented, compile only, untested. An agent asks for it. Nothing asks by itself.
+    /// Finish the landing of `ticket`'s candidate that was cut off between the two trunks. It begins none.
+    fn finish_landing(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        input: &Value,
+    ) -> Result<Answer, Answer> {
+        let FinishBody { candidate_oid: oid } = body(input)?;
+        let repo = self.ticket_repository(project)?;
+        let plan = self.config.plan(project).map_err(refusal)?;
+        let begun = self
+            .begun_landing(project, ticket, &oid)?
+            .filter(|begun| begun.repository == repo.name && begun.commit_oid == oid)
+            .ok_or_else(|| {
+                refusal(ForgeError::failed(
+                    "forge_no_interrupted_landing",
+                    "no landing of this candidate is recorded, so send queue.land",
+                ))
+            })?;
+        self.engine.prepare(&repo).map_err(refusal)?;
+        let trunk = self.code.trunk(&repo).map_err(refusal)?;
+        self.engine
+            .require_landable(&repo, &trunk, &begun.base_oid, &oid)
+            .map_err(refusal)?;
+        let row = self.green_row(project, &repo, &begun.run.request_id.to_string())?;
+        let green = ProtectedGreen::prove_begun(&begun, &row.stored(begun.run), &receipt_keys()?)
+            .map_err(refusal)?;
+        self.record("queue.finish_landing", by, project, input)?;
+        let admitted = plan
+            .confirm_landing(by, project, ticket, &oid, &green)
+            .map_err(refusal)?;
+        self.move_remote(&repo, &begun.base_oid, &oid, admitted, &green)
+    }
+
+    /// The newest landing of `ticket` at `oid` that this service recorded before it asked ctl.
+    fn begun_landing(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+        oid: &str,
+    ) -> Result<Option<BegunLanding>, Answer> {
+        let found = self
+            .connection()?
+            .query(
+                "select (detail->'landing')::text from audit_log
+                 where action = 'forge.queue.land' and resource_type = 'project' and resource_id = $1
+                   and result = 'allowed' and detail->>'tenant_id' = $2 and detail->>'ticket' = $3
+                   and detail->'landing'->>'commit_oid' = $4
+                 order by id desc limit 1",
+                &[
+                    Some(&project.project.to_string()),
+                    Some(&project.tenant.to_string()),
+                    Some(ticket),
+                    Some(oid),
+                ],
+            )
+            .map_err(dave::pg)?;
+        Ok(found
+            .rows
+            .first()
+            .and_then(|row| serde_json::from_str::<Value>(row[0].as_deref()?).ok())
+            .and_then(|doc| BegunLanding::from_json(project, &doc)))
+    }
+
+    /// Move the remote's trunk from `base` to `oid`, after ctl's trunk took it.
+    fn move_remote(
+        &self,
+        repo: &RepoRef,
+        base: &str,
+        oid: &str,
+        admitted: Landed,
+        green: &ProtectedGreen,
+    ) -> Result<Answer, Answer> {
         if admitted.trunk_oid != oid {
             return Err(refusal(ForgeError::failed(
                 "forge_plan_reply_unreadable",
@@ -1238,20 +1430,20 @@ impl Forge {
             )));
         }
         let composed = Candidate {
-            trunk_oid: candidate.trunk_oid,
-            candidate_oid: Some(oid.clone()),
+            trunk_oid: base.to_string(),
+            candidate_oid: Some(oid.to_string()),
             merged: admitted.tickets,
             questions: Vec::new(),
             moved: Vec::new(),
             unrelated: Vec::new(),
             gated: false,
         };
-        let landed = self.engine.land(&repo, &composed, &green).map_err(|e| {
+        let landed = self.engine.land(repo, &composed, green).map_err(|e| {
             let (_, why) = refusal(e);
             (
                 502,
                 json!({ "error": "forge_landed_in_the_plan_only", "why": why, "retryable": true,
-                    "detail": "the plan's trunk moved and the Superfield remote's did not. Send it again with the same Idempotency-Key" }),
+                    "detail": "the plan's trunk moved and the Superfield remote's did not. Send it again with the same Idempotency-Key, or send queue.finish_landing" }),
             )
         })?;
         Ok((
@@ -1313,6 +1505,7 @@ impl Forge {
                 )
             }
             "queue.land" => self.land(&by, project, ticket, input)?,
+            "queue.finish_landing" => self.finish_landing(&by, project, ticket, input)?,
             "tickets.open" => {
                 let b: OpenBody = body(input)?;
                 fields_ok(Template::default_fields().check(&b.fields))?;
@@ -1327,7 +1520,18 @@ impl Forge {
                     fields: b.fields,
                 };
                 let opened = plan.open(&by, &open).map_err(refusal)?;
-                (201, json!({ "ticket": ticket_json(&opened) }))
+                // Plan: platform-forge-tickets (forge plan §4.9 step 2; review of 1ecbaf46f, finding 3)
+                // Intent: the agent that opens a ticket hears at once which open tickets write the same paths.
+                // Status: implemented, compile only, untested. The ticket is open by now, so a comparison that
+                //         fails is told and never read as "no overlap".
+                let overlaps = match self.overlaps(project, &opened.id) {
+                    Ok(found) => json!({ "available": true, "found": found }),
+                    Err((_, why)) => json!({ "available": false, "why": why }),
+                };
+                (
+                    201,
+                    json!({ "ticket": ticket_json(&opened), "overlaps": overlaps }),
+                )
             }
             "tickets.edit" => {
                 let b: EditBody = body(input)?;
@@ -1548,6 +1752,42 @@ impl Forge {
         let html = pages::html(model, &rows, &nav).map_err(refusal)?;
         Ok((200, json!({ "html": html })))
     }
+}
+
+/// The stored half of a green run (`StoredGreen`).
+struct GreenRow {
+    commit_oid: String,
+    manifest: String,
+    policy_version: String,
+    receipt_digest: String,
+    receipt: Value,
+}
+
+impl GreenRow {
+    fn stored(&self, run: RunRef) -> StoredGreen<'_> {
+        StoredGreen {
+            run,
+            commit_oid: &self.commit_oid,
+            manifest: &self.manifest,
+            policy_version: &self.policy_version,
+            receipt_digest: &self.receipt_digest,
+            receipt: &self.receipt,
+        }
+    }
+}
+
+fn no_green(why: &str) -> Answer {
+    refusal(ForgeError::failed("forge_no_protected_green", why))
+}
+
+/// The receipt keys the operator trusts now. A host with none proves nothing.
+fn receipt_keys() -> Result<crate::ci_runs::TrustedKeys, Answer> {
+    let keys = crate::ci_runs::TrustedKeys::from_env()
+        .map_err(|_| no_green("the trusted receipt keys cannot be read"))?;
+    if keys.is_empty() {
+        return Err(no_green("this host trusts no receipt key"));
+    }
+    Ok(keys)
 }
 
 fn fields_ok(errors: Vec<String>) -> Result<(), Answer> {

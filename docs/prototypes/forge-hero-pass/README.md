@@ -60,7 +60,7 @@ Removed from the first pass, because a settled choice or the code made it wrong:
 
 `platform::forge::flow::walk` asks the seams in the order of section 4.9. `platform/examples/forge_flow_review.rs` builds it with the two real readers, `GitCodeReader` and `SharpEngine`. Every other seam is `Unbuilt`. The example was compiled and never run. It always exits 2.
 
-Each record of a walk is one of four things: work a seam did, a named refusal, an assumed value, or a step that was not reached. An assumed value gets its own record beside the refusal it stands in for. Work on an assumed value is marked. The pages receive seam answers only, never an assumed value or a forecast. No assumption can stand in for a green, so landing is never reached. The walk asks ctl's queue for the candidate first, and Platform's own engine when that queue refuses. ctl's admission also reads flowd's ledger for itself.
+Each record of a walk is one of four things: work a seam did, a named refusal, an assumed value, or a step that was not reached. An assumed value gets its own record beside the refusal it stands in for. Work on an assumed value is marked. The pages receive seam answers only, never an assumed value or a forecast. No assumption can stand in for a green, so landing is never reached. The walk asks ctl's queue for the candidate first, and Platform's own engine when that queue refuses. ctl's admission also asks flowd for itself.
 
 The walk reaches FastEnv through Melt. It does not reach ctl in code, or `melt_flow::run_port`, because Platform links neither. The example prints both gaps.
 
@@ -95,9 +95,9 @@ Known limits of the code that does work:
 
 **The first push creates trunk.** The pass left this open. `trunk_rule` now lets a push create a trunk that does not exist yet and nothing more. `platform/docs/architecture.md` ("Protected refs", rule 1) already lands such a push.
 
-**ctl's trunk and the remote's trunk are two refs.** ctl composes and lands in its own checkout. A landing also needs the candidate on the Superfield remote. `forgectl-hosted-plan --remote` now fetches the pushed branches and pushes each candidate there, and it refuses to compose while the two trunks differ. A landing still moves two refs, one after the other. When the second move fails, trunk has moved in the plan only, and the agent's repeated `queue.land` is the one repair.
+**ctl's trunk and the remote's trunk are two refs.** ctl composes and lands in its own checkout. A landing also needs the candidate on the Superfield remote. `forgectl-hosted-plan --remote` now fetches the pushed branches and pushes each candidate there, and it refuses to compose while the two trunks differ. A landing still moves two refs, one after the other. When the second move fails, trunk has moved in the plan only. The agent's repeated `queue.land` repairs that while the receipt is fresh. `queue.finish_landing`, added later the same day, repairs it at any time, and only for a landing Platform recorded and ctl confirms.
 
-**One candidate may run twice.** ctl admits a candidate on a pass in flowd's v1 ledger. Platform lands it on a v2 receipt. Nothing turns one into the other.
+**One candidate may run twice.** ctl admits a candidate on a pass in flowd's v1 ledger. Platform lands it on a v2 receipt. Since then ctl can read that same v2 attempt from flowd and verify its receipt, so one run is enough. It is opt-in on both sides (`one_run` and `--landing-workflow`). ctl's gate policy for `merge-feature` still needs the v1 socket.
 
 **The store recorded no commit and no ticket.** Fixed in part after the pass: `forge-rustc-cache` records which commits use an entry, and Platform keeps a record of each build it opens. No build carries a ticket yet, so `GET /v1/cache` answers `null` for the bytes of each ticket, with a named reason.
 
@@ -115,9 +115,9 @@ Known limits of the code that does work:
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
 | Nothing of the forge is tested, in any product                                                                                                                  | each          |
 | No protected flowd exists, and today's install needs a second user id, which the owner refused (`flowd-protected-install-on-hosted-platform`). So nothing lands | ctl, owner    |
-| ctl admits a candidate on flowd's v1 ledger, and Platform needs a v2 receipt                                                                                    | ctl, Platform |
+| flowd shows an attempt only to the session that began it, so ctl needs that session's credential                                                                | ctl, Platform |
 | The batched policy and the enforced reuse of a check refuse. The reuse waits on two weeks of predictions and the owner's approval                               | ctl, owner    |
-| No recorded run proves the CI profile, no reflink was observed inside a job, and no job starts a step read record                                               | FastEnv       |
+| No recorded run proves the CI profile, no reflink was observed inside a job, and no step read record of a real job can be complete                              | FastEnv       |
 | No program runs a Melt flow with forge jobs. melt-flow has no consumer the owner named (`melt/crates/melt-flow/Cargo.toml`)                                     | Melt, owner   |
 | No price for stored bytes or for a build of trunk is loaded. What happens to a store when its tenant's balance runs out is open                                 | owner         |
 | Who may lift the protection of a ref is open, since a browser commands nothing (`platform/docs/architecture.md`)                                                | owner         |
@@ -162,7 +162,7 @@ cargo check --offline -p superfield-platform --features defeat-hooks --bins
 python3 scripts/check-product-deps.py
 ```
 
-Both compiles finished with exit code 0 and no warning. The boundary reader exits 1 with one line: `ctl/crates/hosted-plan` links `forgectl`, which it takes for product `core`. By reading, the link stays inside ctl. `product_of` names a product's own root directory `core`, because its path has one part. The script was left as it is.
+Both compiles finished with exit code 0 and no warning. The boundary reader exits 1 with one line: `ctl/crates/hosted-plan` links `forgectl`, which it takes for product `core`. By reading, the link stays inside ctl. `product_of` names a product's own root directory `core`, because its path has one part. The script was left as it is then. It is fixed since: a package at the root of a product's folder belongs to that product, the repository root stays `core`, and the reader exits 0.
 
 After the review of the joined code was acted on, these ran on the final code:
 

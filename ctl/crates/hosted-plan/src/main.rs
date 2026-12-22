@@ -1,9 +1,13 @@
 //! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
 //!
-//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>]]`
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>] [--landing-workflow <version> --landing-receipt-keys <id>:<hex>,... [--flowd-runs-credential <file>]]]`
 //!
 //! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
 //! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
+//!
+//! `--credential-file` names a file with a secret that every call must show. The hosted service is configured with the
+//! same secret: Platform's setting is `plan_credential_file`. Without it any process on this host that reaches the port
+//! can read and write the plan, and the program says so when it starts.
 //!
 //! `--share-records` moves the plan's queue and batch records into the plan, for every writer. It is one way, and it
 //! needs every `forgectl` on the plan to be new enough. The queue calls are refused until it was given once.
@@ -20,11 +24,18 @@
 //! required: its installation id, the certificate it is trusted by, and the credential of the session its policy
 //! names. The project has the same id in flowd. Without `--flowd` the workflow calls are refused. It is not read from
 //! the `flowd.*` configuration, because `flowd.endpoint` there turns off the `flowd.socket` that admits a candidate.
+//!
+//! `--landing-workflow` names the one registered workflow whose protected attempt admits a candidate, by its version. A
+//! caller may then name the attempt that tested its candidate. This program reads that attempt from flowd and verifies
+//! its receipt with the keys of `--landing-receipt-keys`, so the candidate runs once and not twice. flowd shows an
+//! attempt only to the session that began it, so `--flowd-runs-credential` names the credential of
+//! `flowd_platform_executor`'s session when that is not this program's own. A call that names no attempt is still
+//! judged by `flowd.socket`'s run ledger, and that socket's policy is asked before every landing.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use forge_ci::hosted_plan_adapter::{parse_listen, serve};
+use forge_ci::hosted_plan_adapter::{parse_listen, serve, Credential};
 use forge_hosted_plan::{FlowdCalls, Remote, StoreService};
 use forge_workflow::hosted_queue::SharpProgram;
 
@@ -39,7 +50,8 @@ fn run() -> Result<(), String> {
     let (mut listen, mut project, mut repo, mut db, mut sharp) = (None, None, None, None, None);
     let (mut flowd, mut installation, mut trust, mut credential, mut tls_domain) =
         (None, None, None, None, None);
-    let (mut remote, mut share_records) = (None, false);
+    let (mut remote, mut share_records, mut shown) = (None, false, None);
+    let (mut landing, mut keys, mut runs) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--share-records" {
@@ -53,11 +65,15 @@ fn run() -> Result<(), String> {
             "--db" => &mut db,
             "--sharp" => &mut sharp,
             "--remote" => &mut remote,
+            "--credential-file" => &mut shown,
             "--flowd" => &mut flowd,
             "--flowd-installation" => &mut installation,
             "--flowd-trust" => &mut trust,
             "--flowd-credential" => &mut credential,
             "--flowd-tls-domain" => &mut tls_domain,
+            "--landing-workflow" => &mut landing,
+            "--landing-receipt-keys" => &mut keys,
+            "--flowd-runs-credential" => &mut runs,
             other => return Err(format!("unknown argument {other}")),
         };
         *slot = Some(args.next().ok_or(format!("{a} needs a value"))?);
@@ -70,6 +86,11 @@ fn run() -> Result<(), String> {
     let db = db
         .map(|db| std::path::absolute(&db).map_err(|e| format!("--db {db}: {e}")))
         .transpose()?;
+    let shown = shown
+        .map(|file: String| {
+            Credential::from_file(&file).map_err(|e| format!("--credential-file: {e}"))
+        })
+        .transpose()?;
     let sharp = sharp
         .map(|p| std::fs::canonicalize(&p).map_err(|e| format!("--sharp {p}: {e}")))
         .transpose()?;
@@ -81,6 +102,17 @@ fn run() -> Result<(), String> {
             ),
             _ => return Err(
                 "--flowd, --flowd-installation, --flowd-trust and --flowd-credential go together"
+                    .into(),
+            ),
+        };
+    let flowd =
+        match (flowd, landing, keys) {
+            (flowd, None, None) if runs.is_none() => flowd,
+            (Some(flowd), Some(landing), Some(keys)) => {
+                Some(flowd.with_landing_runs(&landing, &keys, runs.as_deref())?)
+            }
+            _ => return Err(
+                "--landing-workflow and --landing-receipt-keys go together, and they need --flowd"
                     .into(),
             ),
         };
@@ -109,7 +141,12 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("bind {addr}: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         eprintln!("forgectl-hosted-plan: listening on {addr}, project {project}, plan {store}");
-        serve(Arc::new(service), listener).await;
+        if shown.is_none() {
+            eprintln!(
+                "forgectl-hosted-plan: no --credential-file: any process on this host that reaches {addr} can read and write this plan"
+            );
+        }
+        serve(Arc::new(service), shown, listener).await;
         Ok(())
     })
 }
