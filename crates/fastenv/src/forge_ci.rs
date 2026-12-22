@@ -12,8 +12,10 @@ use thiserror::Error;
 use crate::backend::VolumeMount;
 
 pub mod reflink;
+pub mod step_reads;
 
 pub use reflink::Reflink;
+pub use step_reads::{ReadGap, StepEnd, StepReadRecorder};
 
 /// Why FastEnv cannot serve a forge CI request today.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -24,6 +26,8 @@ pub enum ForgeCiUnsupported {
     ReflinkNotProven(String),
     #[error("build cache mounts refused: {0}")]
     MountShape(&'static str),
+    #[error("the files the step reads are not recorded: {0}")]
+    StepReadsNotStarted(String),
     #[error("fastenv keeps no record of the files a step reads")]
     StepReadsNotRecorded,
     #[error("{organizations} organizations on one host need the org VM tier, which no real guest has booted")]
@@ -133,21 +137,24 @@ pub fn require_reflink(answer: &Reflink) -> Result<(), ForgeCiUnsupported> {
 
 // Plan: fastenv-step-read-record (forge plan §5 FastEnv, §4.6 "Checks that are not Rust tests")
 // Intent: a check that is not a Rust test can be remembered only when every file it read is known.
-// Approach: the launcher records opens under the job's root and volumes for one step, and marks the record
-//           incomplete when it could not see everything (a network read, a clock, an unrecorded tool).
-// Status: refuses. Nothing records a read. `step_reads` always refuses, and a
-//         record that says `complete: false` can never prove a check independent of a change.
+// Approach: `StepReadRecorder` watches the source volume's data directory with inotify from the caller's process. The
+//           launcher, the server and the wire format are unchanged. Every record names what it did not see.
+// Status: implemented, compile only, untested. Every record is incomplete today: inotify sees no `stat`, no failed
+//         lookup and no file outside the source folder. So every check runs again. FastEnv keeps no record: the
+//         caller holds what `finish` gives it, and `step_reads` refuses.
 /// The files one step read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepReadSet {
     pub step_id: String,
-    /// Paths relative to the source mount.
+    /// Paths relative to the source mount. A listed directory ends in a slash.
     pub paths: Vec<String>,
-    /// False when any read could not be observed. A partial trace proves nothing.
+    /// False when any read could not be observed. A partial trace proves nothing. True only with no `gaps`.
     pub complete: bool,
+    /// What was not observed. Required on the wire, so a record that names no gap states that.
+    pub gaps: Vec<ReadGap>,
 }
 
-/// The read set of one step of one incarnation. Always refused.
+/// The read set of one step of one incarnation, from FastEnv's own records. Always refused: it keeps none.
 pub fn step_reads(_incarnation: &str, _step_id: &str) -> Result<StepReadSet, ForgeCiUnsupported> {
     Err(ForgeCiUnsupported::StepReadsNotRecorded)
 }

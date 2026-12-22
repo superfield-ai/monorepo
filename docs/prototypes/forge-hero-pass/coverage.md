@@ -78,7 +78,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | ------------------------------- | -------- | ------------------------------------------------------------------------- | -------------------------------------------------- |
 | `fastenv-ci-parity-with-docker` | Refuses  | `crates/fastenv/src/forge_ci.rs`: `require_ci_parity`                     | A proof, not a function                            |
 | `fastenv-build-cache-volumes`   | Implemented | `crates/fastenv/src/forge_ci.rs`: `build_cache_mounts`, `warm_build_mounts`, `require_reflink`. `forge_ci/reflink.rs`: `probe` | Implemented, compile only, untested. The mounts are shaped, and one real clone on the host answers yes, no or unknown. No job has run with them |
-| `fastenv-step-read-record`      | Refuses  | `crates/fastenv/src/forge_ci.rs`: `StepReadSet`, `step_reads`             | No record exists                                   |
+| `fastenv-step-read-record`      | Mixed | `crates/fastenv/src/forge_ci/step_reads.rs`: `StepReadRecorder`, `ReadGap`. `forge_ci.rs`: `StepReadSet`, `step_reads` | Implemented, compile only, untested. inotify records opens under the source folder. Every record names its gaps and is incomplete, so every check runs again. `step_reads` refuses |
 
 ### Melt
 
