@@ -11,7 +11,7 @@
 //!     cleared_misses: []
 //! ```
 //!
-//! Shadow is the only mode. Every step runs. Before the first one, flowd records for each step whether an earlier
+//! In shadow every step runs. Before the first one, flowd records for each step whether an earlier
 //! result would have stood for it, and why not. When the step ends, its real result is written beside that. A step
 //! that failed where a reuse was predicted is a miss. A miss stops predictions for that step until the operator
 //! lists its execution id under `cleared_misses`. No receipt is issued from any of this.
@@ -22,12 +22,17 @@
 //! The operator's list is needed and is not enough. Listing a step says that its result depends on the source tree
 //! and on nothing flowd cannot see. The shadow sample is what tests that statement. Only steps of the pinned gate
 //! are covered, because a registered workflow could give any step a listed name.
+//!
+//! `mode: enforce` lets an earlier result stand. It is built and off: see [`crate::reuse_enforce`]. An attempt that
+//! begins runs every step in that mode too, and is still compared.
+//!
+//! `flake_audits` may name a file that says which steps have an open flake audit. Without it flowd cannot tell.
 
 use crate::execution::AttemptEngine;
+use crate::reuse_enforce::{flake_audit, FlakeAudit};
 use forge_flowd_proto_grpc::durable::types::write_atomic;
 use forge_flowd_protocol::forge_host::{
-    obstacles, PredictedCheck, PredictedRun, ReuseAnswer, ReusePredictions, ReuseRequest,
-    ReusedRun, REUSE_PREDICTIONS_SCHEMA,
+    obstacles, PredictedCheck, PredictedRun, ReusePredictions, ReusedRun, REUSE_PREDICTIONS_SCHEMA,
 };
 use forge_flowd_protocol::{
     AttemptRecord, AttemptState, ExecutionManifest, GateFlowPin, OperationId, ProtocolError,
@@ -36,14 +41,15 @@ use forge_flowd_protocol::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The refusal of every request to let a reuse stand for a run.
+/// The refusal of every request to let a reuse stand for a run, unless enforcement was admitted at load.
 pub const ENFORCE_REFUSED: &str = "reuse_enforcement_not_approved: a reuse stays in shadow and proves nothing. Turning \
      it on needs an owner decision after a same-candidate shadow sample of at least two weeks with zero misses \
      (docs/engineering-strategy.md, \"Enforce stays off\")";
 
-/// Open flake audits are in the plan store, which flowd does not read.
-const FLAKE_AUDIT_UNKNOWN: &str =
-    "unknown: flowd cannot see whether this step has an open flake audit";
+pub(crate) const FLAKE_AUDIT_OPEN: &str = "this step has an open flake audit";
+
+/// The schema of [`ShadowRecord`].
+pub(crate) const SHADOW_SCHEMA: &str = "flowd.reuse-shadow.v1";
 
 /// The most runs one read of the predictions names.
 pub const MAX_READ: usize = 100;
@@ -62,13 +68,19 @@ pub struct ReuseGrant {
     /// The misses the operator has cleared, by the execution id each one names.
     #[serde(default)]
     pub cleared_misses: Vec<String>,
+    /// A file that names the open flake audits of this project ([`crate::reuse_enforce`]).
+    #[serde(default)]
+    pub flake_audits: Option<PathBuf>,
+    /// The owner's approval of `mode: enforce`. None exists.
+    #[serde(default)]
+    pub owner_approval: Option<crate::reuse_enforce::OwnerApproval>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReuseMode {
     Shadow,
-    /// Read so that it can be refused by name.
+    /// Refused at load without the owner's approval and a clean log ([`crate::reuse_enforce`]).
     Enforce,
 }
 
@@ -91,7 +103,7 @@ pub struct ShadowStep {
     pub step_id: String,
     /// Always `run`.
     pub decision: String,
-    /// Why it runs. The unseen flake audit is always one reason.
+    /// Why it runs. An unseen flake audit is always one reason.
     pub because: Vec<String>,
     /// The run whose result would have stood, when the unseen flake audit is the only reason against it. This is
     /// what the real result is compared with.
@@ -119,7 +131,8 @@ pub fn validate_grants(
             return refuse("the project has two entries");
         }
         if grant.mode == ReuseMode::Enforce {
-            return refuse(ENFORCE_REFUSED);
+            crate::reuse_enforce::check_approval(grant, crate::config::unix_now())
+                .or_else(|why| refuse(&why))?;
         }
         if grant.steps.is_empty() {
             return refuse("`steps` names no step");
@@ -157,14 +170,14 @@ fn build_stamp(stamp: &str) -> Option<&str> {
 }
 
 impl AttemptEngine {
-    fn reuse_grant(&self, project_id: &str) -> Option<&ReuseGrant> {
+    pub(crate) fn reuse_grant(&self, project_id: &str) -> Option<&ReuseGrant> {
         self.reuse_grants
             .iter()
             .find(|g| g.project_id == project_id)
     }
 
     /// The fingerprint of everything a step of `manifest` can depend on, or the inputs flowd cannot state.
-    fn reuse_fingerprint(
+    pub(crate) fn reuse_fingerprint(
         &self,
         project: &RegisteredProject,
         manifest: &ExecutionManifest,
@@ -247,11 +260,19 @@ impl AttemptEngine {
         dir.join(format!("{id}.json"))
     }
 
-    /// The folder of one step's misses. Neither id is a safe path component, so a digest names it.
     fn misses_dir(&self, project_id: &str, step: &str) -> PathBuf {
-        let digest = GateFlowPin::digest_of(format!("{project_id}\0{step}").as_bytes());
-        let dir = self.durable.storage_dir().join("reuse-misses");
-        dir.join(digest.trim_start_matches("sha256:"))
+        crate::reuse_enforce::misses_dir(self.durable.storage_dir(), project_id, step)
+    }
+
+    /// What this step's own entry and misses say against a reuse.
+    pub(crate) fn step_obstacles(&self, grant: &ReuseGrant, step: &str) -> Vec<String> {
+        let unlisted = !grant.steps.iter().any(|s| s == step);
+        let unlisted =
+            unlisted.then(|| "the operator does not list this step as reusable".to_string());
+        unlisted
+            .into_iter()
+            .chain(self.open_miss(grant, step))
+            .collect()
     }
 
     /// The first miss of `step` the operator has not cleared. An unreadable folder counts as one.
@@ -306,12 +327,15 @@ impl AttemptEngine {
             .iter()
             .map(|step| {
                 let mut because = run.as_ref().err().cloned().unwrap_or_default();
-                if !grant.steps.contains(step) {
-                    because.push("the operator does not list this step as reusable".to_string());
+                because.extend(self.step_obstacles(grant, step));
+                let audit = flake_audit(grant, step, now);
+                if matches!(audit, FlakeAudit::Open) {
+                    because.push(FLAKE_AUDIT_OPEN.to_string());
                 }
-                because.extend(self.open_miss(grant, step));
                 let would_reuse = because.is_empty().then(|| run.clone().ok()).flatten();
-                because.push(FLAKE_AUDIT_UNKNOWN.to_string());
+                if let FlakeAudit::Unknown(why) = audit {
+                    because.push(why);
+                }
                 ShadowStep {
                     step_id: step.clone(),
                     decision: "run".to_string(),
@@ -323,7 +347,7 @@ impl AttemptEngine {
             })
             .collect();
         self.save_shadow(&ShadowRecord {
-            schema: "flowd.reuse-shadow.v1".to_string(),
+            schema: SHADOW_SCHEMA.to_string(),
             mode: "shadow".to_string(),
             execution_id: record.execution_id,
             project_id: project.project_id.clone(),
@@ -364,6 +388,7 @@ impl AttemptEngine {
                 "project_id": shadow.project_id,
                 "step_id": step,
                 "execution_id": execution_id,
+                "missed_at": (self.clock)(),
                 "would_reuse": entry.would_reuse,
                 "fingerprint": shadow.fingerprint,
             });
@@ -386,11 +411,12 @@ impl AttemptEngine {
         project_id: &str,
     ) -> Result<ReusePredictions, ProtocolError> {
         self.project(project_id)?;
-        if self.reuse_grant(project_id).is_none() {
+        let Some(grant) = self.reuse_grant(project_id) else {
             return Err(ProtocolError::PolicyDenied(format!(
                 "no reuse is predicted for project {project_id}: flowd's policy.yaml has no `check_reuse` entry for it"
             )));
-        }
+        };
+        let shadow = grant.mode == ReuseMode::Shadow;
         let dir = self.durable.storage_dir().join("reuse-shadow");
         let files = newest_json(&dir)
             .map_err(|e| ProtocolError::Unavailable(format!("{}: {e}", dir.display())))?;
@@ -430,26 +456,17 @@ impl AttemptEngine {
         Ok(ReusePredictions {
             schema: REUSE_PREDICTIONS_SCHEMA.to_string(),
             project_id: project_id.to_string(),
-            mode: "shadow".to_string(),
-            every_check_still_runs: true,
+            mode: if shadow { "shadow" } else { "enforce" }.to_string(),
+            every_check_still_runs: shadow,
             runs,
             more,
             unreadable,
         })
     }
 
-    /// Refuse to let a reuse stand for a run. Nothing here signs a reuse receipt.
-    pub(crate) fn decide_reuse(
-        &self,
-        request: &ReuseRequest,
-    ) -> Result<ReuseAnswer, ProtocolError> {
-        self.project(&request.project_id)?;
-        Err(ProtocolError::PolicyDenied(ENFORCE_REFUSED.to_string()))
-    }
-
     /// The newest run of this project with `fingerprint`, when its receipt still stands. The inner error is the
     /// reason to run.
-    fn reusable_run(
+    pub(crate) fn reusable_run(
         &self,
         project: &RegisteredProject,
         grant: &ReuseGrant,
@@ -485,6 +502,9 @@ impl AttemptEngine {
         }
         if newest.state() != AttemptState::Succeeded {
             return no("the newest run of these inputs did not pass");
+        }
+        if newest.degraded {
+            return no("the newest run of these inputs had an uncertain runtime");
         }
         let (Some(receipt), Some(key)) = (&newest.receipt, &self.receipt_key) else {
             return no("the earlier run has no receipt");

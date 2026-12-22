@@ -802,6 +802,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // `flowd-reuse-receipt`: `mode: enforce` needs the owner's approval in policy.yaml and that same sample in this
+    // flowd's own shadow log. Without a `mode: enforce` entry this reads nothing.
+    // A policy that does not load holds no approval, so it admits nothing.
+    let reuse_policy = forge_flowd::config::load_policy_config(&policy_path)
+        .map(|policy| policy.check_reuse)
+        .unwrap_or_default();
+    let shadow_dir = durable.as_ref().map(|d| d.storage_dir().to_path_buf());
+    let reuse_enforced = match forge_flowd::reuse_enforce::admit_enforcement(
+        &reuse_policy,
+        &shadow_dir.unwrap_or_default(),
+        install_profile,
+        forge_flowd::config::unix_now(),
+    ) {
+        Ok(admitted) => admitted,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let shared_session_store = durable
         .as_ref()
         .map(|d| forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::clone(d)));
@@ -967,6 +986,7 @@ fn main() -> ExitCode {
             )
             .with_install_profile(install_profile)
             .with_policy(&policy_cfg)
+            .with_reuse_enforcement(reuse_enforced)
             .with_execution_profiles(execution_profiles.clone())
             .with_cache_root(config.cache_root.clone())
             .with_build_context_grants(config.build_contexts.clone())

@@ -211,7 +211,7 @@ pub struct AttemptEngine {
     workspace_removal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
-    install_profile: forge_flowd_protocol::InstallProfile,
+    pub(crate) install_profile: forge_flowd_protocol::InstallProfile,
     /// The operator's `workflow_registration` entries, and the versions calls registered under them
     /// (`crate::workflow_versions`).
     pub(crate) registration_grants: Vec<crate::workflow_versions::RegistrationGrant>,
@@ -220,6 +220,8 @@ pub struct AttemptEngine {
     pub(crate) workflow_secret_grants: Vec<crate::workflow_versions::WorkflowSecretGrant>,
     /// The operator's `check_reuse` entries (`crate::check_reuse`).
     pub(crate) reuse_grants: Vec<crate::check_reuse::ReuseGrant>,
+    /// The projects whose `mode: enforce` was admitted at load (`crate::reuse_enforce`). Empty today.
+    pub(crate) reuse_enforced: Vec<crate::reuse_enforce::EnforcedProject>,
     /// The commit this daemon was built from, an input of every reuse fingerprint.
     pub(crate) build_stamp: String,
     /// The configured execution profiles (`crate::profile_limits`); a
@@ -272,6 +274,7 @@ impl AttemptEngine {
             registration_grants: Vec::new(),
             workflow_secret_grants: Vec::new(),
             reuse_grants: Vec::new(),
+            reuse_enforced: Vec::new(),
             build_stamp: forge_core::GIT_COMMIT.to_string(),
             versions,
             projects: Arc::new(projects),
@@ -462,7 +465,7 @@ impl AttemptEngine {
     /// Reserve the project's one execution slot. The reservation is
     /// in-memory; the durable record written later is what survives a
     /// restart (`reconcile`).
-    fn reserve_slot(
+    pub(crate) fn reserve_slot(
         &self,
         project_id: &str,
         execution_id: OperationId,
@@ -622,7 +625,7 @@ impl AttemptEngine {
 
     /// Verify that the immutable source object exists in the registered
     /// repository (fetching first when needed) and return its object format.
-    fn resolve_source(
+    pub(crate) fn resolve_source(
         &self,
         project: &RegisteredProject,
         oid: &str,

@@ -58,6 +58,7 @@ pub mod proxy;
 pub(crate) mod push_probe;
 pub mod receipt;
 pub mod reconcile;
+pub mod reuse_enforce;
 pub mod revocation;
 pub mod run_cancel;
 pub mod runtime_identity;
