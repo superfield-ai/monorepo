@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::cargo_check::CheckRunner;
+use crate::cargo_check::{CheckRequest, CheckRunner};
 use crate::error::SharpError;
 use crate::gitlib::{self, ChangeKind, ObjectId, Repo};
 use crate::land;
@@ -41,8 +41,6 @@ pub enum ForgeUnsupported {
     EquivalenceUnknown(String),
     #[error("symbol selection cannot place this change: {reasons:?}")]
     SelectionFallsBack { reasons: Vec<String> },
-    #[error("symbol selection needs a working tree, cargo metadata and rust-analyzer, so it cannot run from a commit of a bare repository")]
-    SelectionNeedsWorkingTree,
     #[error("the merge gate does not prove that this language compiles: {0}")]
     NoCompileGate(String),
     #[error(
@@ -737,13 +735,12 @@ pub fn equal_by_meaning(
 
 // Plan: sharp-forge-select-from-commit (forge plan section 5 Sharp, section 4.6 step 2)
 // Intent: the forge holds bare repositories, and asks which tests a commit range reaches.
-// Approach: Sharp materialises the head tree in a scratch directory it owns, runs `symbol_graph::select` there,
-//           and removes it. The caller names two commits and never a path. Running cargo and rust-analyzer over
-//           pushed code needs the sandbox the land gate uses, so that part is not here.
-// Status: `path_fallbacks` is implemented and untested. It repeats the path rules of
-//         `symbol_graph::changed_files`, which needs a working tree. `select_from_commit` always refuses: with
-//         those reasons when there are any, and else because the walk cannot run. `symbol-selection` itself
-//         stays in shadow mode and decides nothing.
+// Approach: Sharp writes the head tree and a small repository of the two commits into a scratch directory it owns,
+//           and runs the `sharp symbol-selection` program there through the caller's `CheckRunner`. So cargo and
+//           rust-analyzer meet pushed code behind the same trust boundary as the land gate. The caller names two
+//           commits and never a path. The scratch directory is removed.
+// Status: implemented, compile only, untested. `symbol-selection` itself is unchanged: it stays in shadow mode
+//         and decides nothing.
 /// A selection asked by commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectionFromCommit {
@@ -775,14 +772,89 @@ pub fn path_fallbacks(sources: &[ChangedSource]) -> Vec<String> {
     reasons
 }
 
-/// Select the tests a commit range reaches, from a bare repository. Always refused.
-pub fn select_from_commit(request: &SelectionFromCommit) -> Result<SymbolSelection, ForgeError> {
+/// The most time one selection may take. The merge-run contract gives up at the same limit
+/// (`docs/engineering-strategy.md`, "Symbol-level merge runs").
+const SELECTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether a file at `path` tells cargo, rustup or rust-analyzer which programs to run. A branch with one could
+/// choose its own answer, inside the sandbox too.
+fn configures_tools(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or("");
+    matches!(
+        name,
+        "rust-toolchain" | "rust-toolchain.toml" | "rust-analyzer.toml" | ".rust-analyzer.toml"
+    ) || (matches!(name, "config" | "config.toml") && parts.next() == Some(".cargo"))
+}
+
+/// Select the tests a commit range reaches, from a bare repository. `sharp_program` is the `sharp` binary as
+/// `runner` finds it. Every range it cannot place is a refusal with the reasons, never a shorter list. Blocking:
+/// it starts its own runtime.
+///
+/// The two tools get no network, so a tree whose dependencies the runner does not hold is refused.
+pub fn select_from_commit(
+    request: &SelectionFromCommit,
+    sharp_program: &str,
+    runner: &dyn CheckRunner,
+) -> Result<SymbolSelection, ForgeError> {
     let sources = changed_sources(&request.repo, &request.base_oid, &request.head_oid)?;
-    let reasons = path_fallbacks(&sources);
+    let repo = open_repo(&request.repo)?;
+    let (base, head) = (
+        commit(&repo, &request.base_oid)?,
+        commit(&repo, &request.head_oid)?,
+    );
+    let mut reasons = path_fallbacks(&sources);
+    for entry in gitlib::read_tree(&repo, head.tree)? {
+        if configures_tools(&entry.path) {
+            reasons.push(format!("the tree configures its own tools: {}", entry.path));
+        }
+    }
     if !reasons.is_empty() {
         return Err(ForgeUnsupported::SelectionFallsBack { reasons }.into());
     }
-    Err(ForgeUnsupported::SelectionNeedsWorkingTree.into())
+    let io = |e: std::io::Error| ForgeError::Repository(format!("scratch directory: {e}"));
+    let scratch = tempfile::Builder::new()
+        .prefix("sharp-select-")
+        .tempdir()
+        .map_err(io)?;
+    let (dir, target) = (scratch.path().join("tree"), scratch.path().join("target"));
+    std::fs::create_dir(&target).map_err(io)?;
+    gitlib::export_working_copy(&repo, &dir, &[base.id, head.id])?;
+    // The metadata goes through a pipe, because the sandbox mounts the tree read-only.
+    let script = "cargo metadata --format-version 1 --offline | \
+                  \"$0\" symbol-selection --base \"$1\" --head \"$2\" --metadata /dev/stdin";
+    let command = [
+        "sh",
+        "-c",
+        script,
+        sharp_program,
+        &request.base_oid,
+        &request.head_oid,
+    ];
+    let check = CheckRequest {
+        workspace_root: dir,
+        target_dir: Some(target),
+        command: Some(command.iter().map(|s| s.to_string()).collect()),
+        env: vec![("CARGO_NET_OFFLINE".into(), "true".into())],
+        timeout: Some(SELECTION_LIMIT),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(io)?;
+    let out = rt.block_on(runner.run(&check))?;
+    let selection = serde_json::from_str::<SymbolSelection>(out.stdout.trim());
+    match (out.success, selection) {
+        (true, Ok(s)) if !s.fallback => Ok(s),
+        (true, Ok(s)) => Err(ForgeUnsupported::SelectionFallsBack {
+            reasons: s.fallback_reason.into_iter().collect(),
+        }
+        .into()),
+        _ => Err(ForgeUnsupported::SelectionFallsBack {
+            reasons: vec![format!("the selection did not run: {}", out.stderr.trim())],
+        }
+        .into()),
+    }
 }
 
 // ── The gate and its cost ───────────────────────────────────────────────────

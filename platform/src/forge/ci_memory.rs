@@ -114,11 +114,16 @@ pub fn forecast(check: &Check, range: &ChangeRange) -> Result<Forecast, ForgeErr
                 base_oid: range.base_oid.clone(),
                 head_oid: range.head_oid.clone(),
             };
-            out.may_reach
-                .push(match sharp_forge::select_from_commit(&request) {
+            out.may_reach.push(
+                match sharp_forge::select_from_commit(
+                    &request,
+                    "sharp",
+                    &sharp::cargo_check::SandboxedCheck::from_env(),
+                ) {
                     Ok(_) => "a selection was made, and nothing here reads it yet".to_string(),
                     Err(e) => e.to_string(),
-                });
+                },
+            );
         }
         CheckKind::Command => match &check.last_incarnation {
             None => out

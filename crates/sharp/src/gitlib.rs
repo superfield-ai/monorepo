@@ -1873,6 +1873,23 @@ fn copy_objects(src: &Repo, dst: &Repo, ids: &[ObjectId]) -> Result<usize, Sharp
     Ok(n)
 }
 
+/// Make `dir` a working copy of the last of `commits`: its files, and a repository of its own that holds each
+/// commit and its tree. No earlier history comes along, and `src` is only read.
+pub fn export_working_copy(src: &Repo, dir: &Path, commits: &[ObjectId]) -> Result<(), SharpError> {
+    let Some(last) = commits.last() else {
+        return Err(SharpError::Usage("no commit to export".into()));
+    };
+    checkout_tree(src, read_commit(src, *last)?.tree, dir)?;
+    let dst = Repo::new(gix::init(dir).map_err(g)?);
+    let has = |id: ObjectId| dst.inner.has_object(id.0);
+    let mut ids = commits.to_vec();
+    let mut seen = HashSet::new();
+    for c in commits {
+        tree_objects(src, read_commit(src, *c)?.tree, &has, &mut seen, &mut ids)?;
+    }
+    copy_objects(src, &dst, &ids).map(|_| ())
+}
+
 fn set_head_symbolic(repo: &Repo, target: &str) -> Result<(), SharpError> {
     let edit = RefEdit {
         change: Change::Update {
