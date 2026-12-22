@@ -10,11 +10,12 @@ tier: grant
 fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: "__NAME__"}
 runtime:
   root: "@ROOT@/melt"
+  # Only the root tier reads the cgroup line.
   cgroup: /sys/fs/cgroup/melt
 services:
   - name: server
     image: registry.example/__NAME__-server:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
-    layout: /var/tmp/melt-dev/__NAME__/layouts/server
+    layout: __HOST_DIR__/dev/layouts/server
     entrypoint: [/app/__NAME__-server]
     # The one user a melt-built image names. A native spec names it without a group.
     user: "65532"
