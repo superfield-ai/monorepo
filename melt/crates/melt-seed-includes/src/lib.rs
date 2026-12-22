@@ -24,6 +24,11 @@ pub const INCLUDES: &[(&str, &[&str])] = &[
     ),
     ("melt-auth/password", melt_auth::password::PASSWORD_DDL),
     ("melt-auth/passkey", melt_auth::passkey::PASSKEY_DDL),
+    ("melt-auth/recovery", melt_auth::recovery_flow::RECOVERY_DDL),
+    (
+        "melt-auth/support-recovery",
+        melt_auth::support_recovery::SUPPORT_DDL,
+    ),
     ("melt-queue", melt_queue::QUEUE_DDL),
 ];
 
@@ -58,13 +63,15 @@ mod tests {
             assert_eq!(schema.statements, ddl.to_vec(), "{name}");
             names.push(*name);
         }
-        // The four names the schema file documents, and no other.
+        // The names the schema file documents, and no other.
         assert_eq!(
             names,
             [
                 "melt-auth/authenticator",
                 "melt-auth/password",
                 "melt-auth/passkey",
+                "melt-auth/recovery",
+                "melt-auth/support-recovery",
                 "melt-queue"
             ]
         );

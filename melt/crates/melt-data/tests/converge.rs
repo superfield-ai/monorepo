@@ -384,6 +384,58 @@ fn a_changed_function_body_converges() {
 }
 
 #[test]
+fn a_function_with_a_renamed_parameter_converges() {
+    let pg = start();
+    pg.psql("create role caller").unwrap();
+    let grant = "GRANT EXECUTE ON FUNCTION answer(int) TO caller";
+    let (mut db, _) = converges(
+        &pg,
+        "renamed_parameter",
+        &[
+            "CREATE FUNCTION answer(x INT) RETURNS INT LANGUAGE sql AS 'select x + 1'",
+            grant,
+        ],
+        &[
+            "CREATE FUNCTION answer(y INT) RETURNS INT LANGUAGE sql AS 'select y + 1'",
+            grant,
+        ],
+    );
+    assert_eq!(count(&mut db, "select answer(y => 1)"), 2);
+    // A result that is a row of a new table waits for the table.
+    converges(
+        &pg,
+        "new_row_result",
+        &[],
+        &[
+            "CREATE TABLE acct (id INT)",
+            "CREATE FUNCTION pick(OUT r acct) LANGUAGE sql AS 'select null::acct'",
+        ],
+    );
+}
+
+#[test]
+fn recovery_tables_from_before_the_recipient_key_gain_it() {
+    let pg = start();
+    let new: Vec<&str> = melt_auth::recovery_flow::RECOVERY_DDL
+        .iter()
+        .chain(melt_auth::support_recovery::SUPPORT_DDL)
+        .copied()
+        .collect();
+    let old: Vec<String> = new
+        .iter()
+        .map(|sql| {
+            sql.lines()
+                .filter(|l| !l.trim_start().starts_with("recipient_key "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect();
+    let old: Vec<&str> = old.iter().map(String::as_str).collect();
+    assert_ne!(old, new);
+    converges(&pg, "recipient_key", &old, &new);
+}
+
+#[test]
 fn a_changed_view_converges() {
     let pg = start();
     converges(
@@ -600,6 +652,43 @@ fn a_killed_run_leaves_no_scratch_schema_and_no_change() {
     no_scratch(&mut watcher);
     assert_eq!(dump(&mut watcher), before);
     assert_eq!(recorded_version(&mut watcher).unwrap(), Some(1));
+}
+
+/// A row committed while the run waits for the lock on a table it found empty keeps the table, whatever the
+/// session's default isolation.
+#[test]
+fn a_row_that_arrives_while_the_drop_waits_is_kept() {
+    let pg = start();
+    let mut db = new_db(&pg, "late_row");
+    migrate(&mut db, &Schema::new(1, [T, "CREATE TABLE inbox (id INT)"]));
+    db.batch_execute("SET default_transaction_isolation = 'repeatable read'")
+        .unwrap();
+    let pid = count(&mut db, "select pg_backend_pid()");
+    let mut service = conn_to(&pg, "late_row");
+    service
+        .batch_execute("BEGIN; INSERT INTO inbox VALUES (7)")
+        .unwrap();
+    let mut watcher = conn_to(&pg, "late_row");
+    let new = Schema::new(2, [T]);
+    let report = std::thread::scope(|s| {
+        let run = s.spawn(|| apply(&mut db, &new));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !waits(&mut watcher, pid, "inbox", None) {
+            assert!(
+                Instant::now() < deadline && !run.is_finished(),
+                "the run never waited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        service.batch_execute("COMMIT").unwrap();
+        run.join().unwrap()
+    })
+    .unwrap();
+    assert_eq!(
+        report.left,
+        ["table inbox: not in the file and holds data: left in place"]
+    );
+    assert_eq!(count(&mut db, "select count(*) from inbox"), 1);
 }
 
 #[test]

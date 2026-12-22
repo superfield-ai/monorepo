@@ -14,7 +14,8 @@ use super::{Error, Schema};
 pub type Includes<'a> = &'a dyn Fn(&str) -> Option<&'static [&'static str]>;
 
 /// The words and punctuation of `sql` outside comments, literals and dollar-quoted bodies, upper-cased, split
-/// at each top-level `;`. A literal or quoted name becomes the token `?`.
+/// at each top-level `;`. A literal becomes the token `?`. A quoted name stays as written, quotes included, so it
+/// never reads as a keyword.
 fn tokens(sql: &str) -> Result<Vec<Vec<String>>, &'static str> {
     let b = sql.as_bytes();
     let mut statements: Vec<Vec<String>> = vec![Vec::new()];
@@ -45,6 +46,7 @@ fn tokens(sql: &str) -> Result<Vec<Vec<String>>, &'static str> {
                 && i > 0
                 && matches!(b[i - 1], b'e' | b'E')
                 && (i < 2 || !word(b[i - 2]));
+            let start = i;
             i += 1;
             loop {
                 match b.get(i) {
@@ -56,7 +58,11 @@ fn tokens(sql: &str) -> Result<Vec<Vec<String>>, &'static str> {
                 }
             }
             i += 1;
-            statements[last].push("?".into());
+            statements[last].push(if c == b'"' {
+                sql[start..i].into()
+            } else {
+                "?".into()
+            });
         } else if c == b'$' && next.is_some_and(|n| n == b'$' || word(n) && !n.is_ascii_digit()) {
             let end = i + 1 + b[i + 1..].iter().position(|&x| !word(x)).unwrap_or(0);
             if b.get(end) != Some(&b'$') {
@@ -194,24 +200,21 @@ pub(super) fn grantees(statements: &[String]) -> Vec<String> {
         if parsed.first().and_then(|w| w.first()).map(String::as_str) != Some("GRANT") {
             continue;
         }
-        // Quoted role names are read from the text itself, after the last ` TO `.
-        let lower = sql.to_ascii_lowercase();
-        let Some(at) = lower.rfind(" to ").or_else(|| lower.rfind("\nto ")) else {
+        let words = top_level(&parsed[0]);
+        let Some(at) = words.iter().rposition(|w| *w == "TO") else {
             continue;
         };
-        let tail = &sql[at + 4..];
-        let tail = &tail[..tail
-            .to_ascii_lowercase()
-            .find(" with ")
-            .unwrap_or(tail.len())];
-        for name in tail.trim().trim_end_matches(';').split(',') {
-            let name = name.trim();
-            let name = match name.strip_prefix('"') {
-                Some(q) => q.trim_end_matches('"').replace("\"\"", "\""),
-                None if name.eq_ignore_ascii_case("public") => "PUBLIC".into(),
-                None => name.to_ascii_lowercase(),
+        for word in &words[at + 1..] {
+            let name = match *word {
+                "WITH" | "GRANTED" => break,
+                "," | "GROUP" => continue,
+                "PUBLIC" => "PUBLIC".into(),
+                name => match name.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
+                    Some(quoted) => quoted.replace("\"\"", "\""),
+                    None => name.to_ascii_lowercase(),
+                },
             };
-            if !name.is_empty() && !out.contains(&name) {
+            if !out.contains(&name) {
                 out.push(name);
             }
         }
@@ -390,6 +393,27 @@ mod tests {
             "CREATE TABLE t (id INT)".to_string(),
         ];
         assert_eq!(grantees(&s), ["app_rw", "Odd Name", "PUBLIC"]);
+    }
+
+    #[test]
+    fn the_roles_are_read_whatever_space_and_comments_surround_them() {
+        for (sql, want) in [
+            ("GRANT SELECT ON t TO\nreader", &["reader"][..]),
+            ("GRANT SELECT ON t TO\treader", &["reader"]),
+            ("GRANT SELECT ON t\n\tTO\r\n a,\n b;", &["a", "b"]),
+            ("GRANT SELECT ON t TO reader -- back to normal", &["reader"]),
+            (
+                "GRANT SELECT ON t TO reader /* not to writer */",
+                &["reader"],
+            ),
+            ("GRANT SELECT ON t TO /* the service */ reader", &["reader"]),
+            (
+                "GRANT SELECT ON \"to\" TO \"a to b\", \"q\"\"x\" WITH GRANT OPTION",
+                &["a to b", "q\"x"],
+            ),
+        ] {
+            assert_eq!(grantees(&[sql.to_string()]), want, "{sql:?}");
+        }
     }
 
     #[test]

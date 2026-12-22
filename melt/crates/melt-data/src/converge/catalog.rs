@@ -51,7 +51,7 @@ pub struct View {
 pub struct Grant {
     /// `TABLE`, `SEQUENCE` or `FUNCTION`.
     pub kind: String,
-    /// The name, or `name(argument types)` of a function.
+    /// The name, or `name(input argument types)` of a function.
     pub object: String,
     /// The column of a column grant, else empty.
     pub column: String,
@@ -70,7 +70,8 @@ pub struct Catalog {
     pub indexes: BTreeMap<(String, String), String>,
     /// Keyed by table and name.
     pub triggers: BTreeMap<(String, String), String>,
-    /// Keyed by `name(identity arguments)`. The definition names no schema.
+    /// Keyed by `name(input argument types)`, which is what Postgres identifies a routine by: a parameter name
+    /// is not part of it. The definition names no schema.
     pub functions: BTreeMap<String, String>,
     pub views: BTreeMap<String, View>,
     /// Sequences that back no identity column.
@@ -224,7 +225,7 @@ pub fn read(c: &mut Connection, schema: &str) -> Result<Catalog, PgError> {
     for r in rows(
         c,
         &format!(
-            "SELECT quote_ident(p.proname), pg_get_function_identity_arguments(p.oid), p.prokind::text,
+            "SELECT quote_ident(p.proname), oidvectortypes(p.proargtypes), p.prokind::text,
                     CASE WHEN p.prokind IN ('f', 'p') THEN pg_get_functiondef(p.oid) ELSE '' END
              FROM pg_proc p WHERE {MY_FUNCTIONS}"
         ),
@@ -240,8 +241,7 @@ pub fn read(c: &mut Connection, schema: &str) -> Result<Catalog, PgError> {
         let mut definition = r[3].clone();
         for kind in ["FUNCTION ", "PROCEDURE "] {
             for prefix in [schema.to_string(), quote(schema)] {
-                definition =
-                    definition.replacen(&format!("{kind}{prefix}."), kind, 1);
+                definition = definition.replacen(&format!("{kind}{prefix}."), kind, 1);
             }
         }
         out.functions.insert(signature, definition);
@@ -351,7 +351,7 @@ pub fn read(c: &mut Connection, schema: &str) -> Result<Catalog, PgError> {
     .chain(rows(
         c,
         &format!(
-            "SELECT 'FUNCTION', quote_ident(p.proname) || '(' || pg_get_function_identity_arguments(p.oid) || ')', '',
+            "SELECT 'FUNCTION', quote_ident(p.proname) || '(' || oidvectortypes(p.proargtypes) || ')', '',
                     coalesce(g.rolname::text, 'PUBLIC'), a.privilege_type, a.is_grantable::text
              FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
              LEFT JOIN pg_roles g ON g.oid = a.grantee

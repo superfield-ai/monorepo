@@ -190,7 +190,9 @@ enum Mode {
 
 /// One transaction. It ends in `COMMIT` for a successful apply and in `ROLLBACK` for everything else.
 fn run(c: &mut Connection, schema: &Schema, mode: Mode) -> Result<Report, Error> {
-    c.batch_execute("BEGIN")?;
+    // Read committed, whatever the session's default: a table found empty is asked again after its lock
+    // (`holds_nothing`), and only a new snapshot sees a row committed while the lock was waited for.
+    c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")?;
     let result = converge(c, schema, mode).and_then(|report| {
         if mode == Mode::Apply {
             c.batch_execute("COMMIT")?;

@@ -319,9 +319,11 @@ impl Run<'_> {
             .collect::<Vec<_>>();
         // A function whose argument or result is a row of a new table waits for the tables.
         let (late, early): (Vec<Unit>, Vec<Unit>) = units.into_iter().partition(|u| {
+            // Everything before the body: the arguments and the result type.
+            let header = u.sql[0].split("\n LANGUAGE ").next().unwrap_or("");
             wanted.tables.keys().any(|t| {
                 !live.tables.contains_key(t)
-                    && u.what
+                    && header
                         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                         .any(|word| word == t)
             })
