@@ -17,7 +17,7 @@
 3. **The operator seal.** `--seal-socket SOCKET` sets `Config::seal_service`. `--prior-seal-instance HEX32` names the old store's service instance. The fencing config's `old_instance` is the default, as in `Runtime::restore`. The new instance is the config's `new_instance`.
 4. **The hardened profile is not optional.** `--profile hardened` forces the hardened checkpoint profile (the `--checkpoint-hardened` flag is then redundant), needs `--checkpoint-publisher-seed-file` (ADR 0031), loads the fencing config under the hardened profile (it refuses `unfenced_activation`), and refuses `--development-reset` and `--development-unfenced` before it touches the store. A store whose checkpoint setup is hardened (`--checkpoint-hardened` alone) already refuses `--development-reset` in `Runtime::restore` (`FreshnessRequired`, ADR 0033).
 5. **Numbers.** No wire type, refusal code, audit action or journal record type. New flags only.
-6. **Code.** All in `restore_cli.rs`. `ccsd-ctl.rs` changed its usage text only.
+6. **Code.** All in `restore_cli.rs`. `programs/ccsd_ctl.rs` changed its usage text only.
 
 ## Alternatives
 

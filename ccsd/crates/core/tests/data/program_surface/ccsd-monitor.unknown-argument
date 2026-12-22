@@ -1,0 +1,5 @@
+status 2
+stdout 0
+stderr 264
+ccsd-monitor: unknown flag "--no-such-argument"
+usage: ccsd-monitor --core-socket PATH --monitor-uid UID --source ID --kind file|spool|proxy|container|ci|terminal --path PATH --fingerprint-key-file FILE [--known-secrets-file FILE] [--poll-ms MS] [--proxy-uid UID]

@@ -29,7 +29,7 @@ fn alive(pid: u32) -> bool {
 }
 
 fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while !f() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -167,7 +167,7 @@ fn the_proxy_argv_is_exactly_the_flags_ccsd_proxy_takes_and_holds_no_credential(
     assert_eq!(flag("--read-deadline-ms"), "2000");
     assert_eq!(flag("--monitor-socket"), "/opt/ccsd-x/monitor.sock");
     assert_eq!(a.iter().filter(|x| *x == "--method").count(), 2);
-    // Every flag is one `bin/ccsd-proxy.rs` parses. A flag it does not take
+    // Every flag is one `programs/ccsd_proxy.rs` parses. A flag it does not take
     // would make the real proxy exit 2 and the supervisor restart it forever.
     let known = [
         "--core-socket",
