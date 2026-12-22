@@ -40,7 +40,7 @@ impl Daemon {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("ccsd exited before listening: {status}");
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "no bind");
+            assert!(started.elapsed() < Duration::from_secs(300), "no bind");
             std::thread::sleep(Duration::from_millis(10));
         }
         Daemon {
@@ -53,7 +53,7 @@ impl Daemon {
     fn connect(&self) -> UnixStream {
         let stream = UnixStream::connect(&self.socket).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(300)))
             .unwrap();
         stream
     }

@@ -1,0 +1,1 @@
+usage: ccsd-audit-shipper --core-socket PATH --sink PATH [--sink-uid N] [--verifier PATH] [--poll-ms N]

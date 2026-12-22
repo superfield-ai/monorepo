@@ -37,7 +37,7 @@ pub(crate) struct StoreArgs {
     /// The operator seal service's socket (ADR 0022).
     pub(crate) seal_service: Option<PathBuf>,
     /// Who core accepts behind the seal socket (ADR 0038).
-    pub(crate) seal_peer: ccsd_core::operator_seal::SealPeer,
+    pub(crate) seal_peer: crate::operator_seal::SealPeer,
     pub(crate) admins: BTreeSet<u32>,
     pub(crate) responders: BTreeSet<u32>,
     /// UIDs of the optional MCP interface (ADR 0016).
@@ -62,7 +62,7 @@ pub(crate) struct StoreArgs {
     #[cfg(feature = "test-defeat-rotation-log")]
     pub(crate) defeat_rotation_log: bool,
     /// Writer fencing of a recovered store (ADR 0027).
-    pub(crate) fencing: Option<ccsd_core::runtime::FencingSetup>,
+    pub(crate) fencing: Option<crate::runtime::FencingSetup>,
     /// The external checkpoint store socket, the verifier's public key and
     /// whether a restore takes freshness from the store only (ADR 0031).
     pub(crate) checkpoint: Option<(PathBuf, [u8; 32], bool, Option<PathBuf>)>,
@@ -243,17 +243,17 @@ pub(crate) fn hardened_install_check(args: &Args) -> Result<(), String> {
     let service_uid = args.service_uid.ok_or(
         "hardened startup aborted: core-service-uids: --profile hardened needs --service-uid",
     )?;
-    ccsd_core::install::make_non_dumpable();
-    let facts = ccsd_core::install::RealFacts;
-    let spec = ccsd_core::install::Spec {
-        core_uid: ccsd_core::install::HostFacts::euid(&facts),
+    crate::install::make_non_dumpable();
+    let facts = crate::install::RealFacts;
+    let spec = crate::install::Spec {
+        core_uid: crate::install::HostFacts::euid(&facts),
         service_uid,
         store_dir: store.dir.clone(),
         socket: std::path::absolute(&args.daemon.socket_path)
             .unwrap_or_else(|_| args.daemon.socket_path.clone()),
         programs: store.audit.program().into_iter().collect(),
     };
-    ccsd_core::install::enforce(&spec, &facts)
+    crate::install::enforce(&spec, &facts)
 }
 
 /// The refusal of a hardened start with no operator seal service. The software
@@ -306,8 +306,8 @@ pub(crate) fn seal_peer_of(
     has_service: bool,
     uid: Option<u32>,
     key: Option<[u8; 32]>,
-) -> Result<ccsd_core::operator_seal::SealPeer, String> {
-    use ccsd_core::operator_seal::SealPeer;
+) -> Result<crate::operator_seal::SealPeer, String> {
+    use crate::operator_seal::SealPeer;
     if profile == Profile::Hardened && !has_service && !defeat_hardened_custody() {
         service_uid.ok_or("hardened startup aborted: --profile hardened needs --service-uid")?;
         return Err(HARDENED_NEEDS_SEAL.into());
@@ -363,16 +363,16 @@ impl SealChoice {
     /// capability profile label.
     pub(crate) fn start_line(self) -> String {
         match self {
-            SealChoice::Service => format!("seal: {}", ccsd_core::operator_seal::PROFILE),
+            SealChoice::Service => format!("seal: {}", crate::operator_seal::PROFILE),
             SealChoice::MigrateFromSoftwareKek => format!(
                 "seal: {} (--migrate-from-software-kek: serves only seal migrate and \
                  seal erase-retired)",
-                ccsd_core::seal::SOFTWARE_PROFILE
+                crate::seal::SOFTWARE_PROFILE
             ),
             #[cfg(feature = "test-software-seal")]
             SealChoice::TestSoftware => format!(
                 "seal: {} (--test-software-seal)",
-                ccsd_core::seal::SOFTWARE_PROFILE
+                crate::seal::SOFTWARE_PROFILE
             ),
         }
     }
@@ -575,10 +575,10 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 if b == 0 || r == 0 {
                     return Err(bad());
                 }
-                ccsd_core::journal::set_test_bounds(b, r);
+                crate::journal::set_test_bounds(b, r);
             }
             #[cfg(feature = "test-journal-bounds")]
-            "--test-no-renewal-fold" => ccsd_core::runtime::set_test_no_renewal_fold(),
+            "--test-no-renewal-fold" => crate::runtime::set_test_no_renewal_fold(),
             "--frame-deadline-ms" => {
                 let v = value()?;
                 let ms: u64 = v.parse().map_err(|_| format!("invalid deadline {v:?}"))?;
@@ -1109,7 +1109,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 #[cfg(feature = "test-defeat-rotation-log")]
                 defeat_rotation_log,
                 fencing: match &fencing_file {
-                    Some(p) => Some(ccsd_core::fencing_config::load(p, profile)?),
+                    Some(p) => Some(crate::fencing_config::load(p, profile)?),
                     None => None,
                 },
                 checkpoint,

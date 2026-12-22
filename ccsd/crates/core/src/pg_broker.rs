@@ -53,7 +53,7 @@
 //! does not zeroize them. The `BrokerSecret` itself is zeroized on drop.
 //!
 //! Two authorities decide connections. [`WireCore`] is the production one:
-//! the `ccsd-pg-broker` process (`src/bin/ccsd-pg-broker.rs`), running as the
+//! the `ccsd-pg-broker` process (`src/programs/ccsd_pg_broker.rs`), running as the
 //! configured broker UID, asks core over core's socket with wire types 61 to
 //! 64. Core takes the broker's identity from the socket's kernel peer UID and
 //! refuses any peer that is not the configured broker UID, so only that

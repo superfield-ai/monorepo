@@ -493,6 +493,10 @@ if step "ci gate order" check; then
   # (single-feature-landing-uses-merge-feature-no-push). The self-test runs the defeat runs on fixture copies.
   check bash scripts/check-landing-instructions.sh
   check bash scripts/check-landing-instructions.sh --selftest
+  # The CI plan of 21 December 2026: the strategy, docs/technical/ci-strategy.md and the agent instructions agree
+  # (ci-plan-documents-and-agent-instructions). The self-test runs the defeat runs on fixture copies.
+  check bash scripts/check-ci-strategy.sh
+  check bash scripts/check-ci-strategy.sh --selftest
   check bash tests/ci-image-hand-run-logs-selftest.sh
   # Result reuse on an identical tree: proofs, their keys, and the defeat run (gate-steps-reuse-proofs-for-identical-trees).
   check bash tests/gate-proof-selftest.sh

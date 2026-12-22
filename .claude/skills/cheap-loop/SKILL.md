@@ -59,7 +59,7 @@ Give the worker this, with the feature id and worktree path filled in:
 >
 > 1. The tests the feature adds, by name, then the defeat run.
 > 2. `bash scripts/ci-gates.sh fast`.
-> 3. `bash ci/select-packages.sh`, then `cargo test -p <pkg>` for each selected package. If the change touches documents, also run `docs` mode in the CI image, as `AGENTS.md` shows, with the melt image store mount from "What CI evidence covers" in `docs/engineering-strategy.md`. Never run `ci` mode: that section says it cannot pass by hand. List it in `not_run` as `ci: cannot pass by hand per canon`. That entry does not make the report BLOCKED.
+> 3. For a code change: `bash ci/select-packages.sh`, then `cargo test -p <pkg>` for each selected package. For a docs-only change, follow `AGENTS.md` instead. If a code change also touches documents, run `docs` mode in the CI image, as `AGENTS.md` shows, with the melt image store mount from "What CI evidence covers" in `docs/engineering-strategy.md`. Never run `ci` mode: that section says it cannot pass by hand. List it in `not_run` as `ci: cannot pass by hand per canon`. That entry does not make the report BLOCKED.
 >
 > A test that fails the same way on main's commit without your change is not your failure. Name it in `not_run`, and say whether a plan feature tracks it. The coordinator files one if none does, per "Rules that keep the loop honest" in `docs/engineering-strategy.md`.
 >
@@ -69,7 +69,7 @@ Give the worker this, with the feature id and worktree path filled in:
 
 ## Merge
 
-The coordinator merges. Workers never do. Do this for one GREEN worker at a time.
+The coordinator merges. Workers never do. Do this for one GREEN worker at a time. The steps below are for a code change. Land a docs-only change as "The loop" in `AGENTS.md` says.
 
 1. In the feature worktree, check the branch holds current `main` (`git merge-base --is-ancestor main <branch>`). If not, merge `main` into the branch there. If that changed any file the feature's packages depend on, rerun steps 2 and 3 of the test loop in that worktree. If it fails, send the worker back with the failure (SendMessage) and stop.
 2. Compose a batch of one: `bash scripts/integration-batch.sh create <name> <id>`. The name is not a feature id. It adds the batch worktree under `~/tmp/superfield-worktrees/monorepo/`.

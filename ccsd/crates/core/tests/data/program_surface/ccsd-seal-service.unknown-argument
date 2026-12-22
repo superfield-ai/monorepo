@@ -1,0 +1,4 @@
+status 2
+stdout 0
+stderr 55
+ccsd-seal-service: unknown argument --no-such-argument

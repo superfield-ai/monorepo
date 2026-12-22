@@ -1,6 +1,6 @@
 //! `ccsd-ctl install plan` and `ccsd-ctl install check` (ADR 0030).
 //!
-//! In its own module because `ccsd-ctl.rs` is near the source line ceiling.
+//! In its own module because `programs/ccsd_ctl.rs` is near the source line ceiling.
 //! `plan` prints the operator's root commands and runs none. `check` reads the
 //! real host as the invoking user and exits non-zero when a control fails.
 

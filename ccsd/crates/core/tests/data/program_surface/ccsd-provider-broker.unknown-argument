@@ -1,0 +1,6 @@
+status 2
+stdout 0
+stderr 583
+ccsd-provider-broker: unknown argument "--no-such-argument"
+usage: ccsd-provider-broker --core-socket PATH --broker-uid UID --session-id HEX32 --incarnation-id HEX32 --path VAULT_PATH --app-id N --installation-id N --api-addr IP:PORT --api-tls-ca PEM_FILE --api-tls-name NAME --scope PERMISSION:LEVEL ... --allowed-scope PERMISSION:LEVEL ... --app-key-path VAULT_PATH [--destination NAME] [--upstream-lifetime-secs N] [--poll-ms MS] [--core-timeout-ms MS]
+   or: ccsd-provider-broker ... --forgejo-user NAME --forgejo-admin-file FILE (no --app-id, --installation-id, --app-key-path)
