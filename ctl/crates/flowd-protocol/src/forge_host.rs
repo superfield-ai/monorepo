@@ -102,8 +102,8 @@ pub struct ResolvedWorkflow {
 //           step from a real run.
 // Status: implemented in shadow only, compile only, untested (Hero Pass mode) (`forge_flowd::check_reuse`). Off until
 //         an operator writes a `check_reuse` entry. Every step still runs, and flowd logs what a reuse would have
-//         done. `ReadReusePredictions` reads that log back. Nothing signs this receipt: `RequestReuse` is a named refusal until the owner approves enforcement
-//         after two weeks of clean shadow. The operator's step list is needed and is not enough. flowd cannot see
+//         done. `ReadReusePredictions` reads that log back. Nothing signs this receipt: `RequestReuse` is a named
+//         refusal until the owner approves enforcement after two weeks of clean shadow. The operator's step list is needed and is not enough. flowd cannot see
 //         flake audits, so each decision is to run. The hosted verifier knows no such schema and refuses it.
 /// The schema of a reuse receipt. It is not `flowd.execution-receipt.v2`, and no verifier of that schema reads it.
 pub const REUSE_RECEIPT_SCHEMA: &str = "flowd.reuse-receipt.v1";
