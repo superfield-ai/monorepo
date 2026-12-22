@@ -18,6 +18,9 @@
 //! and the worker drains the queue into the ledger ([`drain`]). melt-queue delivers at least once; the
 //! ledger's key makes the effect exactly once.
 //!
+//! **The forge.** A merge queue's run is an ordinary request ([`audit_queue_filing`]), and the bytes of a tenant's
+//! build store are metered in `gb-month` ([`meter_stored_bytes`]). Both are off with the forge.
+//!
 //! **Tenant.** Usage is keyed by the real tenant ID, and each row also names the agent that caused it, so
 //! two agents in one tenant share one balance and one bill. Rows written before that key hold an agent ID
 //! in `tenant_id` and no `agent_id`; the data moves in `moves.rs` re-key them, and until they do, every read
@@ -30,6 +33,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
+use superfield_platform::forge::build_cache::{
+    require_storage_price, STORAGE_SERVICE, STORAGE_UNIT,
+};
+use superfield_platform::forge::build_store::TenantStore;
+use superfield_platform::forge::members::{require_queue_run_billing, QueueFiling};
+use superfield_platform::forge::ForgeError;
+use uuid::Uuid;
 
 /// melt-queue's agent type for usage events, and the one job type.
 pub const QUEUE_AGENT: &str = "usage_ledger";
@@ -672,6 +682,238 @@ pub fn tenant_totals(c: &mut Connection, tenant_id: &str) -> Result<Vec<Total>, 
             })
         })
         .collect()
+}
+
+// ---- What the forge meters ----
+
+// Plan: platform-forge-queue-actor-and-billing (forge plan §4.3 "Choice, from canon"; working default 3)
+// Intent: a queue run bills its tenant, its usage row names the agent that entered the ticket, and the record says
+//         the queue filed it.
+// Approach: the queue files an ordinary service request whose agent is the entering agent. So admission, the 402 gate
+//           and `requests::record_completion_usage` are the ones every request has, and one filed run is one unit.
+//           The system actor is on the audit row, written in the transaction that admits the request.
+// Status: implemented, compile only, untested. No caller: the queue's runner is not built.
+/// Record that the queue filed `request_id`, on the caller's open transaction. An error means the caller must roll
+/// back. It refuses a request that would bill another tenant or name another agent, one that pins no price, and one
+/// whose agent is retired.
+#[allow(dead_code)]
+pub fn audit_queue_filing(
+    c: &mut Connection,
+    filing: &QueueFiling,
+    request_id: &Uuid,
+    ticket: &str,
+    candidate_oid: &str,
+) -> Result<(), BillingError> {
+    require_queue_run_billing(filing).map_err(|e| BillingError::Invalid(e.to_string()))?;
+    let detail = serde_json::json!({
+        "tenant_id": filing.tenant.to_string(),
+        "entered_by": filing.entered_by.to_string(),
+        "ticket": ticket,
+        "candidate": candidate_oid,
+    })
+    .to_string();
+    let written = c.query(
+        "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, detail)
+         select 'forge.queue.file_run', $4, $5, 'service_request', r.request_id::text, 'allowed', $6::jsonb
+         from service_requests r join agents a on a.agent_id = r.agent_id and a.tenant_id = r.tenant_id
+         where r.request_id = $1::uuid and r.tenant_id = $2::uuid and r.agent_id = $3::uuid
+           and r.price_version is not null and r.usage_identity is not null and a.retired_at is null
+         returning resource_id",
+        &[
+            Some(&request_id.to_string()),
+            Some(&filing.tenant.to_string()),
+            Some(&filing.entered_by.to_string()),
+            Some(filing.filed_by()),
+            Some(melt_core::ActorKind::System.as_str()),
+            Some(&detail),
+        ],
+    )?;
+    if written.rows.len() == 1 {
+        Ok(())
+    } else {
+        invalid(
+            "the filed request does not bill the filing's tenant and name its live entering agent",
+        )
+    }
+}
+
+/// The price version in force, when it prices this service and unit.
+pub fn version_pricing(
+    c: &mut Connection,
+    service: &str,
+    unit: &str,
+) -> Result<Option<u32>, BillingError> {
+    let r = c.query(
+        "select price_version::text from prices
+         where price_version = (select max(version) from price_versions) and service = $1 and unit = $2",
+        &[Some(service), Some(unit)],
+    )?;
+    Ok(r.rows
+        .first()
+        .and_then(|row| row[0].as_deref()?.parse().ok()))
+}
+
+/// The byte-hours of one `gb-month`: 10^9 bytes for 730 hours, a twelfth of a 365-day year.
+const BYTE_HOURS_PER_UNIT: u64 = 1_000_000_000 * 730;
+
+// Plan: platform-forge-build-store (forge plan §4.7 item 9)
+// Intent: a tenant's stored bytes are usage like any other: priced by the catalog, in one ledger, once.
+// Approach: one sample an hour adds the store's bytes to a running sum, and each whole unit of the sum becomes one
+//           ledger quantity. What was billed is read back from the ledger, so a crash between the two bills nothing
+//           twice. A price version bills only what was sampled under it. Every loss is the operator's: a missed hour,
+//           a part of a unit when the price changes, and a lost state file are never billed.
+// Status: implemented, compile only, untested. `src/forge_store.rs` calls it when `build_store` is configured. No
+//         price for it exists in source, and with none loaded it refuses and samples nothing.
+/// The meter's state between two samples.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageMeter {
+    price_version: u32,
+    /// The units the ledger already held under this version when this state began.
+    units_before: u64,
+    byte_hours: u64,
+    /// The hour of the last sample, counted from the Unix epoch.
+    last_hour: u64,
+}
+
+impl StorageMeter {
+    /// Every unit used under this price version.
+    fn units(&self) -> u64 {
+        self.units_before
+            .saturating_add(self.byte_hours / BYTE_HOURS_PER_UNIT)
+    }
+}
+
+/// Why stored bytes were not metered.
+#[derive(Debug)]
+pub enum StorageMeterError {
+    Forge(ForgeError),
+    Billing(BillingError),
+}
+
+impl fmt::Display for StorageMeterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageMeterError::Forge(e) => write!(f, "{e}"),
+            StorageMeterError::Billing(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<ForgeError> for StorageMeterError {
+    fn from(e: ForgeError) -> Self {
+        StorageMeterError::Forge(e)
+    }
+}
+
+impl From<BillingError> for StorageMeterError {
+    fn from(e: BillingError) -> Self {
+        StorageMeterError::Billing(e)
+    }
+}
+
+impl From<PgError> for StorageMeterError {
+    fn from(e: PgError) -> Self {
+        StorageMeterError::Billing(BillingError::Pg(e))
+    }
+}
+
+/// Sample a tenant's store for the hour `hour`, counted from the Unix epoch, and record every whole unit not yet in
+/// the ledger. With no price in force it refuses with `forge_storage_not_priced`, before it samples. The usage row
+/// names the agent whose build last warmed the store.
+pub fn meter_stored_bytes(
+    c: &mut Connection,
+    store: &TenantStore<'_>,
+    tenant: Uuid,
+    hour: u64,
+) -> Result<Option<LedgerEntry>, StorageMeterError> {
+    c.batch_execute("begin")?;
+    let metered = metered_in_transaction(c, store, tenant, hour);
+    match metered {
+        Ok(entry) => {
+            c.batch_execute("commit")?;
+            Ok(entry)
+        }
+        Err(e) => {
+            let _ = c.batch_execute("rollback");
+            Err(e)
+        }
+    }
+}
+
+fn metered_in_transaction(
+    c: &mut Connection,
+    store: &TenantStore<'_>,
+    tenant: Uuid,
+    hour: u64,
+) -> Result<Option<LedgerEntry>, StorageMeterError> {
+    // No price version is loaded until this ends, so `record` uses the version read here.
+    c.batch_execute("lock table price_versions in share mode")?;
+    let version =
+        require_storage_price(version_pricing(c, STORAGE_SERVICE, STORAGE_UNIT)?)?.version();
+    let tenant_id = tenant.to_string();
+    let billed: u64 = c
+        .query(
+            "select coalesce(sum(quantity), 0)::text from usage_ledger
+             where tenant_id = $1 and service = $2 and unit = $3 and price_version = $4::int",
+            &[
+                Some(&tenant_id),
+                Some(STORAGE_SERVICE),
+                Some(STORAGE_UNIT),
+                Some(&version.to_string()),
+            ],
+        )?
+        .rows
+        .first()
+        .and_then(|row| row[0].as_deref()?.parse().ok())
+        .ok_or_else(|| BillingError::Invalid("the billed storage does not parse".into()))?;
+    let bytes = store.stats()?.bytes;
+    let agent = store.last_warmed_by()?;
+    if bytes > 0 && agent.is_none() {
+        return Err(ForgeError::failed(
+            "forge_store_usage_names_no_agent",
+            "the store holds bytes no recorded build added",
+        )
+        .into());
+    }
+    let mut meter = store
+        .read_meter::<StorageMeter>()?
+        .filter(|m| m.price_version == version)
+        .unwrap_or(StorageMeter {
+            price_version: version,
+            units_before: billed,
+            byte_hours: 0,
+            last_hour: 0,
+        });
+    if hour > meter.last_hour {
+        meter.byte_hours = meter
+            .byte_hours
+            .checked_add(bytes)
+            .ok_or_else(|| BillingError::Invalid("the stored byte-hours overflow".into()))?;
+        meter.last_hour = hour;
+        store.write_meter(&meter)?;
+    }
+    let units = meter.units();
+    let (Some(quantity), Some(agent)) = (units.checked_sub(billed).filter(|q| *q > 0), agent)
+    else {
+        return Ok(None);
+    };
+    let recorded = record(
+        c,
+        &UsageEvent {
+            idempotency_key: format!("{STORAGE_SERVICE}:{tenant_id}:v{version}:{units}"),
+            tenant_id,
+            agent_id: agent.to_string(),
+            service: STORAGE_SERVICE.to_string(),
+            unit: STORAGE_UNIT.to_string(),
+            quantity,
+            model: None,
+        },
+    )?;
+    Ok(match recorded {
+        Recorded::New(entry) => Some(entry),
+        Recorded::Replayed(_) => None,
+    })
 }
 
 // ---- The queue ----
