@@ -17,16 +17,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::cargo_check::CheckRunner;
 use crate::error::SharpError;
 use crate::gitlib::{self, ChangeKind, ObjectId, Repo};
-use crate::projection_git::term_id;
+use crate::land;
+use crate::projection_git::{self, term_id, Sides};
 use crate::symbol_graph::SymbolSelection;
 
 /// Why Sharp cannot serve a forge request today.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ForgeUnsupported {
-    #[error("sharp composes no queue candidate: it merges one branch over one target")]
-    NoBatchCompose,
     #[error("a push to this repository can write refs/sharp or refs/notes/sharp, which sharp trusts: prepare_plain_push was not run, or could not close it")]
     PushMayWriteSharpRefs,
     #[error("{0} was here before pushes to sharp's own refs were closed, so nobody can say who wrote it")]
@@ -60,11 +60,20 @@ pub enum ForgeError {
     /// The repository could not be read.
     #[error("repository: {0}")]
     Repository(String),
+    /// The gate runs a member's code, and no sandbox can hold it. Nothing ran on the host instead.
+    #[error("no sandbox for the gate: {0}")]
+    NoSandbox(String),
+    /// The gate command could not be started, so no member was judged.
+    #[error("the gate did not run: {0}")]
+    GateDidNotRun(String),
 }
 
 impl From<SharpError> for ForgeError {
     fn from(e: SharpError) -> Self {
-        ForgeError::Repository(e.to_string())
+        match e {
+            SharpError::SandboxUnavailable(why) => ForgeError::NoSandbox(why),
+            e => ForgeError::Repository(e.to_string()),
+        }
     }
 }
 
@@ -207,13 +216,15 @@ pub fn changed_sources(
 // Plan: sharp-forge-compose-candidate (forge plan section 5 Sharp, section 4.5)
 // Intent: the queue hands Sharp trunk and an ordered list of branches. It gets one candidate commit, and for
 //         each branch either "merged" or the terms Sharp could not settle.
-// Approach: fold `projection_git::compute_with` over the members in order, each on the tree the earlier members
-//           made. A member with an open term is left out and reported, and the fold continues. The queue stays
-//           forgectl's (owner decision, 13 October 2026: Sharp is not a merge queue).
+// Approach: fold `projection_git::merge_tips` over the members in order, each on a two-parent merge commit the
+//           earlier members made. A member with an open term is left out and reported, and the fold continues.
+//           The gate runs once on the last tree. Only when it refuses does the fold run again with a gate for
+//           each member, so the member that breaks the tree is the one that is named. Policy and hooks are
+//           trunk's at every step, never a member's. The queue stays forgectl's (owner decision, 13 October
+//           2026: Sharp is not a merge queue).
 //           `preview_candidate` is the same fold with Git's own three-way tree merge as the only merge step. It
-//           keeps its objects in memory, so it can answer before the ladder is in the default build.
-// Status: `preview_candidate` is implemented and untested. It returns no commit id, because it made none that
-//         exists on disk. `compose_candidate` refuses: the ladder and the gate are behind the feature.
+//           keeps its objects in memory and runs nothing.
+// Status: implemented, compile only, untested. Landing the candidate is the queue's compare-and-swap, not here.
 /// One branch the queue wants in a candidate, in queue order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateMember {
@@ -235,41 +246,266 @@ pub struct CandidateRequest {
     pub members: Vec<CandidateMember>,
 }
 
-/// One term with no settled answer.
+/// One term with no settled answer: the question a member's author gets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenTerm {
     /// The id `projection_git::term_id` gives the three sides.
     pub term: String,
     pub path: String,
+    /// Why it is open: `both-modified`, `add-add`, `modify-delete`, `rename-related`, `mode`, `submodule`,
+    /// `resource:<name>`, or `gate` when the merged tree failed the gate.
+    pub classification: String,
+    /// The gate's errors, or the other name of a renamed file.
+    pub detail: Option<String>,
+    /// The blob at the merge base, in the member (`ours`), and in trunk plus the members before it (`theirs`).
+    /// `None` when the side has no such file.
+    pub base_oid: Option<String>,
+    pub ours_oid: Option<String>,
+    pub theirs_oid: Option<String>,
+}
+
+impl OpenTerm {
+    fn of(t: &crate::projection_git::Term) -> OpenTerm {
+        let hex = |id: Option<ObjectId>| id.map(|i| i.to_hex());
+        OpenTerm {
+            term: t.term.clone(),
+            path: t.path.clone(),
+            classification: t.classification.clone(),
+            detail: t.detail.clone(),
+            base_oid: hex(t.base),
+            ours_oid: hex(t.ours),
+            theirs_oid: hex(t.theirs),
+        }
+    }
 }
 
 /// What happened to one member of a composed candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MemberOutcome {
-    /// The member is in the candidate tree.
+    /// The candidate holds every commit of the member. It may have been in trunk already.
     Merged,
     /// The member is left out. The members behind it were composed without it.
     Question { terms: Vec<OpenTerm> },
     /// The member's ref no longer names `head_oid`. `None` when the ref is gone.
     Moved { observed_oid: Option<String> },
+    /// The member shares no commit with trunk, so there is nothing to merge over.
+    NoCommonAncestor,
 }
 
-/// The candidate and the fate of each member. `candidate_oid` proves the merged tree compiles when the gate
-/// ran. It proves nothing about behavior (`docs/merge-conflict-taxonomy.md`).
+/// The candidate and the fate of each member, in the order asked. A gate that passed proves the merged tree
+/// compiles. It proves nothing about behavior (`docs/merge-conflict-taxonomy.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateReport {
     pub trunk_oid: String,
-    /// The commit that holds trunk plus every merged member. `None` when no member merged.
+    /// The commit that holds trunk plus every merged member. `None` when no member added a commit to trunk. No
+    /// ref names it, so the consumer lands it or names it before `git gc` drops it (two weeks by default).
     pub candidate_oid: Option<String>,
     pub members: Vec<(String, MemberOutcome)>,
-    /// Whether the compile gate ran on the candidate tree.
+    /// Whether a gate command ran on the candidate tree and passed. `false` when trunk names no gate.
     pub gated: bool,
 }
 
-/// Compose a queue candidate. Always refused: Sharp has no batch.
-pub fn compose_candidate(_request: &CandidateRequest) -> Result<CandidateReport, ForgeUnsupported> {
-    Err(ForgeUnsupported::NoBatchCompose)
+/// Trunk plus the members merged so far.
+struct Stack {
+    tip: gitlib::Commit,
+    gated: bool,
+}
+
+/// Compose one candidate from trunk and `members`, in order. It writes objects. It moves no ref and logs no
+/// operation. The same request on the same repository gives the same commit.
+///
+/// The gate is trunk's and it runs members' code through `runner`. With no sandbox the whole call is refused
+/// ([`ForgeError::NoSandbox`]). Blocking: it starts its own runtime for the gate.
+pub fn compose_candidate(
+    request: &CandidateRequest,
+    runner: &dyn CheckRunner,
+) -> Result<CandidateReport, ForgeError> {
+    require_plain_push_merge(&request.repo)?;
+    let repo = open_repo(&request.repo)?;
+    let trunk = commit(&repo, &request.trunk_oid)?;
+    if branch_target(&repo, &request.trunk_ref)? != Some(trunk.id) {
+        return Err(ForgeError::Request(format!(
+            "{} no longer names {}",
+            request.trunk_ref, request.trunk_oid
+        )));
+    }
+    // Every ref is read once, here. A push during the fold changes the next candidate, not this one.
+    let mut heads = Vec::new();
+    for member in &request.members {
+        let wanted =
+            ObjectId::from_hex(&member.head_oid).map_err(|e| ForgeError::Request(e.to_string()))?;
+        let observed = branch_target(&repo, &member.branch_ref)?;
+        heads.push(if observed == Some(wanted) {
+            Ok(gitlib::read_commit(&repo, wanted)?)
+        } else {
+            Err(MemberOutcome::Moved {
+                observed_oid: observed.map(|id| id.to_hex()),
+            })
+        });
+    }
+    let (mut stack, mut outcomes) = fold(&repo, &trunk, request, &heads, None)?;
+    if stack.tip.id != trunk.id {
+        let report = run_gate(&repo, stack.tip.tree, trunk.id, runner)?;
+        if report.passed() {
+            stack.gated = report.command.is_some();
+        } else {
+            (stack, outcomes) = fold(&repo, &trunk, request, &heads, Some(runner))?;
+        }
+    }
+    Ok(CandidateReport {
+        trunk_oid: request.trunk_oid.clone(),
+        candidate_oid: (stack.tip.id != trunk.id).then(|| stack.tip.id.to_hex()),
+        members: request
+            .members
+            .iter()
+            .map(|m| m.ticket.clone())
+            .zip(outcomes)
+            .collect(),
+        gated: stack.gated,
+    })
+}
+
+/// One pass over the members. With `gate`, each step is gated before it joins the stack.
+fn fold(
+    repo: &Repo,
+    trunk: &gitlib::Commit,
+    request: &CandidateRequest,
+    heads: &[Result<gitlib::Commit, MemberOutcome>],
+    gate: Option<&dyn CheckRunner>,
+) -> Result<(Stack, Vec<MemberOutcome>), ForgeError> {
+    let mut stack = Stack {
+        tip: trunk.clone(),
+        gated: false,
+    };
+    let mut trunk_fails = None;
+    let mut outcomes = Vec::new();
+    for (member, head) in request.members.iter().zip(heads) {
+        let head = match head {
+            Ok(head) => head,
+            Err(moved) => {
+                outcomes.push(moved.clone());
+                continue;
+            }
+        };
+        let merged = projection_git::merge_tips(repo, head, &stack.tip)?;
+        let (Some(base), Some(base_tree)) = (merged.base, merged.base_tree) else {
+            outcomes.push(MemberOutcome::NoCommonAncestor);
+            continue;
+        };
+        if base == head.id {
+            outcomes.push(MemberOutcome::Merged);
+            continue;
+        }
+        let mut terms = merged.terms;
+        let mut gated = stack.gated && merged.tree == stack.tip.tree;
+        if let (Some(runner), true, false) = (gate, terms.is_empty(), merged.tree == stack.tip.tree)
+        {
+            let report = run_gate(repo, merged.tree, trunk.id, runner)?;
+            gated = report.passed() && report.command.is_some();
+            if !report.passed() {
+                // Trunk may be the one that is broken. The question says so.
+                let broken = match trunk_fails {
+                    Some(known) => known,
+                    None => !run_gate(repo, trunk.tree, trunk.id, runner)?.passed(),
+                };
+                trunk_fails = Some(broken);
+                let why = refusal(&report, broken);
+                let sides = Sides::compute(repo, base_tree, head.tree, stack.tip.tree)?;
+                terms = projection_git::gate_terms(
+                    repo,
+                    &report,
+                    &why,
+                    merged.tree,
+                    head.tree,
+                    stack.tip.tree,
+                    &sides,
+                )?;
+                // A member that only deletes has no file left to name, and it still gets its question.
+                if terms.is_empty() {
+                    for c in &sides.ours {
+                        let (path, theirs) = (&c.path, stack.tip.tree);
+                        let mut t = projection_git::path_term(
+                            repo, path, base_tree, head.tree, theirs, "gate",
+                        )?;
+                        t.detail = Some(why.clone());
+                        terms.push(t);
+                    }
+                }
+                if terms.is_empty() {
+                    return Err(ForgeError::Repository(format!(
+                        "the gate refused {} and it changes no path to name: {why}",
+                        member.branch_ref
+                    )));
+                }
+            }
+        }
+        if !terms.is_empty() {
+            outcomes.push(MemberOutcome::Question {
+                terms: terms.iter().map(OpenTerm::of).collect(),
+            });
+            continue;
+        }
+        let message = format!(
+            "merge {} into {}\n\nMember: {}\n",
+            projection_git::short_ref(&member.branch_ref),
+            projection_git::short_ref(&request.trunk_ref),
+            head.id
+        );
+        // Stamped with the later parent's time, not the clock, so a repeated request gives the same commit.
+        let stamp = stack.tip.time.max(head.time);
+        let parents = [stack.tip.id, head.id];
+        let id = gitlib::write_commit_at(repo, merged.tree, &parents, &message, stamp)?;
+        stack = Stack {
+            tip: gitlib::read_commit(repo, id)?,
+            gated,
+        };
+        outcomes.push(MemberOutcome::Merged);
+    }
+    Ok((stack, outcomes))
+}
+
+/// The gate on one tree. A gate that could not start says nothing about a member, so it is an error.
+fn run_gate(
+    repo: &Repo,
+    tree: ObjectId,
+    trunk: ObjectId,
+    runner: &dyn CheckRunner,
+) -> Result<land::GateReport, ForgeError> {
+    let report = land::gate_with(repo, tree, trunk, runner)?;
+    if report.status == "failed" && report.exit == Some(-1) {
+        return Err(ForgeError::GateDidNotRun(report.stderr.unwrap_or_default()));
+    }
+    Ok(report)
+}
+
+/// How the gate refused a member, for the question's detail.
+fn refusal(report: &land::GateReport, trunk_fails: bool) -> String {
+    let mut why = match report.status.as_str() {
+        "vetoed" => format!(
+            "passed, and trunk's pre-merge hook {} vetoed the merged tree: {}",
+            report
+                .hook
+                .as_deref()
+                .and_then(|h| Path::new(h).file_name())
+                .unwrap_or_default()
+                .to_string_lossy(),
+            report.hook_reason.as_deref().unwrap_or("")
+        ),
+        "timed out" => "ran past its time limit on the merged tree".to_string(),
+        _ => "refused the merged tree".to_string(),
+    };
+    if trunk_fails {
+        why.push_str(". Trunk alone fails too");
+    }
+    // `tsc` prints `src/a.ts(3,7): error TS2554: ...` on stdout.
+    for line in report.stdout.iter().flat_map(|s| s.lines()) {
+        if line.contains("): error TS") {
+            why.push_str("\n");
+            why.push_str(line.trim());
+        }
+    }
+    why
 }
 
 /// What a text-only merge says about one member. It is a forecast for a reader, never a merge result.
@@ -343,6 +579,11 @@ pub fn preview_candidate(request: &CandidateRequest) -> Result<CandidatePreview,
                     .map(|c| OpenTerm {
                         term: term_id(c.base_id, c.ours_id, c.theirs_id),
                         path: c.path.clone(),
+                        classification: c.kind.clone(),
+                        detail: None,
+                        base_oid: c.base_id.map(|i| i.to_hex()),
+                        ours_oid: c.ours_id.map(|i| i.to_hex()),
+                        theirs_oid: c.theirs_id.map(|i| i.to_hex()),
                     })
                     .collect(),
             }

@@ -1,5 +1,6 @@
 //! The merge queue, with Sharp as the engine that composes a candidate (forge plan §4.5).
 
+use sharp::cargo_check::SandboxedCheck;
 use sharp::forge as sharp_forge;
 use uuid::Uuid;
 
@@ -100,7 +101,8 @@ pub trait MergeQueue {
 // Approach: Platform owns this trait, so the forge does not depend on which Sharp verbs are in a build.
 //           `SharpEngine` is the Sharp-backed implementation, over `sharp::forge` in Sharp's default build.
 // Status: `write_set` and `forecast` are implemented in the isolated library, untested, not wired. They read a bare
-//         repository and write nothing. `compose` refuses with Sharp's own reason. `land` cannot run: it takes a
+//         repository and write nothing. `compose` calls Sharp's gate in the sandbox and refuses
+//         a repository without the push guard. Call it from a blocking thread. `land` cannot run: it takes a
 //         `ProtectedGreen`, which has no value.
 /// A text-only forecast of a candidate. It is not a candidate: nothing was compiled, and no commit exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +125,8 @@ pub struct Candidate {
     pub merged: Vec<String>,
     pub questions: Vec<Question>,
     pub moved: Vec<String>,
+    /// Tickets that share no commit with trunk.
+    pub unrelated: Vec<String>,
     /// Whether Sharp's compile gate ran on the candidate. It proves compilation and nothing about behavior.
     pub gated: bool,
 }
@@ -274,14 +278,15 @@ impl MergeEngine for SharpEngine {
         let request = self.request(repo, trunk, members)?;
         sharp_forge::require_plain_push_merge(&request.repo)
             .map_err(|e| sharp_error("sharp-forge-plain-push-merge", e))?;
-        let report = sharp_forge::compose_candidate(&request)
-            .map_err(|e| refused("sharp-forge-compose-candidate", e))?;
+        let report = sharp_forge::compose_candidate(&request, &SandboxedCheck::from_env())
+            .map_err(|e| sharp_error("sharp-forge-compose-candidate", e))?;
         let mut candidate = Candidate {
             trunk_oid: report.trunk_oid,
             candidate_oid: report.candidate_oid,
             merged: Vec::new(),
             questions: Vec::new(),
             moved: Vec::new(),
+            unrelated: Vec::new(),
             gated: report.gated,
         };
         for (ticket, outcome) in report.members {
@@ -291,6 +296,7 @@ impl MergeEngine for SharpEngine {
                     candidate.questions.extend(questions(&ticket, terms))
                 }
                 sharp_forge::MemberOutcome::Moved { .. } => candidate.moved.push(ticket),
+                sharp_forge::MemberOutcome::NoCommonAncestor => candidate.unrelated.push(ticket),
             }
         }
         Ok(candidate)

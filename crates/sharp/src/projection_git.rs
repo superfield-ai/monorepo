@@ -282,47 +282,13 @@ pub fn compute_with(
     let theirs = gitlib::read_commit(repo, target_tip)?;
     let (ours_tree, theirs_tree) = (ours.tree, theirs.tree);
 
-    // 1. merge base
-    let base = gitlib::merge_base(repo, branch_tip, target_tip)?;
-    let base_tree = match base {
-        Some(b) => Some(gitlib::read_commit(repo, b)?.tree),
-        None => None,
-    };
-
-    // 2. tree merge, 3. + 4. the ladder, then memos, per conflicted path
-    let (mut tree, mut terms) = merge_with_ladder(repo, base_tree, ours_tree, theirs_tree)?;
-
-    // A changeset fission deferred (§12) is a conflicted commit: its note
-    // holds the terms it could not settle. The branch inherits them until a
-    // memo (a `resolve` on this branch) settles each one.
-    // A later changeset on the branch that rewrote the path settles it too.
-    let mut inherited: Vec<(String, String, ObjectId)> = Vec::new();
-    let mut rewritten: std::collections::BTreeSet<String> = Default::default();
-    for c in gitlib::rev_walk(repo, &[branch_tip], &[target_tip])? {
-        let Some(note) = load_note(repo, c)? else {
-            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
-            continue;
-        };
-        if note.status != "deferred" {
-            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
-            continue;
-        }
-        for t in note.terms {
-            if terms.iter().any(|x| x.path == t.path) || rewritten.contains(&t.path) {
-                continue;
-            }
-            match memo_get(repo, &t.term)? {
-                Some(blob) => {
-                    let mode = t.ours_mode.clone().unwrap_or_else(|| "100644".into());
-                    inherited.push((t.path.clone(), mode, blob));
-                }
-                None => terms.push(t),
-            }
-        }
-    }
-    if !inherited.is_empty() {
-        tree = gitlib::edit_tree(repo, Some(tree), &inherited, &[])?;
-    }
+    // 1. to 4.: the merge base, the tree merge, the ladder and the memos
+    let TipMerge {
+        base,
+        base_tree,
+        tree,
+        mut terms,
+    } = merge_tips(repo, &ours, &theirs)?;
 
     // The honesty rule (§6.2 item 8): a tree the gate refuses is a dilemma.
     let mut gated_at = None;
@@ -405,6 +371,71 @@ pub fn compute_with(
         commit,
         tree,
         note,
+    })
+}
+
+/// Steps 1 to 4 of §6 over two commits.
+pub(crate) struct TipMerge {
+    pub base: Option<ObjectId>,
+    pub base_tree: Option<ObjectId>,
+    pub tree: ObjectId,
+    pub terms: Vec<Term>,
+}
+
+/// Merge the branch commit `ours` over the target commit `theirs`, with no gate, no commit and no ref.
+/// [`compute_with`] and [`crate::forge::compose_candidate`] both stand on it, so a queue candidate and a
+/// projection give one conflict one term id.
+pub(crate) fn merge_tips(
+    repo: &Repo,
+    ours: &gitlib::Commit,
+    theirs: &gitlib::Commit,
+) -> Result<TipMerge, SharpError> {
+    // 1. merge base
+    let base = gitlib::merge_base(repo, ours.id, theirs.id)?;
+    let base_tree = match base {
+        Some(b) => Some(gitlib::read_commit(repo, b)?.tree),
+        None => None,
+    };
+
+    // 2. tree merge, 3. + 4. the ladder, then memos, per conflicted path
+    let (mut tree, mut terms) = merge_with_ladder(repo, base_tree, ours.tree, theirs.tree)?;
+
+    // A changeset fission deferred (§12) is a conflicted commit: its note
+    // holds the terms it could not settle. The branch inherits them until a
+    // memo (a `resolve` on this branch) settles each one.
+    // A later changeset on the branch that rewrote the path settles it too.
+    let mut inherited: Vec<(String, String, ObjectId)> = Vec::new();
+    let mut rewritten: std::collections::BTreeSet<String> = Default::default();
+    for c in gitlib::rev_walk(repo, &[ours.id], &[theirs.id])? {
+        let Some(note) = load_note(repo, c)? else {
+            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
+            continue;
+        };
+        if note.status != "deferred" {
+            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
+            continue;
+        }
+        for t in note.terms {
+            if terms.iter().any(|x| x.path == t.path) || rewritten.contains(&t.path) {
+                continue;
+            }
+            match memo_get(repo, &t.term)? {
+                Some(blob) => {
+                    let mode = t.ours_mode.clone().unwrap_or_else(|| "100644".into());
+                    inherited.push((t.path.clone(), mode, blob));
+                }
+                None => terms.push(t),
+            }
+        }
+    }
+    if !inherited.is_empty() {
+        tree = gitlib::edit_tree(repo, Some(tree), &inherited, &[])?;
+    }
+    Ok(TipMerge {
+        base,
+        base_tree,
+        tree,
+        terms,
     })
 }
 
@@ -690,7 +721,7 @@ fn resource_terms(
 }
 
 /// A term for `path` from the three trees.
-fn path_term(
+pub(crate) fn path_term(
     repo: &Repo,
     path: &str,
     base_tree: ObjectId,
@@ -754,6 +785,22 @@ fn honesty_terms(
     if !alone.passed() {
         return Ok((Vec::new(), None));
     }
+    let why = "refused the merged tree; the branch alone passes";
+    let terms = gate_terms(repo, &report, why, tree, ours_tree, theirs_tree, s)?;
+    Ok((terms, None))
+}
+
+/// The terms of a merged `tree` the gate refused: one for each file its output names, else for each path both
+/// sides changed, else for each path our side changed.
+pub(crate) fn gate_terms(
+    repo: &Repo,
+    report: &crate::land::GateReport,
+    why: &str,
+    tree: ObjectId,
+    ours_tree: ObjectId,
+    theirs_tree: ObjectId,
+    s: &Sides,
+) -> Result<Vec<Term>, SharpError> {
     let output = format!(
         "{}\n{}",
         report.stdout.as_deref().unwrap_or(""),
@@ -790,7 +837,7 @@ fn honesty_terms(
         }
     }
     let detail = format!(
-        "gate {} refused the merged tree; the branch alone passes\n{}",
+        "gate {} {why}\n{}",
         report
             .command
             .as_ref()
@@ -805,7 +852,7 @@ fn honesty_terms(
         t.merged = gitlib::tree_lookup(repo, tree, &p)?.map(|e| e.id);
         out.push(t);
     }
-    Ok((out, None))
+    Ok(out)
 }
 
 /// Rewrite the conflict note of a projection commit with `gated_at` set:
