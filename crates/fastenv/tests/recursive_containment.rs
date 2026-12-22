@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fastenv::backend::IncarnationId;
 use fastenv::containment::SubtreeState;
@@ -1729,8 +1729,14 @@ fn grant_host_runtime_a_slow_teardown_is_waited_for_and_an_expired_budget_names_
         "the expired budget must say what was alive: {alive}"
     );
     // Calling again retries, and once the kill has landed the closure is observed empty.
-    std::thread::sleep(Duration::from_secs(5));
-    let again = rt2.cancel("l1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let again = loop {
+        let again = rt2.cancel("l1").unwrap();
+        if again.complete() || Instant::now() >= deadline {
+            break again;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert!(
         again.complete(),
         "{again:?}: {}",
