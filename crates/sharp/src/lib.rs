@@ -69,6 +69,7 @@ pub mod episode;
 pub mod gitlib;
 pub mod land;
 pub mod logverb;
+mod meaning;
 pub mod mono;
 pub mod ops;
 pub mod projection_git;

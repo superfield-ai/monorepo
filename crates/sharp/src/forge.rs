@@ -38,7 +38,7 @@ pub enum ForgeUnsupported {
     #[error("equivalence by meaning covers rust only")]
     EquivalenceRustOnly,
     #[error("equivalence is unknown: {0}")]
-    EquivalenceUnknown(&'static str),
+    EquivalenceUnknown(String),
     #[error("symbol selection cannot place this change: {reasons:?}")]
     SelectionFallsBack { reasons: Vec<String> },
     #[error("symbol selection needs a working tree, cargo metadata and rust-analyzer, so it cannot run from a commit of a bare repository")]
@@ -703,19 +703,20 @@ pub enum Equivalence {
     Different,
 }
 
-// Plan: sharp-forge-equal-by-meaning (forge plan section 5 Sharp, section 4.6 step 1; taxonomy A7)
+// Plan: sharp-forge-equal-by-meaning (forge plan §5 Sharp, §4.6 step 1; taxonomy A7)
 // Intent: CI memory asks whether two versions of one source file differ by meaning at all.
-// Approach: parse both with the Rust grammar, drop whitespace and plain comments, and compare what is left.
-//           Literals are compared whole. Inside a macro's input the glue between tokens is compared too, because
-//           a macro can see it. The rule is stricter than `ast_equivalence::ast_equal` on purpose: that one
-//           serves a merge the compile gate checks, and this one would let a check be skipped. So a trailing
-//           comma counts as a change here (`(1,)` is not `(1)`), and every doubt is a refusal.
-// Status: implemented in the library and untested. Only Platform's isolated library calls it. The merge
-//         ladder is unchanged, so A7 is not converged there. Known limits, each a reason to rerun and not
-//         detected here: a macro or a panic message that reads its caller's position, an attribute macro that
-//         reads the spacing of its item, and another file that embeds this one.
-/// Compare two sources by meaning. Whitespace and plain comments do not count. A caller must treat every
-/// refusal as "rerun the check".
+// Approach: parse both with the Rust grammar, drop whitespace and plain comments, and compare what is left
+//           (`meaning.rs`). The rule is stricter than `ast_equivalence::ast_equal` on purpose: that one serves a
+//           merge the compile gate checks, and this one lets a check be skipped. So every doubt is a refusal.
+// Status: implemented, compile only, untested. TypeScript is a refusal: Sharp links no grammar
+//         for it. The merge ladder is unchanged: `ast_equal` still counts a comment, so A7 is not converged there.
+/// Compare two versions of one source file by meaning. Whitespace and plain comments do not count (owner
+/// decision, 14 October 2026, taxonomy A7). A caller treats every refusal as "rerun the check".
+///
+/// `Equal` says that the compiler builds the same program from both. It holds only for a check that compiles or
+/// runs that program. **A check that reads source text is not covered**: a formatter, a linter
+/// (`clippy::undocumented_unsafe_blocks` reads comments), a grep, or a build that embeds this file. Nor is the
+/// line number in a panic message or a backtrace.
 pub fn equal_by_meaning(
     language: SourceLanguage,
     old: &str,
@@ -727,157 +728,11 @@ pub fn equal_by_meaning(
     if language != SourceLanguage::Rust {
         return Err(ForgeUnsupported::EquivalenceRustOnly);
     }
-    let (old, new) = (rust_meaning(old)?, rust_meaning(new)?);
-    if old.tokens != new.tokens {
-        return Ok(Equivalence::Different);
+    match crate::meaning::same_rust(old, new) {
+        Ok(true) => Ok(Equivalence::Equal),
+        Ok(false) => Ok(Equivalence::Different),
+        Err(doubt) => Err(ForgeUnsupported::EquivalenceUnknown(doubt)),
     }
-    if old.docs != new.docs {
-        return Err(ForgeUnsupported::EquivalenceUnknown(
-            "a doc comment changed, and it can hold a doc test or a macro's input",
-        ));
-    }
-    if old.reads_position {
-        return Err(ForgeUnsupported::EquivalenceUnknown(
-            "the file reads its own line, column or source text, which a comment can move",
-        ));
-    }
-    Ok(Equivalence::Equal)
-}
-
-/// A Rust source without the parts that carry no meaning.
-struct RustMeaning {
-    /// Each token's text, and whether it touches the token before it inside a macro's input.
-    tokens: Vec<(String, bool)>,
-    docs: Vec<String>,
-    reads_position: bool,
-}
-
-/// Nodes compared as one text: their inner whitespace is content.
-const WHOLE_NODES: [&str; 6] = [
-    "string_literal",
-    "raw_string_literal",
-    "char_literal",
-    "integer_literal",
-    "float_literal",
-    "shebang",
-];
-
-/// Nodes whose tokens a macro receives.
-const MACRO_INPUTS: [&str; 2] = ["token_tree", "token_tree_pattern"];
-
-/// Names that let a file see where its own text sits.
-const POSITION_READERS: [&str; 6] = [
-    "line",
-    "column",
-    "stringify",
-    "include_str",
-    "Location",
-    "track_caller",
-];
-
-fn is_doc_comment(text: &str) -> bool {
-    (text.starts_with("///") && !text.starts_with("////"))
-        || text.starts_with("//!")
-        || text.starts_with("/*!")
-        || (text.starts_with("/**") && !text.starts_with("/***") && text != "/**/")
-}
-
-fn rust_meaning(src: &str) -> Result<RustMeaning, ForgeUnsupported> {
-    const NO_PARSE: ForgeUnsupported =
-        ForgeUnsupported::EquivalenceUnknown("the source did not parse");
-    if src.len() > MAX_SOURCE_BYTES {
-        return Err(ForgeUnsupported::EquivalenceUnknown(
-            "the source is too large",
-        ));
-    }
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .map_err(|_| NO_PARSE)?;
-    let tree = parser.parse(src, None).ok_or(NO_PARSE)?;
-    if tree.root_node().has_error() {
-        return Err(NO_PARSE);
-    }
-
-    let mut out = RustMeaning {
-        tokens: Vec::new(),
-        docs: Vec::new(),
-        reads_position: false,
-    };
-    // The end of the last token or comment, and how many macro inputs enclose the cursor.
-    let (mut end, mut macro_depth) = (0usize, 0usize);
-    let mut glued = false;
-    let mut cursor = tree.walk();
-    // A cursor and not recursion: a pushed file may nest deeper than the stack.
-    'walk: loop {
-        let node = cursor.node();
-        let kind = node.kind();
-        let comment = matches!(kind, "line_comment" | "block_comment");
-        let whole = comment || WHOLE_NODES.contains(&kind);
-        if !whole && node.child_count() > 0 {
-            if MACRO_INPUTS.contains(&kind) {
-                macro_depth += 1;
-            }
-            cursor.goto_first_child();
-            continue;
-        }
-        let (from, to) = (node.start_byte(), node.end_byte());
-        // Text the grammar gives no node, such as some punctuation of a macro's input. It counts.
-        let gap = src.get(end..from).ok_or(NO_PARSE)?;
-        for piece in split_keeping_glue(gap, &mut glued) {
-            out.tokens.push((piece.0, piece.1 && macro_depth > 0));
-        }
-        let text = src.get(from..to).ok_or(NO_PARSE)?;
-        if comment {
-            if is_doc_comment(text) {
-                out.docs.push(text.trim_end().to_string());
-            }
-            glued = false;
-        } else if !text.is_empty() {
-            out.reads_position |= POSITION_READERS.contains(&text);
-            out.tokens
-                .push((text.to_string(), glued && macro_depth > 0));
-            glued = true;
-        }
-        end = end.max(to);
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                break 'walk;
-            }
-            if MACRO_INPUTS.contains(&cursor.node().kind()) {
-                macro_depth = macro_depth.saturating_sub(1);
-            }
-        }
-    }
-    let tail = src.get(end..).ok_or(NO_PARSE)?;
-    for piece in split_keeping_glue(tail, &mut glued) {
-        out.tokens.push((piece.0, false));
-    }
-    Ok(out)
-}
-
-/// The non-blank runs of `gap`, each with whether it touches what came before. `glued` is carried across calls.
-fn split_keeping_glue(gap: &str, glued: &mut bool) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
-    let mut run = String::new();
-    let mut run_glued = *glued;
-    for c in gap.chars() {
-        if c.is_whitespace() {
-            if !run.is_empty() {
-                out.push((std::mem::take(&mut run), run_glued));
-            }
-            run_glued = false;
-        } else {
-            run.push(c);
-        }
-    }
-    *glued = if run.is_empty() {
-        run_glued
-    } else {
-        out.push((run, run_glued));
-        true
-    };
-    out
 }
 
 // Plan: sharp-forge-select-from-commit (forge plan section 5 Sharp, section 4.6 step 2)
