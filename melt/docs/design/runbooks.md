@@ -83,18 +83,18 @@ Each approval runs its run steps. A person approves an operation each time, so a
 
 An operation has no per-run variables. `MELT_CMD` is split into words and run with no shell (WORKER-X-006), so nothing fills in an argument at run time. Before each run the operator writes the action's arguments into the runbook itself, such as the user in `app-admin user disable alice`, and a person approves that text at the gate.
 
-**A deployment on `dev` brings a native app up through `melt dev`** (feature `melt-new-deployment-runbook`). `melt new` writes it as `runbooks/deployment-dev.yaml` (`crate::runbook::emit_deployment_dev` in `melt-cli`). It has the catalog's four steps on `env:dev`, each run from the app root. A dev run makes a private fastenv server with no database, so the four commands are:
+**A deployment on `dev` brings a native app up through `melt dev`** (feature `melt-new-deployment-runbook`). `melt new` writes it as `runbooks/deployment-dev.yaml` (`crate::runbook::emit_deployment_dev` in `melt-cli`). It has the catalog's four steps on `env:dev`, each run from the app root. A dev run makes a private fastenv server with no database, so the four commands are (`<host dir>` is in `docs/design/new.md`, "The host dir"):
 
 | Step | `MELT_CMD` |
 |---|---|
-| `dev:image-provenance` | `melt image verify /var/tmp/melt-dev/<app>/layouts/server` |
+| `dev:image-provenance` | `melt image verify <host dir>/dev/layouts/server` |
 | `dev:preflight` | `melt dev check deploy/dev.yaml --relay deploy/dev.relay.json` |
-| `dev:deploy` | `melt dev up deploy/dev.yaml --root /var/tmp/melt-dev/<app>/run --relay deploy/dev.relay.json` |
-| `dev:verify-postflight` | `melt dev status /var/tmp/melt-dev/<app>/run` |
+| `dev:deploy` | `melt dev up deploy/dev.yaml --root <host dir>/dev/run --relay deploy/dev.relay.json` |
+| `dev:verify-postflight` | `melt dev status <host dir>/dev/run` |
 
 The dev form of `image-provenance` is `melt image verify <layout-dir>`. A dev build is not signed, so the check is that the digest of the layout's manifest is `TARGET_DIGEST`, which the engine sets from `MELT_DIGEST`. `melt image verify` reads only the layout. By plan owner decision, 30 November 2026, the next steps hold the spec to the same digest: with `TARGET_DIGEST` set, `melt dev check` refuses a spec no service of which pins it, and `melt dev status` exits 1 for a run whose rendered spec pins it in no service. So `dev:preflight` fails when `deploy/dev.yaml` pins another digest, and `dev:verify-postflight` fails when the running spec does. Any service of the spec satisfies this digest rule, a scaled one too, while `melt dev status` asks about the readiness of unscaled services only.
 
-`MELT_STATE_DIR` is `/var/tmp/melt-dev/<app>/runbook-state`, outside the run root, so `melt dev stop` removes no record. A bring-up that fails by itself leaves no run root, because `melt dev up` tears down, and a rerun runs the two checks again and then the deploy. A `dev:deploy` refused because the root holds an earlier run leaves that run. A passed `dev:deploy` is a `run` step with a record, so it does not run again for the same digest, even after a stop. `dev:verify-postflight` is a check, which runs every time, and passes only while a ready run holds that digest.
+`MELT_STATE_DIR` is `<host dir>/dev/runbook-state`, outside the run root, so `melt dev stop` removes no record. A bring-up that fails by itself leaves no run root, because `melt dev up` tears down, and a rerun runs the two checks again and then the deploy. A `dev:deploy` refused because the root holds an earlier run leaves that run. A passed `dev:deploy` is a `run` step with a record, so it does not run again for the same digest, even after a stop. `dev:verify-postflight` is a check, which runs every time, and passes only while a ready run holds that digest.
 
 The step choices follow the upgrade catalog where they overlap: the same `baseline`, `backup-snapshot`, `image-provenance`, and `verify-postflight` probes, and the same 2-hour baseline life. A kind that overwrites data, `backup-restore` and `recovery`, waits for a person at a gate before it does. `melt runbook emit <name>` prints the exemplar of the kind its name declares. A kind other than an upgrade comes out on `env:dev`.
 

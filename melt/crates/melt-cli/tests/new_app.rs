@@ -533,11 +533,42 @@ fn scaffolded_dev_spec_plans_with_no_refusal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `melt new demo` with no `--host-dir` puts the host paths under the user's home (`docs/design/new.md`,
+/// "The host dir").
+#[test]
+fn the_default_host_dir_is_under_home() {
+    // A short name: the host dir under it must fit the socket limit.
+    let dir = std::env::temp_dir().join(format!("mh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("home");
+    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        .current_dir(&dir)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("HOME", &home)
+        .args(["new", "demo"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = std::fs::read_to_string(dir.join("demo/deploy/deploy.yaml")).unwrap();
+    let spec: Value = serde_saphyr::from_str(&text).unwrap();
+    let want = format!("{}/.local/state/melt/demo/melt", home.display());
+    assert_eq!(spec["runtime"]["root"], want.as_str());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The host dir the runbook tests scaffold with. Nothing is made there.
+const HOST_DIR: &str = "/home/op/.local/state/melt/demo";
+
 /// The steps of `runbooks/deployment-dev.yaml`, in order, each with the words its `melt` stub must get.
 const DEV_STEPS: [(&str, &[&str]); 4] = [
     (
         "dev:image-provenance",
-        &["image", "verify", "/var/tmp/melt-dev/demo/layouts/server"],
+        &[
+            "image",
+            "verify",
+            "/home/op/.local/state/melt/demo/dev/layouts/server",
+        ],
     ),
     (
         "dev:preflight",
@@ -556,14 +587,14 @@ const DEV_STEPS: [(&str, &[&str]); 4] = [
             "up",
             "deploy/dev.yaml",
             "--root",
-            "/var/tmp/melt-dev/demo/run",
+            "/home/op/.local/state/melt/demo/dev/run",
             "--relay",
             "deploy/dev.relay.json",
         ],
     ),
     (
         "dev:verify-postflight",
-        &["dev", "status", "/var/tmp/melt-dev/demo/run"],
+        &["dev", "status", "/home/op/.local/state/melt/demo/dev/run"],
     ),
 ];
 
@@ -583,7 +614,9 @@ impl DevRun {
     fn new(tag: &str) -> DevRun {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch(tag);
-        let app = new_demo(&dir);
+        let out = melt(&dir, &["new", "demo", "--host-dir", HOST_DIR]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let app = dir.join("demo");
         // The state sits beside the root of a run, as in the guide, so a stopped run keeps its records.
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::create_dir_all(dir.join("run")).unwrap();
