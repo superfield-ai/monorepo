@@ -758,10 +758,12 @@ const BYTE_HOURS_PER_UNIT: u64 = 1_000_000_000 * 730;
 
 // Plan: platform-forge-build-store (forge plan §4.7 item 9)
 // Intent: a tenant's stored bytes are usage like any other: priced by the catalog, in one ledger, once.
-// Approach: one sample an hour adds the store's bytes to a running sum, and each whole unit of the sum becomes one
-//           ledger quantity. What was billed is read back from the ledger, so a crash between the two bills nothing
-//           twice. A price version bills only what was sampled under it. Every loss is the operator's: a missed hour,
-//           a part of a unit when the price changes, and a lost state file are never billed.
+// Approach: the bytes are counted before the transaction, because the program that counts them can take minutes and the
+//           transaction keeps every new price version out. One sample an hour adds them to a running sum, and each
+//           whole unit of the sum becomes one ledger quantity. What was billed is read back from the ledger, so a
+//           crash between the two bills nothing twice. A price version bills only the hours counted under it. Every
+//           loss is the operator's: a missed hour, a part of a unit when the price changes, and a lost state file are
+//           never billed.
 // Status: implemented, compile only, untested. `src/forge_store.rs` calls it when `build_store` is configured. No
 //         price for it exists in source, and with none loaded it refuses and samples nothing.
 /// The meter's state between two samples.
@@ -818,17 +820,35 @@ impl From<PgError> for StorageMeterError {
     }
 }
 
-/// Sample a tenant's store for the hour `hour`, counted from the Unix epoch, and record every whole unit not yet in
-/// the ledger. With no price in force it refuses with `forge_storage_not_priced`, before it samples. The usage row
-/// names the agent whose build last warmed the store.
+/// What a store held at one moment, and the agent whose build last warmed it.
+#[derive(Debug, Clone, Copy)]
+pub struct StorageSample {
+    bytes: u64,
+    agent: Option<Uuid>,
+}
+
+impl StorageSample {
+    /// Ask ctl's program. It can take minutes, so the caller holds no connection and no transaction.
+    pub fn take(store: &TenantStore<'_>) -> Result<StorageSample, ForgeError> {
+        Ok(StorageSample {
+            bytes: store.stats()?.bytes,
+            agent: store.last_warmed_by()?,
+        })
+    }
+}
+
+/// Meter `sample`, the tenant's store in the hour `hour`, counted from the Unix epoch, and record every whole unit not
+/// yet in the ledger. With no price in force it refuses with `forge_storage_not_priced` and counts nothing. The usage
+/// row names the agent whose build last warmed the store.
 pub fn meter_stored_bytes(
     c: &mut Connection,
     store: &TenantStore<'_>,
     tenant: Uuid,
     hour: u64,
+    sample: StorageSample,
 ) -> Result<Option<LedgerEntry>, StorageMeterError> {
     c.batch_execute("begin")?;
-    let metered = metered_in_transaction(c, store, tenant, hour);
+    let metered = metered_in_transaction(c, store, tenant, hour, sample);
     match metered {
         Ok(entry) => {
             c.batch_execute("commit")?;
@@ -846,6 +866,7 @@ fn metered_in_transaction(
     store: &TenantStore<'_>,
     tenant: Uuid,
     hour: u64,
+    StorageSample { bytes, agent }: StorageSample,
 ) -> Result<Option<LedgerEntry>, StorageMeterError> {
     // No price version is loaded until this ends, so `record` uses the version read here.
     c.batch_execute("lock table price_versions in share mode")?;
@@ -867,8 +888,6 @@ fn metered_in_transaction(
         .first()
         .and_then(|row| row[0].as_deref()?.parse().ok())
         .ok_or_else(|| BillingError::Invalid("the billed storage does not parse".into()))?;
-    let bytes = store.stats()?.bytes;
-    let agent = store.last_warmed_by()?;
     if bytes > 0 && agent.is_none() {
         return Err(ForgeError::failed(
             "forge_store_usage_names_no_agent",

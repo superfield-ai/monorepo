@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Program, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
@@ -52,8 +52,8 @@ const PROGRAM_BUDGET: u64 = 32 << 30;
 // Approach: the store belongs to one repository and its trunk, because the program binds it so. Platform writes its
 //           own record of a build before it opens the build, so "this commit was never built" is a fact and not a
 //           guess. The state is files beside the store and not tables: the schema may not change while the forge is
-//           off, and a lost cache takes its records with it. One lock serves the process, and one worker process
-//           owns the directory.
+//           off, and a lost cache takes its records with it. Each tenant's store has one lock, and one worker process
+//           owns the directory. A sweep waits for the lock. An agent's call never does: it is told to try again.
 // Status: implemented, compile only, untested. Off until `build_store` is in the forge's configuration. The sweep
 //         (`src/forge_store.rs`) binds and frees. `stats` and `set_budget` have routes. `trunk_build` opens, closes
 //         and warms, only with `build_store.jobs`. A ticket's own builds are opened by nobody: flowd runs them, and it
@@ -116,7 +116,7 @@ struct BuildRecord {
     #[serde(with = "uuid_text")]
     agent: Uuid,
     /// `None` while the job may still run.
-    passed: Option<bool>,
+    end: Option<BuildEnd>,
     /// What the job's own store counted. The job reports it, so it is for display.
     hits: u64,
     misses: u64,
@@ -229,11 +229,14 @@ pub fn live_set(
     })
 }
 
-/// One change of the stores at a time.
-fn lock() -> MutexGuard<'static, ()> {
-    static CHANGE: Mutex<()> = Mutex::new(());
-    // The state is on disk and written whole, so a panic elsewhere left nothing half done.
-    CHANGE.lock().unwrap_or_else(PoisonError::into_inner)
+/// The lock of the store in `dir`: one change of it at a time. Two tenants' stores share nothing, and a change may wait
+/// minutes for the program. A lock lives as long as the process, and there is one for each tenant.
+fn lock_of(dir: &Path) -> &'static Mutex<()> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, &'static Mutex<()>>> = Mutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| Box::leak(Box::default()))
 }
 
 fn io(what: &Path) -> impl Fn(std::io::Error) -> ForgeError + '_ {
@@ -393,7 +396,49 @@ pub struct TenantStore<'a> {
     dir: PathBuf,
 }
 
+/// How a build ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuildEnd {
+    Passed,
+    Failed,
+    /// Platform saw no job of it start, so the commit does not count as built and may have another build.
+    NeverStarted,
+}
+
+/// A checked budget of a store nothing else is changing. The store stays held until this is written or dropped.
+pub struct BudgetChange<'a> {
+    store: TenantStore<'a>,
+    bytes: u64,
+    _held: MutexGuard<'static, ()>,
+}
+
+impl BudgetChange<'_> {
+    pub fn write(self) -> Result<(), ForgeError> {
+        self.store.write_budget(self.bytes)
+    }
+}
+
 impl TenantStore<'_> {
+    // The state is on disk and written whole, so a panic elsewhere left nothing half done.
+    fn lock(&self) -> MutexGuard<'static, ()> {
+        lock_of(&self.dir)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The lock, for a caller that may not wait for the program.
+    fn try_lock(&self) -> Result<MutexGuard<'static, ()>, ForgeError> {
+        match lock_of(&self.dir).try_lock() {
+            Ok(held) => Ok(held),
+            Err(TryLockError::Poisoned(p)) => Ok(p.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(ForgeError::failed(
+                "forge_build_store_busy",
+                "a build or a sweep is changing the store; send the call again later",
+            )),
+        }
+    }
+
     fn store(&self) -> PathBuf {
         self.dir.join("store")
     }
@@ -447,12 +492,12 @@ impl TenantStore<'_> {
         }
     }
 
-    /// Whether trunk's own build of `commit` was ever opened. It is opened once, whatever came of it.
+    /// Whether trunk's own build of `commit` ever had a job. One job builds it, whatever came of that. A build that is
+    /// open counts.
     pub fn has_trunk_build(&self, commit: &str) -> Result<bool, ForgeError> {
-        Ok(self
-            .records()?
-            .values()
-            .any(|r| r.ticket.is_none() && r.commit == commit))
+        Ok(self.records()?.values().any(|r| {
+            r.ticket.is_none() && r.commit == commit && r.end != Some(BuildEnd::NeverStarted)
+        }))
     }
 
     /// Whether the build `id` was opened.
@@ -468,7 +513,7 @@ impl TenantStore<'_> {
     /// Make `volume`, a registered volume's directory, the tenant's store. A store that is a directory of its own is
     /// never moved into one: its entries would be served to jobs nobody said they were for.
     pub fn place(&self, volume: &Path) -> Result<(), ForgeError> {
-        let _held = lock();
+        let _held = self.lock();
         std::fs::create_dir_all(&self.dir).map_err(io(&self.dir))?;
         let store = self.store();
         match std::fs::read_link(&store) {
@@ -550,7 +595,7 @@ impl TenantStore<'_> {
     /// Bind the store to `source`, making it on first use. The program refuses a store bound to anything else, so a
     /// tenant has one repository that fills its store.
     pub fn bind(&self, source: &StoreSource<'_>) -> Result<(), ForgeError> {
-        let _held = lock();
+        let _held = self.lock();
         self.bound(source)
     }
 
@@ -594,7 +639,7 @@ impl TenantStore<'_> {
         build: &NewBuild,
         checkout: &Path,
     ) -> Result<OpenedBuild, ForgeError> {
-        let _held = lock();
+        let _held = self.lock();
         let (path, job_store) = (
             self.record_path(&build.id)?,
             self.job_store(&build.id, build.job_store.as_deref())?,
@@ -607,7 +652,7 @@ impl TenantStore<'_> {
             commit: build.commit.clone(),
             ticket: build.ticket.clone(),
             agent: build.agent,
-            passed: None,
+            end: None,
             hits: 0,
             misses: 0,
             warmed: None,
@@ -651,14 +696,16 @@ impl TenantStore<'_> {
 
     /// Close a build once nothing of its job is alive. Every opened build is closed, a failed one too. A repeat with
     /// the same outcome is allowed.
-    pub fn close_build(&self, id: &str, passed: bool) -> Result<(), ForgeError> {
-        let _held = lock();
+    pub fn close_build(&self, id: &str, end: BuildEnd) -> Result<(), ForgeError> {
+        let _held = self.lock();
         self.require_store()?;
         let mut record = self.record(id)?;
-        if record.passed == Some(passed) {
+        if record.end == Some(end) {
             return Ok(());
         }
         let job_store = self.ended_job_store(id, &record)?;
+        let passed = end == BuildEnd::Passed;
+        // The program knows two outcomes, and a build with no job used nothing.
         let outcome = if passed { "passed" } else { "failed" };
         self.settings.ask::<Value>(
             &["close-build", "--id", id, "--outcome", outcome],
@@ -667,7 +714,7 @@ impl TenantStore<'_> {
         // The tenant's store logs no use, so a job's hits and misses are in the job's own store.
         let counted = self.settings.stats_of(&job_store)?;
         (record.hits, record.misses) = (counted.hits, counted.misses);
-        record.passed = Some(passed);
+        record.end = Some(end);
         write_json(&self.record_path(id)?, &record)?;
         if !passed {
             // Only a passed build may warm the store.
@@ -680,7 +727,7 @@ impl TenantStore<'_> {
     /// build that did not pass and any commit trunk does not name now. Stored bytes are metered, so this needs the
     /// price: nothing runs unbilled (`platform/docs/billing.md`).
     pub fn warm(&self, id: &str, _price: &StoragePrice) -> Result<u64, ForgeError> {
-        let _held = lock();
+        let _held = self.lock();
         self.require_store()?;
         let mut record = self.record(id)?;
         if let Some(warmed) = record.warmed {
@@ -705,7 +752,7 @@ impl TenantStore<'_> {
         &self,
         live: impl FnOnce() -> Result<LiveSet, ForgeError>,
     ) -> Result<Freed, ForgeError> {
-        let _held = lock();
+        let _held = self.lock();
         self.require_store()?;
         let live = live()?;
         let records = self.records()?;
@@ -723,7 +770,7 @@ impl TenantStore<'_> {
         let freed = self.settings.ask(&args, &[("--store", &self.store())])?;
         // A closed build of a commit that is no longer live can never warm the store.
         for (id, record) in &records {
-            if record.passed.is_some() && !live.all.contains(&record.commit) {
+            if record.end.is_some() && !live.all.contains(&record.commit) {
                 // One in a volume goes with the volume.
                 if record.job_store.is_none() {
                     remove_tree(&self.job_store(id, None)?)?;
@@ -753,7 +800,9 @@ impl TenantStore<'_> {
                 *sum = sum.saturating_add(warmed.added_bytes);
             }
         }
-        stats.bytes_added_by_ticket = Some(by_ticket);
+        // No ticket's build reached this store, and an empty map would say that tickets added nothing.
+        let names_a_ticket = records.values().any(|r| r.ticket.is_some());
+        stats.bytes_added_by_ticket = names_a_ticket.then_some(by_ticket);
         Ok(stats)
     }
 
@@ -778,22 +827,35 @@ impl TenantStore<'_> {
     }
 }
 
-impl BuildStore for StoreSettings {
-    fn stats(&self, tenant: Uuid) -> Result<StoreStats, ForgeError> {
-        self.tenant(tenant).stats()
-    }
-
+impl StoreSettings {
+    /// Hold the tenant's store for a new budget, and check that it can be set. The caller records the change, then
+    /// writes it. A store that is being changed refuses with `forge_build_store_busy` and is not waited for.
+    ///
     /// The program applies a budget when it next warms the store, so a smaller one frees nothing before that.
-    fn set_budget(&self, by: &Command, bytes: u64) -> Result<(), ForgeError> {
+    pub fn begin_budget(&self, by: &Command, bytes: u64) -> Result<BudgetChange<'_>, ForgeError> {
         if bytes == 0 || bytes > self.max_budget_bytes {
             return Err(ForgeError::failed(
                 "forge_build_store_budget_invalid",
                 format!("bytes must be 1 to {}", self.max_budget_bytes),
             ));
         }
-        let _held = lock();
         let store = self.tenant(by.tenant());
+        let held = store.try_lock()?;
         store.require_store()?;
-        store.write_budget(bytes)
+        Ok(BudgetChange {
+            store,
+            bytes,
+            _held: held,
+        })
+    }
+}
+
+impl BuildStore for StoreSettings {
+    fn stats(&self, tenant: Uuid) -> Result<StoreStats, ForgeError> {
+        self.tenant(tenant).stats()
+    }
+
+    fn set_budget(&self, by: &Command, bytes: u64) -> Result<(), ForgeError> {
+        self.begin_budget(by, bytes)?.write()
     }
 }

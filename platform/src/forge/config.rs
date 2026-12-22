@@ -60,6 +60,8 @@
 //! copies what it compiled into the store (`trunk_build.rs`). Without it no job starts. The runtime serves one
 //! organization per host, and the image must hold the folders `/work/source`, `/work/target` and `/cache/rustc-store`
 //! unless the runtime's operator set `ci.make_mount_points`. Only one project may then have `fills_build_store`.
+//! `job_prefix` is exactly the `job_prefix` of the principal's controller record in FastEnv, at most 28 characters: a job
+//! name is that prefix and a UUID. `volume_prefix` starts with one of that record's `volume_prefixes`.
 //! `profile` is `native-worker` and `env` is empty when the file does not say.
 
 use std::collections::BTreeMap;

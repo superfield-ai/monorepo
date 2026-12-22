@@ -256,7 +256,7 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "tickets::PlanStore::close",
         None,
         Some("forge.ticket.at"),
-        "Close a ticket whose work is on trunk. Needs an Idempotency-Key header.",
+        "Close a ticket whose own work reached trunk with no landing of its own. The plan marks it unattested. Needs an Idempotency-Key header.",
     ),
     refused(command(
         "tickets.apply_template",
@@ -388,7 +388,7 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "/v1/cache",
         "build_cache::BuildStore::stats",
         None,
-        "What the tenant's build store holds, and what each ticket added to it.",
+        "What the tenant's build store holds: its size, and the hits and misses of its closed builds.",
     ),
     command(
         "cache.set_budget",

@@ -159,7 +159,7 @@ pub(crate) fn refusal(e: ForgeError) -> Answer {
                 | "forge_candidate_not_on_superfield_remote" => (409, detail, false),
                 "forge_unknown_workflow" => (404, detail, false),
                 "forge_invalid_workflow" => (422, clip(&detail, 300), false),
-                "forge_build_store_not_opened" => (409, detail, true),
+                "forge_build_store_not_opened" | "forge_build_store_busy" => (409, detail, true),
                 "forge_build_store_budget_invalid" => (422, detail, false),
                 "forge_ticket_fields_invalid" => (422, clip(&detail, 2000), false),
                 "forge_plan_unreachable" => {
@@ -699,15 +699,27 @@ impl Forge {
             },
         });
         if who.agent.is_some() {
+            // `null` is "not known", and never "nothing".
             doc["bytes_added_by_ticket"] = json!(stats.bytes_added_by_ticket);
+            doc["bytes_added_by_ticket_refused"] = json!(stats
+                .bytes_added_by_ticket
+                .is_none()
+                .then_some(
+                "forge_no_ticket_build_recorded: no ticket's build reads or fills the store yet"
+            ));
         }
         Ok((200, json!({ "cache": doc })))
     }
 
-    /// Set the size of the tenant's store. The audit row is written first, as for every command.
+    /// Set the size of the tenant's store. A store a build or a sweep is changing refuses at once, before the audit row.
+    /// The row is written before the budget, as for every command.
     fn set_cache_budget(&self, by: &Command, input: &Value) -> Result<Answer, Answer> {
         let CacheBudgetBody { bytes } = body(input)?;
-        let store = self.config.build_store().map_err(refusal)?;
+        let change = self
+            .config
+            .build_store()
+            .and_then(|store| store.begin_budget(by, bytes))
+            .map_err(refusal)?;
         let row = AuditRow {
             action: "forge.cache.set_budget".to_string(),
             actor_id: format!("agent:{}", by.agent_id()),
@@ -724,7 +736,7 @@ impl Forge {
         self.connection()?
             .transaction::<_, PgError>(|tx| row.write(tx))
             .map_err(dave::pg)?;
-        store.set_budget(by, bytes).map_err(refusal)?;
+        change.write().map_err(refusal)?;
         Ok((
             200,
             json!({ "budget_bytes": bytes, "applies": "when a landed build next warms the store" }),

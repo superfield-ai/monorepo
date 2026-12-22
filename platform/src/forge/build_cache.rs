@@ -176,7 +176,7 @@ pub fn start(jobs: &NativeJobs, planned: &PlannedForgeJob) -> Result<JobStart, F
 
 // Plan: platform-forge-build-store (forge plan §4.7 items 7 and 9; §4.10 Cache)
 // Intent: the API reports store size, hit rate and the bytes each ticket added, an agent sets the budget, and
-//         stored bytes are metered.
+//         stored bytes are metered. No build carries a ticket today, so the bytes of each ticket are not known.
 // Approach: the figures are the output of `forge-rustc-cache stats`, run as a program, and Platform's own build
 //           records (`build_store.rs`). Freeing is by reference: Platform supplies the live commits, and the program
 //           decides. Stored bytes are metered in `gb-month` (`src/billing.rs`), and the operator loads the price.
@@ -190,8 +190,8 @@ pub struct StoreStats {
     pub bytes: u64,
     pub hits: u64,
     pub misses: u64,
-    /// What each ticket's warm-ups added, whether or not the entries are still there. `None` when nothing reads the
-    /// build records.
+    /// What each ticket's warm-ups added, whether or not the entries are still there. `None` when that is not known:
+    /// nothing read the build records, or none of them names a ticket.
     pub bytes_added_by_ticket: Option<BTreeMap<String, u64>>,
 }
 

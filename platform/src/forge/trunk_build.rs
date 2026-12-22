@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::build_cache::{
     cache_volumes, start, warm_job_id, CacheBudgets, JobCache, BUILD_PATH, STORE_PATH,
 };
-use super::build_store::{NewBuild, StoreSource, TenantStore};
+use super::build_store::{BuildEnd, NewBuild, StoreSource, TenantStore};
 use super::{ForgeError, RepoRef};
 
 /// Where the job sees the checkout, read-only.
@@ -40,6 +40,8 @@ const SESSION: &str = "platform-forge-trunk-build";
 const GRACE_SECS: u64 = 30;
 /// How long a token outlives that, to read the end of the job.
 const TOKEN_SLACK_SECS: u64 = 120;
+/// The length of a UUID with its hyphens. FastEnv's `grant-job` takes no job name but its recorded prefix and one.
+const UUID_LEN: usize = 36;
 /// The longest deadline. The operator's socket issues no token for over an hour.
 pub const MAX_DEADLINE_SECS: u64 = 3600 - GRACE_SECS - TOKEN_SLACK_SECS;
 
@@ -48,7 +50,8 @@ pub const MAX_DEADLINE_SECS: u64 = 3600 - GRACE_SECS - TOKEN_SLACK_SECS;
 // Approach: a clean checkout of trunk's commit goes into a volume of its own. One FastEnv job builds it, through Melt,
 //           with the tenant's store mounted read-only and a store of its own in its build volume. Once the job has
 //           ended, ctl's program copies the entries over, outside every job. The state of the one job is a file, so a
-//           restart of the worker finds it and settles it. A commit is built once, whatever came of it.
+//           restart of the worker finds it and settles it. A commit has one job, whatever came of it. A build whose job
+//           Platform never saw start is closed as that, and the commit gets another build later.
 // Status: implemented, compile only, untested. Off until the forge's configuration has `build_store.jobs`. The caller is
 //         `src/forge_store.rs`. The job is advisory: it makes no check green. It is served by a profile no recorded run
 //         has proven, and the image must hold the wrapper and the toolchain.
@@ -61,8 +64,9 @@ pub struct TrunkJobs {
     /// Platform's name in the operator's controller record.
     pub principal: String,
     pub deployment: String,
-    /// The starts of the names that record allows.
+    /// The start of every job name, exactly as that record's `job_prefix` has it.
     pub job_prefix: String,
+    /// The start of every volume name, one of that record's `volume_prefixes`.
     pub volume_prefix: String,
     pub image_repository: String,
     pub image_digest: String,
@@ -97,8 +101,8 @@ pub struct TrunkBuild {
     started: Option<Started>,
     /// When the job's token ends. Set before one is asked for.
     token_ends: Option<u64>,
-    /// Whether the build passed. `None` while the job may still run.
-    pub passed: Option<bool>,
+    /// How the build ended. `None` while the job may still run.
+    pub end: Option<BuildEnd>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,11 +147,15 @@ impl TrunkJobs {
         if !label(&self.principal, 64) || !label(&self.deployment, 64) {
             return Err("principal and deployment must be 1 to 64 of [A-Za-z0-9_-]".to_string());
         }
-        // A job id is the prefix and 32 characters, and it has at most 64.
-        if !label(&self.job_prefix, 32) || !label(&self.volume_prefix, 32) {
-            return Err(
-                "job_prefix and volume_prefix must be 1 to 32 of [A-Za-z0-9_-]".to_string(),
-            );
+        // A job name is the prefix and a UUID of 36 characters, and it has at most 64.
+        if !label(&self.job_prefix, 64 - UUID_LEN) {
+            return Err(format!(
+                "job_prefix must be 1 to {} of [A-Za-z0-9_-]",
+                64 - UUID_LEN
+            ));
+        }
+        if !label(&self.volume_prefix, 32) {
+            return Err("volume_prefix must be 1 to 32 of [A-Za-z0-9_-]".to_string());
         }
         let digest = self.image_digest.strip_prefix("sha256:");
         if self.image_repository.is_empty()
@@ -216,13 +224,13 @@ impl TrunkJobs {
     /// The record of a new build, before anything of it exists. The caller stores it first.
     pub fn new_build(&self, commit: &str, agent: Uuid) -> TrunkBuild {
         TrunkBuild {
-            id: format!("{}{}", self.job_prefix, Uuid::new_v4().simple()),
+            id: format!("{}{}", self.job_prefix, Uuid::new_v4()),
             commit: commit.to_string(),
             agent: agent.to_string(),
             reservation: None,
             started: None,
             token_ends: None,
-            passed: None,
+            end: None,
         }
     }
 
@@ -343,17 +351,22 @@ impl TrunkJobs {
         }
     }
 
-    /// Whether the build passed, once nothing of its job is alive. `None` while something may be. A job Platform never
-    /// saw start, or that lives past its deadline, is stopped, and its build did not pass.
+    /// How the build ended, once nothing of its job is alive. `None` while something may be. A job Platform never saw
+    /// start, or that lives past its deadline, is stopped, and its build did not pass.
     pub fn ended(
         &self,
         store: &TenantStore<'_>,
         build: &TrunkBuild,
-    ) -> Result<Option<bool>, ForgeError> {
+    ) -> Result<Option<BuildEnd>, ForgeError> {
+        // What a build that did not pass was. Platform saw its job start, or it did not.
+        let not_passed = match build.started {
+            Some(_) => BuildEnd::Failed,
+            None => BuildEnd::NeverStarted,
+        };
         // No token was written, so no job was ever asked for. Past the token's end the runtime's own deadline has
         // ended the job, and the volumes are not deleted while anything still holds them.
         if !store.job_token().exists() || build.token_ends.is_none_or(|end| now() >= end) {
-            return Ok(Some(false));
+            return Ok(Some(not_passed));
         }
         let jobs = self.connect(store)?;
         let seen = jobs.observe(&build.id).map_err(runtime)?;
@@ -361,7 +374,7 @@ impl TrunkJobs {
             let passed = build.started.is_some()
                 && seen.phase == JobPhase::Exited
                 && seen.exit == Some(JobExit::Code(0));
-            return Ok(Some(passed));
+            return Ok(Some(if passed { BuildEnd::Passed } else { not_passed }));
         }
         let overdue = build
             .started

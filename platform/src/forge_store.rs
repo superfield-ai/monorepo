@@ -13,7 +13,7 @@ use superfield_platform::forge::build_cache::{
     require_storage_price, StoragePrice, STORAGE_SERVICE, STORAGE_UNIT, TRUNK_BUILD_UNIT,
 };
 use superfield_platform::forge::build_store::{
-    live_set, StoreSource, TenantStore, JOB_STORE_REPLACED, PROGRAM_REFUSED,
+    live_set, BuildEnd, StoreSource, TenantStore, JOB_STORE_REPLACED, PROGRAM_REFUSED,
 };
 use superfield_platform::forge::code::{CodeReader, GitCodeReader};
 use superfield_platform::forge::config::ForgeConfig;
@@ -37,7 +37,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(30);
 // Approach: one thread in the worker, which holds the repositories and the database. Metering comes first, so bytes
 //           that were there for the hour are counted before they are freed. A store that fails is logged and does
 //           not stop the others. A missing price stops filling and metering, and never stops freeing. The same thread
-//           steps the job that builds trunk, so nothing frees a store between a build's opening and its record.
+//           steps the job that builds trunk, so nothing frees a store between a build's opening and its record. ctl's
+//           program may take minutes, so no database connection is held while it runs.
 // Status: implemented, compile only, untested. Off until the forge's configuration has `build_store`. No job starts
 //         until it has `build_store.jobs` too.
 /// Sweep every configured store now and then again after each interval, for as long as the worker lives. It does
@@ -56,10 +57,11 @@ pub fn spawn_sweep(pool: Pool, forge: Arc<ForgeConfig>, repos: PathBuf) {
         let mut swept: Option<Instant> = None;
         // A build that waits for the same reason says it once.
         let mut said: BTreeMap<Uuid, String> = BTreeMap::new();
+        let mut refused = Refused::new();
         loop {
             if builds {
                 for project in forge.build_store_projects() {
-                    match step(&pool, &forge, &code, project) {
+                    match step(&pool, &forge, &code, project, &mut refused) {
                         Ok(()) => {
                             said.remove(&project);
                         }
@@ -105,9 +107,7 @@ fn sweep(pool: &Pool, forge: &ForgeConfig, code: &GitCodeReader, id: Uuid) -> Re
         .map_err(|e| e.to_string())?
         .as_secs()
         / 3600;
-    let metered =
-        billing::meter_stored_bytes(&mut *connection(pool)?, &store, project.tenant, hour);
-    if let Err(e) = metered {
+    if let Err(e) = meter(pool, &store, project.tenant, hour) {
         eprintln!(
             "forge: build store of tenant {}: not metered: {e}",
             project.tenant
@@ -137,14 +137,34 @@ fn sweep(pool: &Pool, forge: &ForgeConfig, code: &GitCodeReader, id: Uuid) -> Re
         .map_err(|e| format!("freed {} entries, not audited: {e}", freed.freed))
 }
 
+/// Meter the store for `hour`. The bytes are counted first, with no connection and no lock on the price versions.
+fn meter(pool: &Pool, store: &TenantStore<'_>, tenant: Uuid, hour: u64) -> Result<(), String> {
+    // With no price nothing is counted.
+    storage_price(&mut *connection(pool)?)?;
+    let sample = billing::StorageSample::take(store).map_err(text)?;
+    billing::meter_stored_bytes(&mut *connection(pool)?, store, tenant, hour, sample)
+        .map(|_| ())
+        .map_err(text)
+}
+
 // ---- The build of trunk ----
 
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The commit of each project whose last build ended with no job, and when. What refused it rarely changes in one look, so
+/// the same commit waits for one sweep interval. A restart forgets it.
+type Refused = BTreeMap<Uuid, (String, Instant)>;
+
 /// Bring the build of trunk one step on: settle the job that is under way, or start one for a commit never built.
-fn step(pool: &Pool, forge: &ForgeConfig, code: &GitCodeReader, id: Uuid) -> Result<(), String> {
+fn step(
+    pool: &Pool,
+    forge: &ForgeConfig,
+    code: &GitCodeReader,
+    id: Uuid,
+    refused: &mut Refused,
+) -> Result<(), String> {
     let (project, repo) = configured_project(&mut *connection(pool)?, forge, id)?;
     let settings = forge.build_store().map_err(text)?;
     let Some(jobs) = &settings.jobs else {
@@ -153,33 +173,52 @@ fn step(pool: &Pool, forge: &ForgeConfig, code: &GitCodeReader, id: Uuid) -> Res
     let tenant = project.tenant;
     let store = settings.tenant(tenant);
     if let Some(mut build) = store.read_job::<TrunkBuild>().map_err(text)? {
-        if build.passed.is_none() {
-            let Some(passed) = jobs.ended(&store, &build).map_err(text)? else {
-                return Ok(());
-            };
-            build.passed = Some(passed);
-            store.write_job(&build).map_err(text)?;
+        let end = match build.end {
+            Some(end) => end,
+            None => {
+                let Some(end) = jobs.ended(&store, &build).map_err(text)? else {
+                    return Ok(());
+                };
+                build.end = Some(end);
+                store.write_job(&build).map_err(text)?;
+                end
+            }
+        };
+        settle(pool, jobs, &store, tenant, &build, end)?;
+        if end == BuildEnd::NeverStarted {
+            refused.insert(id, (build.commit, Instant::now()));
         }
-        return settle(pool, jobs, &store, tenant, &build);
+        return Ok(());
     }
     // Both prices are known before anything runs: nothing runs unbilled (`platform/docs/billing.md`).
     let trunk = code.trunk(&repo).map_err(text)?;
+    if let Some((commit, at)) = refused.get(&id) {
+        if *commit == trunk.oid && at.elapsed() < settings.sweep_every {
+            return Ok(());
+        }
+    }
     let source = StoreSource {
         repos: &code.repos,
         repo: &repo,
         trunk_ref: &trunk.ref_name,
     };
-    let agent = {
+    {
         let mut c = connection(pool)?;
         storage_price(&mut c)?;
         payable(&mut c, tenant)?;
-        jobs.place_store(&store, tenant).map_err(text)?;
-        store.bind(&source).map_err(text)?;
-        if store.has_trunk_build(&trunk.oid).map_err(text)? {
-            return Ok(());
-        }
-        whose(&mut c, &project, &repo, &trunk.ref_name, &trunk.oid)?
-    };
+    }
+    jobs.place_store(&store, tenant).map_err(text)?;
+    store.bind(&source).map_err(text)?;
+    if store.has_trunk_build(&trunk.oid).map_err(text)? {
+        return Ok(());
+    }
+    let agent = whose(
+        &mut *connection(pool)?,
+        &project,
+        &repo,
+        &trunk.ref_name,
+        &trunk.oid,
+    )?;
     let mut build = jobs.new_build(&trunk.oid, agent);
     store.write_job(&build).map_err(text)?;
     // A failure from here on leaves the record, and the next look settles it.
@@ -198,11 +237,12 @@ fn settle(
     store: &TenantStore<'_>,
     tenant: Uuid,
     build: &TrunkBuild,
+    end: BuildEnd,
 ) -> Result<(), String> {
-    let mut passed = build.passed == Some(true);
+    let mut passed = end == BuildEnd::Passed;
     let mut why = None;
     if store.has_build(&build.id).map_err(text)? {
-        match store.close_build(&build.id, passed) {
+        match store.close_build(&build.id, end) {
             // Nobody can say what this build used. It fills nothing and is not billed. ctl keeps it as unsettled, so
             // nothing is freed while its commit is live.
             Err(ForgeError::Failed { code, detail })
@@ -235,7 +275,8 @@ fn settle(
         resource_id: tenant.to_string(),
         detail: Some(
             json!({ "tenant_id": tenant.to_string(), "build": build.id, "commit": build.commit,
-                    "agent": build.agent, "passed": passed, "added_bytes": added, "why": why }),
+                    "agent": build.agent, "passed": passed, "job_started": end != BuildEnd::NeverStarted,
+                    "added_bytes": added, "why": why }),
         ),
     };
     connection(pool)?
