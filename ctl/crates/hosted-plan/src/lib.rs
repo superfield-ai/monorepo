@@ -36,6 +36,11 @@ pub const MEMBER_TRAILER: &str = "Hosted-Member";
 /// The trailer that holds the reply, for a caller that lost it.
 pub const RESULT_TRAILER: &str = "Hosted-Result";
 
+/// The trailer that names the ticket a call opened.
+pub const OPENED_TRAILER: &str = "Hosted-Opened";
+/// The trailer beside it: the commit trunk was at then.
+pub const TRUNK_TRAILER: &str = "Hosted-Trunk";
+
 /// How often the one move at the start gives way to another writer.
 const SHARE_ATTEMPTS: usize = 20;
 
@@ -189,17 +194,25 @@ impl StoreService {
         let landing = matches!(request.call, HostedPlanCall::AdmitCandidate { .. });
         for _ in 0..SHARE_ATTEMPTS {
             let mut db = self.load()?;
-            let done = apply(&mut db, self.composer.as_ref(), &request.call)?;
+            let done = apply(&mut db, &self.store, self.composer.as_ref(), &request.call)?;
             let result = serde_json::to_string(&done.reply)
                 .map_err(|e| HostedPlanError::Failed(e.to_string()))?;
+            let mut trailers = vec![
+                (CALL_TRAILER.into(), request.call_id.clone()),
+                (DIGEST_TRAILER.into(), digest.clone()),
+                (MEMBER_TRAILER.into(), done.member),
+                (RESULT_TRAILER.into(), result),
+            ];
+            if let HostedPlanCall::OpenTicket { ticket, .. } = &request.call {
+                // What trunk holds now is not this ticket's work (`trunk_holds_work_of`).
+                if let Some(trunk) = forge_git::git_head_sha(db.effective_default_branch()) {
+                    trailers.push((OPENED_TRAILER.into(), ticket.clone()));
+                    trailers.push((TRUNK_TRAILER.into(), trunk));
+                }
+            }
             db.note_next_commit(CommitNote {
                 subject: format!("hosted {}", done.subject),
-                trailers: vec![
-                    (CALL_TRAILER.into(), request.call_id.clone()),
-                    (DIGEST_TRAILER.into(), digest.clone()),
-                    (MEMBER_TRAILER.into(), done.member),
-                    (RESULT_TRAILER.into(), result),
-                ],
+                trailers,
             });
             match db.save(&self.store) {
                 Ok(()) => {
@@ -258,6 +271,7 @@ struct Done {
 
 fn apply(
     db: &mut Database,
+    store: &Path,
     composer: &dyn CandidateComposer,
     call: &HostedPlanCall,
 ) -> Result<Done, HostedPlanError> {
@@ -287,7 +301,7 @@ fn apply(
             member,
         } => {
             at_revision(db, ticket, revision)?;
-            close_ticket(db, ticket, member)?;
+            close_ticket(db, store, ticket, member)?;
             Ok(Done {
                 reply: HostedPlanReply::Done {},
                 subject: format!("close-ticket {ticket}"),
@@ -643,18 +657,80 @@ fn edit_ticket(
         .try_for_each(|command| run(db, command, member))
 }
 
-/// `force-close --merged`: the branch tip is on trunk. Everything else would be `--wontfix`, the owner's alone.
-fn close_ticket(db: &mut Database, id: &str, member: &str) -> Result<(), HostedPlanError> {
+/// Whether trunk holds work of the ticket `id`, whose branch is at `tip`.
+///
+/// That trunk holds the tip is not enough. An agent can push one of trunk's own commits, or another ticket's, under this
+/// ticket's branch name. Every doubt answers no.
+fn trunk_holds_work_of(
+    db: &Database,
+    store: &Path,
+    id: &str,
+    tip: &str,
+    trunk: &str,
+) -> Result<bool, HostedPlanError> {
+    let held_by = |commit: &str| forge_git::git_is_ancestor(tip, commit);
+    if !held_by(trunk) {
+        return Ok(false);
+    }
+    // The plan saw this very tip while trunk lacked it: `queue-enter` records that, and refuses a branch with no commit
+    // of its own. It then reached trunk with another ticket's landing. The queue would have landed it the same way.
+    let feature = &db.features[id];
+    if feature.branch_sha.as_deref() == Some(tip) && !feature.draft {
+        return Ok(true);
+    }
+    // Else a merge made since the ticket was opened has to have brought it in, and not as another ticket's work.
+    let opened = find_noted_commit(store, OPENED_TRAILER, id).map_err(HostedPlanError::Failed)?;
+    let Some(then) = opened.as_ref().and_then(|note| note.get(TRUNK_TRAILER)) else {
+        return Ok(false);
+    };
+    if !forge_git::git_is_ancestor(then, trunk) || held_by(then) {
+        return Ok(false);
+    }
+    let log = forge_git::run("git", &["log", "--first-parent", "--format=%H %s", trunk]);
+    let line: Vec<(&str, &str)> = log
+        .stdout
+        .lines()
+        .map(|l| l.split_once(' ').unwrap_or((l, "")))
+        .collect();
+    // Newest first, so the commits that hold the tip come first, and the last of them brought it in.
+    let holding = line.partition_point(|(commit, _)| held_by(commit));
+    let Some((merge, subject)) = holding.checked_sub(1).map(|last| line[last]) else {
+        return Ok(false);
+    };
+    let landed: Vec<&str> = db
+        .batches
+        .values()
+        .flat_map(|batch| &batch.members)
+        .filter(|member| member.merge_commit == merge)
+        .map(|member| member.id.as_str())
+        .collect();
+    let marks_another = subject.starts_with("merge: ")
+        && !forge_git::subject_matches(subject, &format!("merge: {id}"));
+    Ok(merge != tip && !marks_another && (landed.is_empty() || landed.contains(&id)))
+}
+
+/// `force-close --merged`: trunk holds the ticket's work with no gated merge. Everything else would be `--wontfix`, the
+/// owner's alone.
+fn close_ticket(
+    db: &mut Database,
+    store: &Path,
+    id: &str,
+    member: &str,
+) -> Result<(), HostedPlanError> {
     let branch = db.features[id].branch_name.clone();
     let trunk = db.effective_default_branch().to_string();
-    let landed = forge_git::git_branch_exists(&branch)
-        && forge_git::git_head_sha(&branch)
-            .is_some_and(|tip| forge_git::git_is_ancestor(&tip, &trunk));
+    let tip = forge_git::git_branch_exists(&branch)
+        .then(|| forge_git::git_head_sha(&branch))
+        .flatten();
+    let landed = match &tip {
+        Some(tip) => trunk_holds_work_of(db, store, id, tip, &trunk)?,
+        None => false,
+    };
     if !landed {
         return Err(HostedPlanError::Forbidden {
             code: "close_needs_owner",
             detail: format!(
-                "branch {branch} has no tip on {trunk}, so closing {id} would drop its work: that is wontfix, which only the owner runs; request-withdrawal asks for it"
+                "{trunk} holds no work known to be {id}'s from branch {branch}, so closing it would drop the ticket: that is wontfix, which only the owner runs; request-withdrawal asks for it"
             ),
         });
     }
