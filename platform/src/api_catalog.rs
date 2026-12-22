@@ -694,6 +694,10 @@ fn request_schema(name: &str) -> Value {
             json!({ "candidate_oid": text(json!({ "pattern": "^[0-9a-f]{40}$" })), "request_id": text(json!({})) }),
             &["candidate_oid", "request_id"],
         ),
+        "forge.queue.finish_landing" => object(
+            json!({ "candidate_oid": text(json!({ "pattern": "^[0-9a-f]{40}$" })) }),
+            &["candidate_oid"],
+        ),
         "forge.queue.enter" => object(
             json!({ "ticket": text(json!({})), "head_oid": text(json!({ "pattern": "^[0-9a-f]{40,64}$" })) }),
             &["ticket", "head_oid"],

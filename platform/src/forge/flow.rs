@@ -19,8 +19,8 @@ use super::code::{self, CodeReader, GitCodeReader, RefMover, Trunk};
 use super::members::{self, BrowserRole, Command, Member};
 use super::pages::{self, PageRows};
 use super::queue::{
-    self, Candidate, Composed, Landed, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy,
-    QueuedCandidate,
+    self, Candidate, Composed, FailedRun, Landed, MergeEngine, MergeQueue, Question, QueueEntry,
+    QueuePolicy, QueuedCandidate,
 };
 use super::tickets::{
     self, Criterion, CriterionAt, OpenTicket, PlanStore, Template, Ticket, TicketAt, TicketDetail,
@@ -194,6 +194,28 @@ impl MergeQueue for Unbuilt {
         _: &str,
         _: &ProtectedGreen,
     ) -> Result<Landed, ForgeError> {
+        Err(queue::unbuilt())
+    }
+    fn confirm_landing(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &str,
+        _: &str,
+        _: &ProtectedGreen,
+    ) -> Result<Landed, ForgeError> {
+        Err(queue::unbuilt())
+    }
+    fn park_failed_run(
+        &self,
+        _: &ProjectRef,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(), ForgeError> {
+        Err(queue::unbuilt())
+    }
+    fn failed_run(&self, _: &ProjectRef, _: &str) -> Result<Option<FailedRun>, ForgeError> {
         Err(queue::unbuilt())
     }
     fn policy(&self, _: &ProjectRef) -> Result<QueuePolicy, ForgeError> {

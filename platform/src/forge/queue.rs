@@ -16,8 +16,9 @@ use super::{Component, ForgeError, ProjectRef, RepoRef, ReposRoot, Unsupported};
 //         plus this one.
 // Approach: forgectl owns the queue (owner decision, 13 October 2026), so `MergeQueue` is a seam over the hosted
 //           plan's queue calls (`plan_client`). Platform keeps the order it is told and computes with it.
-//           ctl also composes the candidate and lands it, on a pass in flowd's own ledger. Platform lands
-//           nothing without a protected receipt either (decision 2), so `admit` takes a `ProtectedGreen` too.
+//           ctl also composes the candidate and lands it, on a pass that it reads from flowd itself: from the run ledger,
+//           or from the protected attempt whose id Platform names (`one_run`). Platform lands nothing without a
+//           protected receipt either (decision 2), so `admit` takes a `ProtectedGreen` too.
 // Status: implemented, compile only, untested. `src/forge_worker.rs` serves `enter`, `leave`, `line`, `answer`,
 //         `question`, `candidate` and the policy when the forge is on. No route parks or composes: those are the
 //         queue's own steps. `src/forge_queue.rs` composes the head for a project with `runs_queue`, and ctl parks. `queue.land` calls `admit` with a `ProtectedGreen`. No
@@ -108,6 +109,16 @@ pub struct Question {
     pub open: Option<sharp_forge::OpenTerm>,
 }
 
+/// A run that took its ticket out of the line, as ctl keeps it. A display copy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FailedRun {
+    pub candidate_oid: String,
+    pub trunk_oid: String,
+    /// flowd's id of the run or the attempt.
+    pub run_id: String,
+    pub detail: String,
+}
+
 /// The queue of one project. Every command takes a `Command`, so a browser can make none.
 pub trait MergeQueue {
     /// Enter the queue at one commit. Returns the position, head first, from 1.
@@ -141,7 +152,7 @@ pub trait MergeQueue {
         ticket: &str,
     ) -> Result<Option<QueuedCandidate>, ForgeError>;
     /// Land exactly `candidate_oid`, by compare-and-swap. It takes two proofs: a protected receipt here, and a pass
-    /// for this commit in flowd's ledger, which ctl reads for itself.
+    /// for this commit that ctl reads from flowd for itself. Both may stand on one run (`one_run` in the configuration).
     fn admit(
         &self,
         by: &Command,
@@ -150,6 +161,30 @@ pub trait MergeQueue {
         candidate_oid: &str,
         green: &ProtectedGreen,
     ) -> Result<Landed, ForgeError>;
+    /// Ask whether ctl landed exactly `candidate_oid` before, on a pass of flowd's. It moves nothing.
+    fn confirm_landing(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        candidate_oid: &str,
+        green: &ProtectedGreen,
+    ) -> Result<Landed, ForgeError>;
+    /// Take a ticket out of the line because the run of its candidate failed. ctl asks flowd whether it did.
+    /// `execution_id` is flowd's attempt, when Platform holds its id. The queue asks, and no agent does.
+    fn park_failed_run(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+        candidate_oid: &str,
+        execution_id: Option<&str>,
+    ) -> Result<(), ForgeError>;
+    /// The failed run that took a ticket out of the line.
+    fn failed_run(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+    ) -> Result<Option<FailedRun>, ForgeError>;
     fn policy(&self, project: &ProjectRef) -> Result<QueuePolicy, ForgeError>;
     /// Set the project's policy. The first split budget needs `lock_out_older_forgectl`: a `forgectl` too old to
     /// know the setting then refuses to save the plan.

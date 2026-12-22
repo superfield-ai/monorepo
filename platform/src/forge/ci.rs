@@ -1,6 +1,6 @@
 //! Who files a run, how runs are listed, and what counts as green (forge plan §4.3).
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::code::CommitRow;
@@ -135,7 +135,11 @@ pub struct ProtectedGreen {
     run: RunRef,
     commit_oid: String,
     workflow: WorkflowDigest,
+    manifest: ManifestDigest,
+    policy_version: String,
     receipt_digest: String,
+    /// flowd's attempt, as its receipt names it.
+    execution_id: String,
 }
 
 /// What Platform stored for a run it ended as green.
@@ -192,8 +196,38 @@ impl ProtectedGreen {
             run: stored.run,
             commit_oid: verified.source_oid,
             workflow: resolved.version.clone(),
+            manifest: resolved.manifest.clone(),
+            policy_version: verified.policy_version,
             receipt_digest: verified.digest,
+            execution_id: verified.execution_id,
         })
+    }
+
+    /// Prove again the green that `begun` recorded, for the landing that was cut off after it. The stored receipt is
+    /// verified whole, with the keys trusted now, and only its age is measured at the moment that landing began.
+    pub fn prove_begun(
+        begun: &BegunLanding,
+        stored: &StoredGreen<'_>,
+        keys: &TrustedKeys,
+    ) -> Result<ProtectedGreen, ForgeError> {
+        if stored.run != begun.run || stored.receipt_digest != begun.receipt_digest {
+            return Err(ForgeError::failed(
+                "forge_no_protected_green",
+                "receipt_is_not_the_one_the_landing_began_with",
+            ));
+        }
+        let resolved = ResolvedWorkflow {
+            version: begun.workflow.clone(),
+            commit_oid: begun.commit_oid.clone(),
+            manifest: begun.manifest.clone(),
+            required_step_ids: Vec::new(),
+            policy_version: begun.policy_version.clone(),
+        };
+        ProtectedGreen::prove(&begun.project, &resolved, stored, keys, begun.proven_at)
+    }
+
+    pub fn execution_id(&self) -> &str {
+        &self.execution_id
     }
 
     pub fn run(&self) -> RunRef {
@@ -221,6 +255,85 @@ impl ProtectedGreen {
             "forge_no_protected_green",
             "the proof is for another commit or another project",
         ))
+    }
+}
+
+// Plan: platform-forge-serial-queue (forge plan §4.9 step 8; PRD P5)
+// Intent: a landing that moved the plan's trunk and not the remote's can be finished after its receipt is a day old. The
+//         queue would stay stopped otherwise.
+// Approach: Platform writes this record into the append-only audit log after it proved the green and before it asks ctl
+//           to land. Later it is Platform's own word that this very landing began in time. It is no green: `prove_begun`
+//           still needs the receipt, and `queue.finish_landing` still needs ctl to say that it landed the candidate.
+// Status: implemented, compile only, untested. A landing from before this record existed has none, and it is refused.
+/// One landing that began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BegunLanding {
+    pub project: ProjectRef,
+    pub repository: String,
+    /// Where the remote's trunk was.
+    pub base_oid: String,
+    pub commit_oid: String,
+    pub run: RunRef,
+    workflow: WorkflowDigest,
+    manifest: ManifestDigest,
+    policy_version: String,
+    receipt_digest: String,
+    /// Seconds since the Unix epoch.
+    proven_at: u64,
+}
+
+impl BegunLanding {
+    pub fn new(
+        green: &ProtectedGreen,
+        repo: &RepoRef,
+        base_oid: &str,
+        proven_at: u64,
+    ) -> BegunLanding {
+        BegunLanding {
+            project: green.project,
+            repository: repo.name.clone(),
+            base_oid: base_oid.to_string(),
+            commit_oid: green.commit_oid.clone(),
+            run: green.run,
+            workflow: green.workflow.clone(),
+            manifest: green.manifest.clone(),
+            policy_version: green.policy_version.clone(),
+            receipt_digest: green.receipt_digest.clone(),
+            proven_at,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "repository": self.repository,
+            "base_oid": self.base_oid,
+            "commit_oid": self.commit_oid,
+            "request_id": self.run.request_id.to_string(),
+            "workflow_version": self.workflow.as_str(),
+            "manifest_digest": self.manifest.as_str(),
+            "policy_version": self.policy_version,
+            "receipt_digest": self.receipt_digest,
+            "proven_at": self.proven_at,
+        })
+    }
+
+    /// Read a record of `project` back. `None` for anything that is not whole.
+    pub fn from_json(project: &ProjectRef, doc: &Value) -> Option<BegunLanding> {
+        let text = |key: &str| doc[key].as_str().filter(|v| !v.is_empty());
+        Some(BegunLanding {
+            project: *project,
+            repository: text("repository")?.to_string(),
+            base_oid: text("base_oid")?.to_string(),
+            commit_oid: text("commit_oid")?.to_string(),
+            run: RunRef {
+                request_id: Uuid::parse_str(text("request_id")?).ok()?,
+            },
+            workflow: WorkflowDigest::parse(text("workflow_version")?)?,
+            manifest: ManifestDigest::parse(text("manifest_digest")?)?,
+            policy_version: text("policy_version")?.to_string(),
+            receipt_digest: text("receipt_digest")?.to_string(),
+            proven_at: doc["proven_at"].as_u64()?,
+        })
     }
 }
 

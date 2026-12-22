@@ -111,6 +111,7 @@ const fn refused(mut op: ForgeOp) -> ForgeOp {
 /// The operations of plan section 4.10, the criterion and withdrawal calls the plan service already takes, `ci.memory`
 /// for section 4.6, and `queue.land`, which is step 8 of section 4.9. An agent asks for it, and only the receipt decides. A
 /// candidate and a question are named by their ticket, because that is how the plan service finds them.
+/// `queue.finish_landing` finishes a `queue.land` that was cut off, and it begins none.
 pub const OPERATIONS: &[ForgeOp] = &[
     // Code. The only command is a Git push, which is not an API operation.
     read(
@@ -362,6 +363,15 @@ pub const OPERATIONS: &[ForgeOp] = &[
         GIT_WRITE,
         Some("forge.queue.land"),
         "Land a ticket's candidate that a protected receipt made green. Needs an Idempotency-Key header.",
+    ),
+    command(
+        "queue.finish_landing",
+        "queue",
+        "/v1/projects/:id/queue/:ticket/finish-landing",
+        "queue::MergeQueue::confirm_landing",
+        GIT_WRITE,
+        Some("forge.queue.finish_landing"),
+        "Finish a landing that moved the plan's trunk and not the remote's. Needs an Idempotency-Key header.",
     ),
     command(
         "queue.answer",

@@ -43,7 +43,9 @@
 //!       "plan": "http://127.0.0.1:7071",
 //!       "plan_credential_file": "/srv/platform-secrets/app-plan",
 //!       "landing_workflow": "sha256:<the version whose green lands a candidate>",
+//!       "one_run": true,
 //!       "runs_queue": true,
+//!       "parks_failed_runs": true,
 //!       "readers": ["<the pairing address of a paired browser>"],
 //!       "fills_build_store": true
 //!     }
@@ -56,6 +58,13 @@
 //!
 //! `runs_queue` lets the worker compose the ticket at the head of the line and file its CI run, which the ticket's tenant
 //! pays for. Without it nothing happens to a line but what an agent asks.
+//!
+//! `one_run` tells the plan service which flowd attempt made a candidate green, so that the service can check that very
+//! attempt and the candidate need not run a second time for it. The service has to be started with `--landing-workflow`
+//! and has to know the field. Without it the service asks flowd's run ledger, as before.
+//!
+//! `parks_failed_runs` needs `runs_queue`. A ticket at the head whose run failed then leaves the line, when flowd itself
+//! tells the plan service that a check failed. Without it such a ticket keeps the head until its agent acts.
 //!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
@@ -281,6 +290,12 @@ struct FileProject {
     /// Whether the worker composes and tests the head of the project's line (`src/forge_queue.rs`).
     #[serde(default)]
     runs_queue: bool,
+    /// Whether a call about a run names flowd's attempt, so that one run serves both checks.
+    #[serde(default)]
+    one_run: bool,
+    /// Whether a failed run takes its ticket out of the line.
+    #[serde(default)]
+    parks_failed_runs: bool,
     /// The pairing addresses of the browsers that may read the project.
     #[serde(default)]
     readers: Vec<String>,
@@ -296,6 +311,7 @@ struct ProjectConfig {
     plan: Option<HostedPlanClient>,
     landing_workflow: Option<WorkflowDigest>,
     runs_queue: bool,
+    parks_failed_runs: bool,
     readers: Vec<String>,
     fills_build_store: bool,
 }
@@ -369,7 +385,8 @@ impl ForgeConfig {
                             Duration::from_secs(secs),
                             entry.plan_credential_file.clone(),
                         )
-                        .map_err(|e| format!("project {id}: {e}"))?,
+                        .map_err(|e| format!("project {id}: {e}"))?
+                        .naming_attempts(entry.one_run),
                     )
                 }
             };
@@ -394,6 +411,16 @@ impl ForgeConfig {
                     "project {id} runs its queue, so it needs a plan and a landing_workflow"
                 ));
             }
+            if entry.one_run && (plan.is_none() || landing_workflow.is_none()) {
+                return Err(format!(
+                    "project {id} has one_run, so it needs a plan and a landing_workflow"
+                ));
+            }
+            if entry.parks_failed_runs && !entry.runs_queue {
+                return Err(format!(
+                    "project {id} parks failed runs, so it needs runs_queue"
+                ));
+            }
             if entry.fills_build_store && (build_store.is_none() || plan.is_none()) {
                 // The plan service names the open tickets, and without them nothing may be freed.
                 return Err(format!(
@@ -405,6 +432,7 @@ impl ForgeConfig {
                 plan,
                 landing_workflow,
                 runs_queue: entry.runs_queue,
+                parks_failed_runs: entry.parks_failed_runs,
                 readers: entry.readers,
                 fills_build_store: entry.fills_build_store,
             };
@@ -439,6 +467,13 @@ impl ForgeConfig {
             .iter()
             .filter(|(_, p)| p.runs_queue)
             .map(|(id, _)| *id)
+    }
+
+    /// Whether a failed run takes its ticket out of this project's line.
+    pub fn parks_failed_runs(&self, project: &ProjectRef) -> bool {
+        self.projects
+            .get(&project.project)
+            .is_some_and(|p| p.parks_failed_runs)
     }
 
     /// The projects whose trunk fills their tenant's build store.

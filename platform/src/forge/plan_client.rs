@@ -10,8 +10,11 @@
 //! - `501` names what ctl has not built.
 //! - Any other `4xx` is a definite refusal that changed nothing. Its body has `retryable`: `409 lost_write` says
 //!   another writer saved first, and the same call sent again may succeed. `409 stale_revision` wants a new read.
-//! - `admit-candidate` lands a commit only when flowd's own ledger holds its pass. ctl reads the ledger, and nothing
-//!   this client sends can stand in for it.
+//! - `admit-candidate` lands a commit only on a pass that ctl reads from flowd itself. Nothing this client sends can stand
+//!   in for it. With `one_run` the call also names flowd's attempt, so ctl knows which one to read. A program without
+//!   `--landing-workflow` ignores the name and asks flowd's run ledger.
+//! - `confirm-landing` says that ctl landed a candidate before. `park-failed-run` takes a ticket out of the line when
+//!   flowd tells ctl that its run failed. A program too old for either answers `400`, which changed nothing.
 //! - `register-workflow`, `list-workflows`, `resolve-workflow` and `read-reuse-predictions` are answered by the flowd
 //!   behind ctl's program. A program that names no flowd answers `501`.
 //! - `401` means the program wants a credential and did not get its own. The operator named the wrong file, or none.
@@ -33,7 +36,7 @@ use super::ci::{ManifestDigest, ProtectedGreen};
 use super::ci_memory::Predictions;
 use super::members::Command;
 use super::queue::{
-    Composed, Landed, MergeQueue, Question, QueueEntry, QueuePolicy, QueuedCandidate,
+    Composed, FailedRun, Landed, MergeQueue, Question, QueueEntry, QueuePolicy, QueuedCandidate,
 };
 use super::tickets::{
     Criterion, CriterionAt, OpenTicket, PlanStore, Ticket, TicketAt, TicketDetail, TicketState,
@@ -68,6 +71,8 @@ pub struct HostedPlanClient {
     base: String,
     /// Holds the secret the adapter wants. `None` sends none.
     credential: Option<PathBuf>,
+    /// Whether a call about a run names flowd's attempt. Off, a program too old to know that field still answers.
+    names_attempts: bool,
     agent: ureq::Agent,
 }
 
@@ -205,6 +210,7 @@ impl HostedPlanClient {
         let client = HostedPlanClient {
             base: base.to_string(),
             credential,
+            names_attempts: false,
             agent: ureq::AgentBuilder::new()
                 .timeout(timeout)
                 .redirects(0)
@@ -212,6 +218,20 @@ impl HostedPlanClient {
         };
         client.authorization()?;
         Ok(client)
+    }
+
+    /// Name flowd's attempt in each call about a run, so that one run serves ctl's check and Platform's.
+    pub fn naming_attempts(mut self, on: bool) -> HostedPlanClient {
+        self.names_attempts = on;
+        self
+    }
+
+    /// `call` about a run, with flowd's attempt in it when this client names attempts.
+    fn about_run(&self, mut call: Value, execution_id: Option<&str>) -> Value {
+        if let Some(id) = execution_id.filter(|_| self.names_attempts) {
+            call["execution_id"] = id.into();
+        }
+        call
     }
 
     /// The header that shows the adapter's secret. The file is read again for each call, so a new secret needs no restart.
@@ -351,6 +371,13 @@ fn part<T: DeserializeOwned>(reply: &Value, kind: &str, name: &str) -> Result<T,
         return Err(unreadable(format!("the reply is not a {kind} reply")));
     }
     serde_json::from_value(reply[name].clone()).map_err(unreadable)
+}
+
+fn landed(reply: &Value) -> Result<Landed, ForgeError> {
+    Ok(Landed {
+        trunk_oid: part(reply, "landed", "trunk_oid")?,
+        tickets: part(reply, "landed", "tickets")?,
+    })
 }
 
 fn done(reply: &Value) -> Result<(), ForgeError> {
@@ -783,21 +810,63 @@ impl MergeQueue for HostedPlanClient {
         green: &ProtectedGreen,
     ) -> Result<Landed, ForgeError> {
         green.require(project, candidate_oid)?;
-        // The receipt is not sent: ctl trusts no word of a caller about a green, and asks flowd's ledger itself.
-        let reply = self.write_call(
-            by,
+        // The receipt is not sent: ctl trusts no word of a caller about a green, and asks flowd itself.
+        let call = json!({
+            "call": "admit-candidate",
+            "ticket": ticket,
+            "candidate_oid": candidate_oid,
+            "member": by.agent_id().to_string(),
+        });
+        let call = self.about_run(call, Some(green.execution_id()));
+        landed(&self.write_call(by, project, call)?)
+    }
+
+    fn confirm_landing(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        candidate_oid: &str,
+        green: &ProtectedGreen,
+    ) -> Result<Landed, ForgeError> {
+        green.require(project, candidate_oid)?;
+        let call = json!({
+            "call": "confirm-landing",
+            "ticket": ticket,
+            "candidate_oid": candidate_oid,
+            "member": by.agent_id().to_string(),
+        });
+        let call = self.about_run(call, Some(green.execution_id()));
+        landed(&self.write_call(by, project, call)?)
+    }
+
+    fn park_failed_run(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+        candidate_oid: &str,
+        execution_id: Option<&str>,
+    ) -> Result<(), ForgeError> {
+        let call = json!({
+            "call": "park-failed-run",
+            "ticket": ticket,
+            "candidate_oid": candidate_oid,
+        });
+        // ctl answers this from the line as it is, so a repeat needs no id of its own.
+        let id = format!("park-failed-{}", Uuid::new_v4());
+        done(&self.call(&id, project, true, self.about_run(call, execution_id))?)
+    }
+
+    fn failed_run(
+        &self,
+        project: &ProjectRef,
+        ticket: &str,
+    ) -> Result<Option<FailedRun>, ForgeError> {
+        let reply = self.read_call(
             project,
-            json!({
-                "call": "admit-candidate",
-                "ticket": ticket,
-                "candidate_oid": candidate_oid,
-                "member": by.agent_id().to_string(),
-            }),
+            json!({ "call": "read-question", "ticket": ticket }),
         )?;
-        Ok(Landed {
-            trunk_oid: part(&reply, "landed", "trunk_oid")?,
-            tickets: part(&reply, "landed", "tickets")?,
-        })
+        part(&reply, "question", "failed_run")
     }
 
     fn policy(&self, project: &ProjectRef) -> Result<QueuePolicy, ForgeError> {
