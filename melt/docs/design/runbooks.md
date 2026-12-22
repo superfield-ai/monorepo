@@ -240,6 +240,8 @@ Without a database, the file store keeps working for offline use. `MELT_STATE_DI
 
 `melt runbook attest <step-id> --note "..." --proof <proof>` records a human decision for a gate step. It takes the proof from `--proof` or `MELT_OPERATOR_PROOF`. The record carries the approver name signed into that proof, the digest, and a timestamp, and is written through the audit-first path. The proof is bound to one runbook, digest, step, and environment, and each approval id works once. `prod:authorize-cutover` requires the `cutover` scope. A proof that `melt runbook proof` makes has no scope, so it never passes that gate. Attestation of a step expires with the digest it named.
 
+`MELT_RUNBOOK_DEFEAT_INSECURE_AUTH=1` skips the proof. It is test only, for the tests that show what the proof guards against. A release build refuses it by name: `attest` exits 3 in every environment, even with a valid proof. `prod` always refuses it, in a test build too. A refusal records no attestation and logs one `refused` event.
+
 ### Making a proof: `melt runbook proof <step-id> --as <name>`
 
 The command reads the same settings as `attest`, `MELT_KEYFILE` included. It writes the target to standard error: runbook name, digest, step id, environment, approver name, and expiry. The person then types the step id. On a match it writes one proof line to standard output and nothing else there. The proof is a user-kind token with no scopes, bound to that target, with a fresh approval id, valid for at most 10 minutes.
