@@ -49,6 +49,25 @@ retries = 0
 # to the first failure.
 fail-fast = false
 
+[profile.gate]
+# The profile of `scripts/gate-packages.sh --runner nextest` (gate-packages-runs-nextest). A shared, loaded host makes
+# timing tests fail, so a failed test runs at most 2 more times in the same run. A test that passes on a retry is
+# reported by name. A test still running after 20 minutes is stopped and failed.
+failure-output = "immediate-final"
+final-status-level = "flaky"
+retries = 2
+slow-timeout = { period = "60s", terminate-after = 20 }
+fail-fast = false
+
+# Test binaries whose tests take a process-wide lock to stay one at a time. nextest runs each test in its own process,
+# where that lock holds nothing back, so the group does it. A new test lock in a test binary needs its binary here.
+[[profile.gate.overrides]]
+filter = "binary_id(melt-runtime::testpg) | binary_id(melt-runtime::unprivileged) | binary_id(melt-runtime::bridge) | binary_id(melt-cli::dev_run) | binary_id(melt-cli::dev_check_clean) | binary_id(melt-cli::telemetry_broker) | binary_id(melt-cli::native_snapshot_real) | binary_id(melt-worker::initial_payload) | binary_id(contextctl::coding_profile) | binary_id(contextctl::channel_cli) | binary_id(fastenv::native_images) | binary_id(fastenv::serve_profile_evidence) | binary_id(fastenv::native_service_profile) | binary_id(melt-quic::quic) | (package(melt-cli) & test(/^deploy::backup::tests::/)) | binary_id(forge-ci::lazy_spawn) | binary_id(forge-flowd::context_executor_confined) | binary_id(forge-flowd::protected_install_container) | binary_id(flowd-authority::store_lifetime_lock)"
+test-group = "one-at-a-time"
+
+[test-groups]
+one-at-a-time = { max-threads = 1 }
+
 # NOTE for #766 (coverage-delta gate): the per-package EXECUTED-test count is
 # NOT read from this file. It comes from nextest's machine-readable output at
 # run time (libtest-json `suite` events: started.test_count and the terminal
