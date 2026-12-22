@@ -118,6 +118,26 @@ fn a_verified_tls_connection_works_for_queries_pools_large_payloads_timeouts_and
 }
 
 #[test]
+fn a_reused_connection_still_waits_for_a_slow_answer() {
+    let pg = start();
+    let ca = pg.enable_tls().unwrap();
+    let tls = TlsConfig::from_ca_pem(ca.as_bytes()).unwrap();
+    let pool = Pool::with_tls(opts(&pg), tls, 1);
+    let wait = Duration::from_secs(20);
+    let pid = |c: &mut Connection| {
+        c.query("select pg_backend_pid()::text", &[]).unwrap().rows[0][0].clone()
+    };
+    let mut first = pool.get(wait).unwrap();
+    assert_eq!(ssl_in_use(&mut first), "true");
+    let opened = pid(&mut first);
+    drop(first);
+    let mut again = pool.get(wait).unwrap();
+    // The server cannot answer before 300 ms, so a socket left nonblocking fails here.
+    again.query("select pg_sleep(0.3)", &[]).unwrap();
+    assert_eq!(pid(&mut again), opened, "the same connection");
+}
+
+#[test]
 fn a_server_whose_certificate_is_not_signed_by_the_trusted_authority_is_refused() {
     let real = start();
     let real_ca = real.enable_tls().unwrap();
