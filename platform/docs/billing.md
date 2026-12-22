@@ -89,6 +89,16 @@ Every billable operation records a usage event with tenant, service, unit, quant
 - The ledger answers per-tenant totals. Usage, credits, payments, and billing links are keyed by the real [tenant](architecture.md#tenants-and-git-ingress) ID, and each usage row also records the agent that caused it. Two agents in one tenant share one balance and one bill.
 - Rows written before the tenant key, keyed by an agent ID, are moved to their agent's tenant by the background data moves in `superfield-platform moves run`, never by the seed. The moves are melt-data data moves: journaled in `data_moves`, batched by keyset, resumable, idempotent per batch, and run under a short-lived migration role. Until they finish, every read counts a row keyed by an agent ID as its agent's tenant's, so a balance is right before, during, and after the moves. The ledger's rows stay immutable: the only change a trigger allows is that re-keying.
 
+### What the forge meters
+
+Prototype, 22 December 2026, on an unmerged branch. The code compiles and is untested. It is off unless the forge is on. The owner set no price and decided none of the rules below. They are deduced from the rules above.
+
+- **A queue run.** The merge queue files a CI run as an ordinary `ci` request. The system actor `system:forge-queue` files it, and an audit row in the admitting transaction says so. The request's agent is the one that entered the ticket under test, so the tenant pays and the usage row names that agent. One filed run is one unit, billed when its succeeded result is published. A queue entry that names no agent is refused. No code files a queue run yet.
+- **A reused result.** It is recorded and adds no unit. This is a working default, and nothing reuses a result yet.
+- **Stored bytes.** The service is `build-store` and the unit is `gb-month`: 10^9 bytes for 730 hours. Platform samples a tenant's build store once an hour, and each whole unit is one ledger quantity. An hour it missed, a part of a unit when the price version changes, and a lost meter state are not billed. The usage row names the agent whose build last added to the store.
+- **No price, no meter.** Source holds no storage price. Until an operator loads a price version that names `build-store` and `gb-month`, the meter refuses with `forge_storage_not_priced` and samples nothing, and no build may add to a store. Freeing needs no price.
+- **Open.** What happens to a store when its tenant's balance runs out needs an owner decision. The `402` gate asks before a request starts, and stored bytes accrue with no request. A build's own temporary store and the build records are not metered.
+
 ## Collecting the advance
 
 **Owner decision, 8 October 2026.** The $10 advance is extended up front, at acceptance. Collection is triggered by spend, not by date:
