@@ -137,6 +137,17 @@ impl StepReadRecords {
         write().map_err(|e| not_kept(format!("{}: {e}", path.display())))
     }
 
+    /// Drop the record of one step. One that is not there is dropped already.
+    pub fn forget(&self, incarnation: &str, step_id: &str) -> Result<(), ForgeJobRefusal> {
+        let path = self.file(incarnation, step_id)?;
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(not_kept(format!("{}: {e}", path.display())))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The files of one step, only when its record saw everything. A missing or unreadable record is a refusal.
     pub fn complete(
         &self,

@@ -89,6 +89,8 @@ pub struct JobCache {
     role: ForgeJobRole,
     job_id: String,
     volumes: ForgeJobVolumes,
+    /// The host directory of the tenant's store.
+    pub store_dir: PathBuf,
     /// The host directory of the build folder.
     pub build_dir: PathBuf,
     /// Whether a cache hit costs no space on this host.
@@ -125,6 +127,7 @@ impl JobCache {
             role,
             job_id: job_id.to_string(),
             volumes,
+            store_dir: store.data_dir.clone(),
             build_dir: build.data_dir.clone(),
             restore: forge_jobs::cache_restore(&store, &build),
         })

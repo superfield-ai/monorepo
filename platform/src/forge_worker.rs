@@ -951,7 +951,7 @@ impl Forge {
             Err(e) => unavailable(e),
         };
         let some = |paths: &[String]| paths.iter().take(MAX_PATHS).cloned().collect::<Vec<_>>();
-        Ok(json!({
+        let mut doc = json!({
             "ticket": ticket.id,
             "base": short(&range.base_oid),
             "head": short(&range.head_oid),
@@ -961,7 +961,31 @@ impl Forge {
             "equal_count": effect.equal_by_meaning.len(),
             "rust_tests_reached": tests,
             "flowd_predictions": flowd,
-        }))
+        });
+        // Only a host that records builds says anything about them.
+        if let Some(reads) = self.config.trunk_build_reads(project) {
+            doc["trunk_build"] = match reads.last(project.tenant) {
+                None => {
+                    json!({ "available": false, "why": { "error": "forge_no_step_read_record" } })
+                }
+                Some(last) => {
+                    // The record is about the commit that was built, so the change is read from there.
+                    let since = ChangeRange {
+                        base_oid: last.commit,
+                        ..range
+                    };
+                    match ci_memory::forecast(&last.check, &since, Some(&last.records)) {
+                        Ok(f) => json!({
+                            "available": true, "since": short(&since.base_oid),
+                            "looks_unaffected": f.looks_unaffected(),
+                            "may_reach": some(&f.may_reach), "may_reach_count": f.may_reach.len(),
+                        }),
+                        Err(e) => unavailable(e),
+                    }
+                }
+            };
+        }
+        Ok(doc)
     }
 
     /// A project's open tickets, by id. A cursor is an id, and it need not be an open ticket any more.

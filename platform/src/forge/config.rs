@@ -76,6 +76,11 @@
 //! `job_prefix` is exactly the `job_prefix` of the principal's controller record in FastEnv, at most 28 characters: a job
 //! name is that prefix and a UUID. `volume_prefix` starts with one of that record's `volume_prefixes`.
 //! `profile` is `native-worker` and `env` is empty when the file does not say.
+//!
+//! `build_store.jobs.step_reads` is optional: `{ "dir": "/abs/folder", "declared_deterministic": false }`. With it the
+//! worker records which files of the checkout each build of trunk reads, and `ci.memory` forecasts from the newest
+//! record. The forecast lets nothing skip. `declared_deterministic` is a person's word that the build needs no clock and
+//! no random number.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -88,7 +93,7 @@ use uuid::Uuid;
 use super::build_store::StoreSettings;
 use super::members::{BrowserRole, ReaderGrant};
 use super::plan_client::HostedPlanClient;
-use super::trunk_build::TrunkJobs;
+use super::trunk_build::{StepReadSettings, TrunkJobs};
 use super::workflows::WorkflowDigest;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
@@ -179,6 +184,17 @@ struct FileTrunkJobs {
     store_volume: FileVolume,
     build_volume: FileVolume,
     source_volume: FileVolume,
+    #[serde(default)]
+    step_reads: Option<FileStepReads>,
+}
+
+/// A record of the files each trunk build reads.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileStepReads {
+    dir: PathBuf,
+    #[serde(default)]
+    declared_deterministic: bool,
 }
 
 fn native_worker() -> String {
@@ -225,6 +241,10 @@ impl FileTrunkJobs {
             store: self.store_volume.into(),
             build: self.build_volume.into(),
             source: self.source_volume.into(),
+            step_reads: self.step_reads.map(|r| StepReadSettings {
+                dir: r.dir,
+                declared_deterministic: r.declared_deterministic,
+            }),
         };
         jobs.check()
             .map_err(|why| format!("build_store.jobs: {why}"))?;
@@ -482,6 +502,20 @@ impl ForgeConfig {
             .iter()
             .filter(|(_, p)| p.fills_build_store)
             .map(|(id, _)| *id)
+    }
+
+    /// Where the read records of this project's trunk builds are kept. `None` when it has no such builds, or none is
+    /// recorded.
+    pub fn trunk_build_reads(&self, project: &ProjectRef) -> Option<&StepReadSettings> {
+        self.projects
+            .get(&project.project)
+            .filter(|p| p.fills_build_store)?;
+        self.build_store
+            .as_ref()?
+            .jobs
+            .as_ref()?
+            .step_reads
+            .as_ref()
     }
 
     /// The plan service of a project. The caller has already found the project in its own tenant.

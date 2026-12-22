@@ -5,9 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Program, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use melt_runtime::forge_jobs::{ForgeJobRole, ForgeVolumes, VolumeBudget};
+use melt_runtime::forge_jobs::{
+    ForgeJobRole, ForgeVolumes, MountDirs, PlannedForgeJob, StepReadRecords, StepReads,
+    VolumeBudget,
+};
 use melt_runtime::native_job::{
-    GrantError, JobExit, JobGrantClient, JobHost, JobPhase, JobSpec, NativeJobs, SourceMount,
+    GrantError, JobExit, JobGrantClient, JobHost, JobObservation, JobPhase, JobSpec, NativeJobs,
+    SourceMount,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,6 +20,7 @@ use super::build_cache::{
     cache_volumes, start, warm_job_id, CacheBudgets, JobCache, BUILD_PATH, STORE_PATH,
 };
 use super::build_store::{BuildEnd, NewBuild, StoreSource, TenantStore};
+use super::ci_memory::{Check, CheckKind};
 use super::{ForgeError, RepoRef};
 
 /// Where the job sees the checkout, read-only.
@@ -85,6 +90,122 @@ pub struct TrunkJobs {
     pub store: VolumeBudget,
     pub build: VolumeBudget,
     pub source: VolumeBudget,
+    /// Record which files of the checkout each build reads. `None` records nothing.
+    pub step_reads: Option<StepReadSettings>,
+}
+
+// Plan: fastenv-step-read-record and platform-forge-ci-memory (forge plan §4.6)
+// Intent: CI memory learns from a real run which files a check that is no Rust test reads.
+// Approach: the build of trunk is the one job Platform submits through Melt, so its record starts there: after the job is
+//           planned and before it is submitted. It ends when the job's exit was seen, and it is kept under the job's
+//           incarnation, with the commit it is about beside it. `ci_memory::forecast` reads it for a ticket's change.
+// Status: implemented, compile only, untested. Off until `build_store.jobs.step_reads`. Today every record it keeps is
+//         incomplete: a build reads the tenant's store and starts with its own store folder in the build volume, and
+//         FastEnv can pin only an empty mount. An incomplete record names its gaps, and then the check counts as
+//         reached. A restart of the worker loses the record of the build under way. A CI run of flowd's has no record.
+/// Where the records of trunk's builds are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepReadSettings {
+    /// An absolute folder of Platform's own. Each tenant has a folder in it.
+    pub dir: PathBuf,
+    /// A person's word that the build needs no clock, no random number and no other ambient input. Without it no record
+    /// is complete.
+    pub declared_deterministic: bool,
+}
+
+/// The step a trunk build's record is about. The job has this one step.
+const STEP: &str = "trunk-build";
+
+/// The newest kept record of a tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LastReads {
+    commit: String,
+    incarnation: String,
+}
+
+/// The newest record of a tenant's trunk builds, as CI memory asks about it.
+pub struct LastBuild {
+    /// The commit the build ran on.
+    pub commit: String,
+    pub check: Check,
+    pub records: StepReadRecords,
+}
+
+/// The records of the builds under way, by build. They live with the worker's thread.
+#[derive(Default)]
+pub struct RunningReads(BTreeMap<String, StepReads>);
+
+impl StepReadSettings {
+    fn folder(&self, tenant: Uuid) -> PathBuf {
+        self.dir.join(tenant.to_string())
+    }
+
+    fn pointer(&self, tenant: Uuid) -> PathBuf {
+        self.folder(tenant).join("last-trunk-build")
+    }
+
+    /// The newest record of `tenant`. `None` when no build of trunk left one that can be read.
+    pub fn last(&self, tenant: Uuid) -> Option<LastBuild> {
+        let text = std::fs::read(self.pointer(tenant)).ok()?;
+        let last: LastReads = serde_json::from_slice(&text).ok()?;
+        Some(LastBuild {
+            commit: last.commit,
+            check: Check {
+                step_id: STEP.to_string(),
+                kind: CheckKind::Command,
+                last_incarnation: Some(last.incarnation),
+            },
+            records: StepReadRecords::new(self.folder(tenant)),
+        })
+    }
+
+    /// Start the record of a planned build. A build runs without one just as well.
+    fn begin(&self, dirs: &MountDirs, planned: &PlannedForgeJob) -> Option<StepReads> {
+        StepReads::begin_planned(dirs, STEP, planned, self.declared_deterministic)
+            .map_err(|e| {
+                eprintln!(
+                    "forge: no read record of this trunk build: {}: {}",
+                    e.code, e.message
+                )
+            })
+            .ok()
+    }
+
+    /// Keep the record of the build of `commit`, and drop the one before it.
+    fn keep(
+        &self,
+        tenant: Uuid,
+        commit: &str,
+        incarnation: &str,
+        reads: StepReads,
+        seen: &JobObservation,
+    ) -> Result<(), String> {
+        let before = self.last(tenant).and_then(|l| l.check.last_incarnation);
+        let records = StepReadRecords::new(self.folder(tenant));
+        let said =
+            |e: melt_runtime::forge_jobs::ForgeJobRefusal| format!("{}: {}", e.code, e.message);
+        records
+            .save(incarnation, &reads.finish(seen))
+            .map_err(said)?;
+        let last = LastReads {
+            commit: commit.to_string(),
+            incarnation: incarnation.to_string(),
+        };
+        let (path, part) = (
+            self.pointer(tenant),
+            self.folder(tenant).join("last-trunk-build.part"),
+        );
+        serde_json::to_vec(&last)
+            .map_err(std::io::Error::from)
+            .and_then(|text| std::fs::write(&part, text))
+            .and_then(|()| std::fs::rename(&part, &path))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match before.filter(|b| b != incarnation) {
+            Some(before) => records.forget(&before, STEP).map_err(said),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The one trunk build of a tenant that is under way.
@@ -181,6 +302,13 @@ impl TrunkJobs {
         {
             return Err("memory_bytes, cpus, pids and disk_bytes must be over 0".to_string());
         }
+        if self
+            .step_reads
+            .as_ref()
+            .is_some_and(|r| !r.dir.is_absolute())
+        {
+            return Err("step_reads.dir must be an absolute path".to_string());
+        }
         if !(1..=MAX_DEADLINE_SECS).contains(&self.deadline_secs) {
             return Err(format!("deadline_secs must be 1 to {MAX_DEADLINE_SECS}"));
         }
@@ -259,6 +387,7 @@ impl TrunkJobs {
         source: &StoreSource<'_>,
         checkout: &Path,
         build: &mut TrunkBuild,
+        running: &mut RunningReads,
     ) -> Result<(), ForgeError> {
         let RepoRef { tenant, .. } = source.repo;
         let client = self.client();
@@ -304,7 +433,21 @@ impl TrunkJobs {
                 let all: Vec<String> = refusals.iter().map(ToString::to_string).collect();
                 ForgeError::failed("forge_job_refused", all.join("; "))
             })?;
+        let dirs = MountDirs {
+            source: checkout.to_path_buf(),
+            store: cache.store_dir.clone(),
+            build: cache.build_dir.clone(),
+            output: None,
+        };
+        // It watches before the job can read. A build that is not submitted drops it.
+        let reads = self
+            .step_reads
+            .as_ref()
+            .and_then(|r| r.begin(&dirs, &planned));
         let began = start(&jobs, &planned)?;
+        if let Some(reads) = reads {
+            running.0.insert(build.id.clone(), reads);
+        }
         build.started = Some(Started {
             incarnation: began.incarnation,
             deadline: now() + self.deadline_secs,
@@ -356,7 +499,9 @@ impl TrunkJobs {
     pub fn ended(
         &self,
         store: &TenantStore<'_>,
+        tenant: Uuid,
         build: &TrunkBuild,
+        running: &mut RunningReads,
     ) -> Result<Option<BuildEnd>, ForgeError> {
         // What a build that did not pass was. Platform saw its job start, or it did not.
         let not_passed = match build.started {
@@ -366,11 +511,30 @@ impl TrunkJobs {
         // No token was written, so no job was ever asked for. Past the token's end the runtime's own deadline has
         // ended the job, and the volumes are not deleted while anything still holds them.
         if !store.job_token().exists() || build.token_ends.is_none_or(|end| now() >= end) {
+            // Nobody saw the job's exit, so its record is no record.
+            running.0.remove(&build.id);
             return Ok(Some(not_passed));
         }
         let jobs = self.connect(store)?;
         let seen = jobs.observe(&build.id).map_err(runtime)?;
         if !seen.alive() {
+            if let (Some(settings), Some(reads), Some(started)) = (
+                &self.step_reads,
+                running.0.remove(&build.id),
+                &build.started,
+            ) {
+                if seen.incarnation.as_deref() == Some(started.incarnation.as_str()) {
+                    // A record that is not kept is a missing record. It never decides how the build ended.
+                    if let Err(why) =
+                        settings.keep(tenant, &build.commit, &started.incarnation, reads, &seen)
+                    {
+                        eprintln!(
+                            "forge: the read record of build {} is not kept: {why}",
+                            build.id
+                        );
+                    }
+                }
+            }
             let passed = build.started.is_some()
                 && seen.phase == JobPhase::Exited
                 && seen.exit == Some(JobExit::Code(0));
