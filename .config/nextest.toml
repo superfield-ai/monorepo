@@ -1,10 +1,11 @@
 # cargo-nextest configuration — pinned by dev-scout #771 for the
 # coverage-enforcement phase (downstream features #764, #765, #766).
 #
-# STATUS: unused by CI. The GitHub Actions job that selected `[profile.ci]`
-# (rust.yml) is retired (monorepo-remove-gh-actions). forgectl CI runs
-# `cargo test` through scripts/ci-gates.sh. The profile stays for developers
-# who run nextest by hand.
+# STATUS: `[profile.gate]` serves `scripts/gate-packages.sh --runner nextest`,
+# which is opt-in. `[profile.ci]` is unused by CI: the GitHub Actions job that
+# selected it (rust.yml) is retired (monorepo-remove-gh-actions). forgectl CI
+# runs `cargo test` through scripts/ci-gates.sh. That profile stays for
+# developers who run nextest by hand.
 #
 # Canonical docs: docs/prd.md, docs/adr-schema-boundary.md
 # Scout findings:  docs/scout/coverage-enforcement-rust-test-substrate-seams.md
@@ -52,17 +53,20 @@ fail-fast = false
 [profile.gate]
 # The profile of `scripts/gate-packages.sh --runner nextest` (gate-packages-runs-nextest). A shared, loaded host makes
 # timing tests fail, so a failed test runs at most 2 more times in the same run. A test that passes on a retry is
-# reported by name. A test still running after 20 minutes is stopped and failed.
+# reported by name. A test still running after 30 minutes is stopped and failed. The limit is above the slowest test
+# binary of the December 2026 gate logs that holds one or two tests (26 minutes, on this host under load).
 failure-output = "immediate-final"
 final-status-level = "flaky"
 retries = 2
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 30 }
 fail-fast = false
 
 # Test binaries whose tests take a process-wide lock to stay one at a time. nextest runs each test in its own process,
-# where that lock holds nothing back, so the group does it. A new test lock in a test binary needs its binary here.
+# where that lock holds nothing back, so the group does it. The group is one for all of them, because nextest also runs
+# test binaries at once and these are the ones that count containers, start servers or measure time. A new test lock in
+# a test binary needs its binary here.
 [[profile.gate.overrides]]
-filter = "binary_id(melt-runtime::testpg) | binary_id(melt-runtime::unprivileged) | binary_id(melt-runtime::bridge) | binary_id(melt-cli::dev_run) | binary_id(melt-cli::dev_check_clean) | binary_id(melt-cli::telemetry_broker) | binary_id(melt-cli::native_snapshot_real) | binary_id(melt-worker::initial_payload) | binary_id(contextctl::coding_profile) | binary_id(contextctl::channel_cli) | binary_id(fastenv::native_images) | binary_id(fastenv::serve_profile_evidence) | binary_id(fastenv::native_service_profile) | binary_id(melt-quic::quic) | (package(melt-cli) & test(/^deploy::backup::tests::/)) | binary_id(forge-ci::lazy_spawn) | binary_id(forge-flowd::context_executor_confined) | binary_id(forge-flowd::protected_install_container) | binary_id(flowd-authority::store_lifetime_lock)"
+filter = "binary_id(melt-runtime::testpg) | binary_id(melt-runtime::unprivileged) | binary_id(melt-runtime::bridge) | binary_id(melt-cli::dev_run) | binary_id(melt-cli::dev_check_clean) | binary_id(melt-cli::telemetry_broker) | binary_id(melt-cli::native_snapshot_real) | binary_id(melt-worker::initial_payload) | binary_id(contextctl::coding_profile) | binary_id(contextctl::channel_cli) | binary_id(contextctl::continuation_e2e) | binary_id(fastenv::native_images) | binary_id(fastenv::serve_profile_evidence) | binary_id(fastenv::native_service_profile) | binary_id(melt-quic::quic) | (package(melt-cli) & test(/^deploy::backup::tests::/)) | binary_id(forge-ci::lazy_spawn) | binary_id(forge-flowd::context_executor_confined) | binary_id(forge-flowd::protected_install_container) | binary_id(flowd-authority::store_lifetime_lock)"
 test-group = "one-at-a-time"
 
 [test-groups]

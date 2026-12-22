@@ -189,6 +189,7 @@ RUN CARGO_HOME=/opt/cargo-audit/home cargo install --locked --root /usr/local \
 
 # The image carries no embedding weights and sets no NEXUM_MODEL_DIR: nexum is outside every gate (owner decision, 14 November 2026).
 # scripts/fetch-embed-weights.sh and models/embedding.* stay for a hand run.
+
 # cargo-nextest runs `scripts/gate-packages.sh --runner nextest` (gate-packages-runs-nextest). It comes from its
 # pinned release tarball, checked against that release's sha256, because the CI job has no egress. Bump the version
 # and the checksum together. .config/nextest.toml names the oldest version it accepts.
