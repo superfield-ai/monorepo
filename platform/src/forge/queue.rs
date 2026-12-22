@@ -6,7 +6,7 @@ use sharp::forge as sharp_forge;
 use uuid::Uuid;
 
 use super::ci::ProtectedGreen;
-use super::code::Trunk;
+use super::code::{self, Trunk};
 use super::members::{Command, QueueFiling};
 use super::tickets::WriteSet;
 use super::{Component, ForgeError, ProjectRef, RepoRef, ReposRoot, Unsupported};
@@ -19,8 +19,9 @@ use super::{Component, ForgeError, ProjectRef, RepoRef, ReposRoot, Unsupported};
 //           ctl also composes the candidate and lands it, on a pass in flowd's own ledger. Platform lands
 //           nothing without a protected receipt either (decision 2), so `admit` takes a `ProtectedGreen` too.
 // Status: implemented, compile only, untested. `src/forge_worker.rs` serves `enter`, `leave`, `line`, `answer`,
-//         `question`, `candidate` and the policy when the forge is on. No route parks, composes or admits: those are
-//         the queue's own steps, and nothing runs them yet. `admit` cannot be called: `ProtectedGreen` has no value.
+//         `question`, `candidate` and the policy when the forge is on. No route parks or composes: those are the
+//         queue's own steps, and nothing in Platform runs them. `queue.land` calls `admit` with a `ProtectedGreen`. No
+//         protected flowd exists on any host, so it is refused in practice.
 //         `QueuePolicy` has one value because batching arrives after the serial queue.
 /// A project's queue policy. Serial only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,7 @@ pub fn filing_for(tenant: Uuid, entry: &QueueEntry) -> Result<QueueFiling, Forge
 // Approach: a question is Sharp's open term under the ticket's name. The queue parks the ticket with it. The
 //           answer is a blob the agent pushed, kept by term so the next ticket that meets the same term does not
 //           ask again (`sharp-forge-server-resolutions`).
+//           `SharpEngine::answer` keeps an answer in Sharp's own memo for the engine in this process.
 // Status: `CandidateForecast::possible_questions` is implemented, untested, not wired. It lists text conflicts, which
 //         Sharp's ladder may still settle. `answer` and `question` have routes (`src/forge_worker.rs`), compile only,
 //         untested. Nothing calls `park`, so a question exists only when ctl's own compose step parked a ticket.
@@ -100,6 +102,10 @@ pub struct Question {
     /// Sharp's term id.
     pub term: String,
     pub path: String,
+    /// The whole term, when Platform's own engine found it. Sharp takes an answer only for one. ctl's reply names the
+    /// term and its path alone, so a question read from the plan service has none.
+    #[serde(skip)]
+    pub open: Option<sharp_forge::OpenTerm>,
 }
 
 /// The queue of one project. Every command takes a `Command`, so a browser can make none.
@@ -142,7 +148,7 @@ pub trait MergeQueue {
         project: &ProjectRef,
         ticket: &str,
         candidate_oid: &str,
-        green: ProtectedGreen,
+        green: &ProtectedGreen,
     ) -> Result<Landed, ForgeError>;
     fn policy(&self, project: &ProjectRef) -> Result<QueuePolicy, ForgeError>;
     /// Set the project's policy. The first split budget needs `lock_out_older_forgectl`: a `forgectl` too old to
@@ -164,8 +170,9 @@ pub trait MergeQueue {
 //           `SharpEngine` is the Sharp-backed implementation, over `sharp::forge` in Sharp's default build.
 // Status: `write_set` is implemented and served (`src/forge_worker.rs`), compile only, untested. `forecast` is
 //         implemented and not wired. Both read a bare repository and write nothing. `compose` calls Sharp's gate in the sandbox and refuses
-//         a repository without the push guard. Call it from a blocking thread. `land` cannot run: it takes a
-//         `ProtectedGreen`, which has no value.
+//         a repository without the push guard. Call it from a blocking thread. `land` is implemented and served
+//         behind `queue.land`: it moves trunk by compare-and-swap to the one commit its `ProtectedGreen` names.
+//         `answer` is implemented and has no caller yet: the served route answers through ctl, whose queue composes.
 /// A text-only forecast of a candidate. It is not a candidate: nothing was compiled, and no commit exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateForecast {
@@ -222,12 +229,21 @@ pub trait MergeEngine {
         trunk: &Trunk,
         members: &[QueueEntry],
     ) -> Result<Candidate, ForgeError>;
+    /// Keep the whole resolved file as the answer to `question`, for every later candidate of this repository that
+    /// meets the same conflict. Returns the id of the blob it stands for. It moves no branch.
+    fn answer(
+        &self,
+        by: &Command,
+        repo: &RepoRef,
+        question: &Question,
+        content: &[u8],
+    ) -> Result<String, ForgeError>;
     /// Move trunk from `candidate.trunk_oid` to the candidate, or change nothing.
     fn land(
         &self,
         repo: &RepoRef,
         candidate: &Candidate,
-        green: ProtectedGreen,
+        green: &ProtectedGreen,
     ) -> Result<Landed, ForgeError>;
 }
 
@@ -256,6 +272,39 @@ fn failed(e: sharp_forge::ForgeError) -> ForgeError {
 }
 
 impl SharpEngine {
+    /// Close a repository to pushes of Sharp's own refs, so the engine may trust them. A repository that held such a ref
+    /// before is refused by name: nobody can say who wrote it.
+    pub fn prepare(&self, repo: &RepoRef) -> Result<(), ForgeError> {
+        sharp_forge::prepare_plain_push(&self.repos.dir(repo)?).map_err(|e| match e {
+            sharp_forge::ForgeError::Unsupported(u) => Unsupported::new(
+                "forge_repository_not_closed_to_sharp_refs",
+                Component::Sharp,
+                "an operator who checks and removes the refs named here",
+            )
+            .because(u)
+            .into(),
+            e => failed(e),
+        })
+    }
+
+    /// Refuse a landing that could not move trunk, before anything else is told of it: the repository must hold the
+    /// candidate, and trunk must be where the candidate began or at the candidate already.
+    pub fn require_landable(
+        &self,
+        repo: &RepoRef,
+        trunk: &Trunk,
+        from_oid: &str,
+        candidate_oid: &str,
+    ) -> Result<(), ForgeError> {
+        if trunk.oid != from_oid && trunk.oid != candidate_oid {
+            return Err(ForgeError::failed(
+                "forge_trunk_moved",
+                "trunk is not where the candidate began, so compose the candidate again",
+            ));
+        }
+        code::require_descends(&self.repos.dir(repo)?, from_oid, candidate_oid)
+    }
+
     fn request(
         &self,
         repo: &RepoRef,
@@ -284,8 +333,9 @@ fn questions(
 ) -> impl Iterator<Item = Question> + '_ {
     terms.into_iter().map(move |t| Question {
         ticket: ticket.to_string(),
-        term: t.term,
-        path: t.path,
+        term: t.term.clone(),
+        path: t.path.clone(),
+        open: Some(t),
     })
 }
 
@@ -364,15 +414,45 @@ impl MergeEngine for SharpEngine {
         Ok(candidate)
     }
 
+    fn answer(
+        &self,
+        by: &Command,
+        repo: &RepoRef,
+        question: &Question,
+        content: &[u8],
+    ) -> Result<String, ForgeError> {
+        let Some(term) = question.open.clone().filter(|t| t.term == question.term) else {
+            return Err(ForgeError::failed(
+                "forge_question_lacks_its_term",
+                "the question names a conflict and not its three sides, so Sharp cannot keep an answer to it",
+            ));
+        };
+        let answer = sharp_forge::Answer {
+            term,
+            content: content.to_vec(),
+            answered_by: format!("agent:{}", by.agent_id()),
+        };
+        sharp_forge::answer(&self.repos.dir(repo)?, &answer)
+            .map_err(|e| sharp_error("sharp-forge-server-resolutions", e))
+    }
+
     fn land(
         &self,
-        _repo: &RepoRef,
-        _candidate: &Candidate,
-        green: ProtectedGreen,
+        repo: &RepoRef,
+        candidate: &Candidate,
+        green: &ProtectedGreen,
     ) -> Result<Landed, ForgeError> {
-        // No value of `ProtectedGreen` exists, so this body can never run. With one, it is Sharp's `land`:
-        // a compare-and-swap of trunk from `candidate.trunk_oid`.
-        match green {}
+        let Some(oid) = &candidate.candidate_oid else {
+            return Err(ForgeError::failed(
+                "forge_landing_refused",
+                "the candidate has no commit",
+            ));
+        };
+        code::land_on_trunk(&self.repos.dir(repo)?, &candidate.trunk_oid, oid, green)?;
+        Ok(Landed {
+            trunk_oid: oid.clone(),
+            tickets: candidate.merged.clone(),
+        })
     }
 }
 

@@ -212,6 +212,19 @@ impl GitCodeReader {
             .collect())
     }
 
+    /// The commit where `head_oid` left `trunk_oid`. Two commits with no common ancestor are a refusal.
+    pub fn fork_oid(
+        &self,
+        repo: &RepoRef,
+        trunk_oid: &str,
+        head_oid: &str,
+    ) -> Result<String, ForgeError> {
+        let mut cmd = git(&self.repos.dir(repo)?);
+        cmd.args(["merge-base", trunk_oid, head_oid]);
+        let oid = read(cmd, "forge_no_common_ancestor")?;
+        Ok(oid.trim().to_string())
+    }
+
     fn branch(
         &self,
         repo: &RepoRef,
@@ -303,45 +316,127 @@ impl CodeReader for GitCodeReader {
     }
 
     fn trunk(&self, repo: &RepoRef) -> Result<Trunk, ForgeError> {
-        let dir = self.repos.dir(repo)?;
-        let mut cmd = git(&dir);
-        cmd.args(["symbolic-ref", "-q", "HEAD"]);
-        let ref_name = read(cmd, "forge_no_default_branch")?.trim().to_string();
-        if !ref_name.starts_with("refs/heads/") {
-            return Err(ForgeError::failed("forge_no_default_branch", ref_name));
-        }
-        let oid = ref_oid(&dir, &ref_name)?;
-        Ok(Trunk { ref_name, oid })
+        trunk_of(&self.repos.dir(repo)?)
     }
+}
+
+/// The default branch of the repository at `dir`.
+fn trunk_of(dir: &Path) -> Result<Trunk, ForgeError> {
+    let mut cmd = git(dir);
+    cmd.args(["symbolic-ref", "-q", "HEAD"]);
+    let ref_name = read(cmd, "forge_no_default_branch")?.trim().to_string();
+    if !ref_name.starts_with("refs/heads/") {
+        return Err(ForgeError::failed("forge_no_default_branch", ref_name));
+    }
+    let oid = ref_oid(dir, &ref_name)?;
+    Ok(Trunk { ref_name, oid })
 }
 
 // Plan: platform-forge-trunk-rule (forge plan §4.1 "Trunk rule" and "Gap"; §7: canon lets a fast-forward push to
 //       a protected ref land)
 // Intent: only a queue landing moves trunk.
-// Approach: `refs.rs`'s `pre-receive` check would ask this rule for every update. A push to the default branch is
-//           refused even when it is a fast-forward. A queue landing does not go through `receive-pack` at all: it
-//           is a compare-and-swap the queue makes, holding a `ProtectedGreen`. The first push that creates trunk
-//           in an empty repository needs its own answer from the feature: under this rule nobody can make it.
-// Status: the rule is implemented in the library, untested, not wired. `refs.rs` does not call it, and a
-//         fast-forward push to trunk still lands. `ProtectedGreen` has no value, so no `QueueLanding` can be made.
+// Approach: the `pre-receive` hook (`src/refs.rs`) asks this rule for every update, when the forge is on for the
+//           repository. A push to the default branch is refused even when it is a fast-forward. The one push that
+//           passes creates a trunk that does not exist yet. An empty repository has no other way to begin: "Platform
+//           creates an empty remote first; the agent clones it and makes the first commit" (`platform/docs/prd.md`),
+//           and "Creating a protected ref that does not exist yet also lands" (`platform/docs/architecture.md`,
+//           "Protected refs", rule 1). It passes no protection by. There is no trunk to protect, the caller may
+//           already push, and a push can never delete trunk to create it again.
+//           A queue landing does not go through `receive-pack`. It is the compare-and-swap of
+//           `queue::SharpEngine::land`, and it holds a `ProtectedGreen` for the very commit it moves trunk to.
+// Status: implemented and wired, compile only, untested. Off for every repository the forge does not name.
 /// What is trying to move a ref.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefMover {
-    /// A Git push, from any principal.
-    Push,
-    /// The queue, landing a candidate whose run a protected receipt made green.
-    QueueLanding { green: ProtectedGreen },
+#[derive(Debug, Clone, Copy)]
+pub enum RefMover<'a> {
+    /// A Git push, from any principal. `creates` is true only when the repository holds no such ref now.
+    Push { creates: bool },
+    /// The queue, landing the commit `to`, whose run a protected receipt made green.
+    QueueLanding {
+        green: &'a ProtectedGreen,
+        to: &'a str,
+    },
 }
 
 /// Why trunk did not move.
 pub const TRUNK_MOVES_ONLY_BY_QUEUE: &str = "trunk_moves_only_by_queue_landing";
+/// Why a landing moved nothing.
+pub const LANDING_IS_NOT_THE_GREEN: &str = "landing_is_not_the_green_commit_on_trunk";
 
 /// Decide one update of `ref_name` in a repository whose default branch is `trunk_ref`. `Err` names the refusal.
-/// Any other ref passes here and stays under the existing protected ref rules.
-pub fn trunk_rule(trunk_ref: &str, ref_name: &str, mover: &RefMover) -> Result<(), &'static str> {
+/// A push to any other ref passes here and stays under the existing protected ref rules.
+pub fn trunk_rule(
+    trunk_ref: &str,
+    ref_name: &str,
+    mover: RefMover<'_>,
+) -> Result<(), &'static str> {
     match mover {
-        RefMover::QueueLanding { green } => match *green {},
-        RefMover::Push if ref_name == trunk_ref => Err(TRUNK_MOVES_ONLY_BY_QUEUE),
-        RefMover::Push => Ok(()),
+        RefMover::QueueLanding { green, to }
+            if ref_name == trunk_ref && green.commit_oid() == to =>
+        {
+            Ok(())
+        }
+        RefMover::QueueLanding { .. } => Err(LANDING_IS_NOT_THE_GREEN),
+        RefMover::Push { creates: false } if ref_name == trunk_ref => {
+            Err(TRUNK_MOVES_ONLY_BY_QUEUE)
+        }
+        RefMover::Push { .. } => Ok(()),
     }
+}
+
+/// Move trunk from `from` to `to`, or change nothing. `to` must already be in the repository and must contain `from`,
+/// so a landing is a fast-forward. Trunk that is at `to` already is a landing that was repeated.
+pub(super) fn land_on_trunk(
+    dir: &Path,
+    from: &str,
+    to: &str,
+    green: &ProtectedGreen,
+) -> Result<(), ForgeError> {
+    let trunk = trunk_of(dir)?;
+    trunk_rule(
+        &trunk.ref_name,
+        &trunk.ref_name,
+        RefMover::QueueLanding { green, to },
+    )
+    .map_err(|why| ForgeError::failed("forge_landing_refused", why))?;
+    if trunk.oid == to {
+        return Ok(());
+    }
+    if trunk.oid != from {
+        return Err(moved_since());
+    }
+    require_descends(dir, from, to)?;
+    let mut cmd = git(dir);
+    cmd.args(["update-ref", "-m", "forge queue landing", "--"])
+        .args([trunk.ref_name.as_str(), to, from]);
+    read(cmd, "forge_trunk_moved").map_err(|_| moved_since())?;
+    Ok(())
+}
+
+fn moved_since() -> ForgeError {
+    ForgeError::failed(
+        "forge_trunk_moved",
+        "trunk is not where the candidate began, so compose the candidate again",
+    )
+}
+
+/// Refuse a candidate the repository does not hold, or that leaves out some of trunk.
+pub(super) fn require_descends(dir: &Path, from: &str, to: &str) -> Result<(), ForgeError> {
+    let full =
+        |oid: &str| (40..=64).contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit());
+    let missing = || {
+        ForgeError::failed(
+            "forge_candidate_not_on_superfield_remote",
+            "push the candidate's branch to the Superfield remote",
+        )
+    };
+    if !full(from) || !full(to) {
+        return Err(missing());
+    }
+    let mut cmd = git(dir);
+    cmd.args(["cat-file", "-e"]).arg(format!("{to}^{{commit}}"));
+    read(cmd, "forge_candidate_not_on_superfield_remote").map_err(|_| missing())?;
+    let mut cmd = git(dir);
+    cmd.args(["merge-base", "--is-ancestor", from, to]);
+    read(cmd, "forge_trunk_moved").map_err(|_| moved_since())?;
+    Ok(())
 }

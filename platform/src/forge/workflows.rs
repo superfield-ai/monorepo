@@ -2,20 +2,22 @@
 
 use sha2::{Digest, Sha256};
 
+use super::ci::ManifestDigest;
 use super::members::Command;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
 // Plan: platform-forge-workflow-registry (forge plan §4.2; decision 5; §4.10 Workflows)
-// Intent: an agent registers a workflow through the API. Platform stores it as an immutable version named by its
-//         digest, and lists and reads those versions.
+// Intent: an agent registers a workflow through the API. It is an immutable version named by its digest, and Platform
+//         lists and reads those versions.
 // Approach: the version's name is the SHA-256 of the flow file's bytes, the same digest flowd's policy pins for a
-//           gate flow file. A registration would be stored once and handed to flowd as
-//           `forge_flowd_protocol::forge_host::WorkflowRegistration`, a wire shape Platform keeps its own copy of
-//           because it links no ctl crate. This digest is not the `workflow_digest` of `POST /v1/ci/runs`: that
-//           one names a flowd manifest, which holds the commit, so it changes with every commit
-//           (`ci::ManifestDigest`).
-// Status: `RegisteredWorkflow::propose` is implemented in the library, untested, not wired. Every
-//         `WorkflowRegistry` call refuses. flowd's policy file, edited by an operator, is still the only pin.
+//           gate flow file. flowd holds the versions, because it runs them, and Platform keeps no second copy that
+//           could disagree. `plan_client` reaches flowd through the project's `forgectl-hosted-plan`, with its own
+//           copy of the field names of `forge_flowd_protocol::forge_host`. This digest is not the `workflow_digest`
+//           of `POST /v1/ci/runs`: that one names a flowd manifest, which holds the commit, so it changes with every
+//           commit (`ci::ManifestDigest`). `resolve` answers one from the other.
+// Status: implemented, compile only, untested. `HostedPlanClient` implements `WorkflowRegistry` and
+//         `src/forge_worker.rs` serves it when the forge is on. flowd refuses each call unless its operator's policy
+//         allows registration, and that refusal is passed on by name. Registering grants no secret.
 /// A workflow version's name: `sha256:` and 64 lowercase hex characters, over the flow file's bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WorkflowDigest(String);
@@ -52,8 +54,8 @@ pub struct RegisteredWorkflow {
     pub path: String,
 }
 
-/// The largest flow file a registration takes.
-pub const MAX_FLOW_FILE: usize = 1024 * 1024;
+/// The largest flow file a registration takes, which is flowd's own limit.
+pub const MAX_FLOW_FILE: usize = 256 * 1024;
 
 impl RegisteredWorkflow {
     /// The version these bytes would be registered as. It registers nothing, and it does not parse the flow:
@@ -72,7 +74,7 @@ impl RegisteredWorkflow {
             return invalid("the path is not a plain path inside the repository");
         }
         if flow_file.is_empty() || flow_file.len() > MAX_FLOW_FILE {
-            return invalid("the flow file is empty or over 1 MiB");
+            return invalid("the flow file is empty or over 256 KiB");
         }
         Ok(RegisteredWorkflow {
             project,
@@ -83,20 +85,56 @@ impl RegisteredWorkflow {
     }
 }
 
+/// One version as flowd holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldWorkflow {
+    pub workflow: RegisteredWorkflow,
+    pub step_ids: Vec<String>,
+    pub registered_at: u64,
+    /// Whether the call that answered this made the version. False when it was there before.
+    pub created: bool,
+}
+
+/// A project's versions, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowList {
+    pub workflows: Vec<HeldWorkflow>,
+    /// True when flowd left older versions out.
+    pub more: bool,
+}
+
+/// What a run of one version at one commit must pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWorkflow {
+    pub version: WorkflowDigest,
+    pub commit_oid: String,
+    pub manifest: ManifestDigest,
+    pub required_step_ids: Vec<String>,
+    pub policy_version: String,
+}
+
 /// A project's registered workflows.
 pub trait WorkflowRegistry {
-    /// Register one version. The caller must be an agent.
+    /// Register one version. The caller must be an agent. `flow_file` is the text that `workflow.digest` names.
     fn register(
         &self,
         by: &Command,
         workflow: &RegisteredWorkflow,
-    ) -> Result<RegisteredWorkflow, ForgeError>;
-    fn list(&self, project: &ProjectRef) -> Result<Vec<RegisteredWorkflow>, ForgeError>;
+        flow_file: &str,
+    ) -> Result<HeldWorkflow, ForgeError>;
+    fn list(&self, project: &ProjectRef) -> Result<WorkflowList, ForgeError>;
     fn read(
         &self,
         project: &ProjectRef,
         digest: &WorkflowDigest,
-    ) -> Result<RegisteredWorkflow, ForgeError>;
+    ) -> Result<HeldWorkflow, ForgeError>;
+    /// What a run of `version` at `commit_oid` must pin. Nothing runs.
+    fn resolve(
+        &self,
+        project: &ProjectRef,
+        version: &WorkflowDigest,
+        commit_oid: &str,
+    ) -> Result<ResolvedWorkflow, ForgeError>;
 }
 
 /// The refusal every unbuilt workflow call gives.

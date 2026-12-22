@@ -12,6 +12,8 @@
 //!   another writer saved first, and the same call sent again may succeed. `409 stale_revision` wants a new read.
 //! - `admit-candidate` lands a commit only when flowd's own ledger holds its pass. ctl reads the ledger, and nothing
 //!   this client sends can stand in for it.
+//! - `register-workflow`, `list-workflows`, `resolve-workflow` and `read-reuse-predictions` are answered by the flowd
+//!   behind ctl's program. A program that names no flowd answers `501`.
 //! - A `5xx`, a lost reply or a reply about another call leaves a write's outcome unknown. The caller repeats the
 //!   same command with the same key. This client never retries.
 
@@ -25,7 +27,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::ci::ProtectedGreen;
+use super::ci::{ManifestDigest, ProtectedGreen};
+use super::ci_memory::Predictions;
 use super::members::Command;
 use super::queue::{
     Composed, Landed, MergeQueue, Question, QueueEntry, QueuePolicy, QueuedCandidate,
@@ -34,6 +37,10 @@ use super::tickets::{
     Criterion, CriterionAt, OpenTicket, PlanStore, Ticket, TicketAt, TicketDetail, TicketState,
     Withdrawal,
 };
+use super::workflows::{
+    HeldWorkflow, RegisteredWorkflow, ResolvedWorkflow, WorkflowDigest, WorkflowList,
+    WorkflowRegistry,
+};
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
 /// The contract's name. A copy of `forge_core::hosted_plan::HOSTED_PLAN_SCHEMA`.
@@ -41,10 +48,11 @@ pub const HOSTED_PLAN_SCHEMA: &str = "forgectl.hosted-plan.v0";
 /// The largest reply this client reads.
 const MAX_REPLY: u64 = 4 * 1024 * 1024;
 
-// Plan: platform-forge-tickets, platform-forge-serial-queue, platform-forge-questions (forge plan §4.4, §4.5);
-//       the other side is ctl-hosted-plan-adapter
+// Plan: platform-forge-tickets, platform-forge-serial-queue, platform-forge-questions, platform-forge-workflow-registry
+//       (forge plan §4.2, §4.4, §4.5); the other side is ctl-hosted-plan-adapter and
+//       flowd-workflow-registration-by-call
 // Intent: Platform reads and writes a project's plan and its queue, which forgectl owns.
-// Approach: one client implements both `PlanStore` and `MergeQueue`. The base URL must be an http loopback
+// Approach: one client implements `PlanStore`, `MergeQueue` and `WorkflowRegistry`. The base URL must be an http loopback
 //           address, because the client sends no credential. A write's `call_id` is the agent and the command's
 //           own idempotency key, so a repeat is the same call.
 // Status: implemented, compile only, untested. `config.rs` builds one per project from `PLATFORM_FORGE_CONFIG`, and
@@ -80,6 +88,50 @@ struct WireCriteria {
 struct WireDetail {
     fields: BTreeMap<String, String>,
     criteria: Vec<Criterion>,
+}
+
+/// `forge_flowd_protocol::GateFlowPin`.
+#[derive(Deserialize)]
+struct WireFlow {
+    name: String,
+    path: String,
+    digest: String,
+}
+
+/// `forge_flowd_protocol::forge_host::RegisteredWorkflow`. Its `registered_by` is flowd's session, which is ctl's
+/// program and no member, so it is not read.
+#[derive(Deserialize)]
+struct WireWorkflow {
+    flow: WireFlow,
+    registered_at: u64,
+    created: bool,
+    step_ids: Vec<String>,
+}
+
+impl WireWorkflow {
+    fn held(self, project: &ProjectRef) -> Result<HeldWorkflow, ForgeError> {
+        let digest = WorkflowDigest::parse(&self.flow.digest)
+            .ok_or_else(|| unreadable("a workflow's digest is not a version's name"))?;
+        Ok(HeldWorkflow {
+            workflow: RegisteredWorkflow {
+                project: *project,
+                digest,
+                name: self.flow.name,
+                path: self.flow.path,
+            },
+            step_ids: self.step_ids,
+            registered_at: self.registered_at,
+            created: self.created,
+        })
+    }
+}
+
+/// `forge_flowd_protocol::forge_host::ResolvedWorkflow`.
+#[derive(Deserialize)]
+struct WireResolved {
+    manifest_digest: String,
+    required_step_ids: Vec<String>,
+    policy_version: String,
 }
 
 #[derive(Deserialize)]
@@ -266,6 +318,117 @@ fn done(reply: &Value) -> Result<(), ForgeError> {
         Ok(())
     } else {
         Err(unreadable("the reply is not a done reply"))
+    }
+}
+
+impl HostedPlanClient {
+    /// What flowd predicted in shadow about this project's runs. It is a log and never evidence.
+    pub fn predictions(&self, project: &ProjectRef) -> Result<Predictions, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "read-reuse-predictions" }))?;
+        let found: Predictions = part(&reply, "reuse-predictions", "predictions")?;
+        found.require_shadow_of(project)?;
+        Ok(found)
+    }
+}
+
+impl WorkflowRegistry for HostedPlanClient {
+    fn register(
+        &self,
+        by: &Command,
+        workflow: &RegisteredWorkflow,
+        flow_file: &str,
+    ) -> Result<HeldWorkflow, ForgeError> {
+        if WorkflowDigest::of(flow_file.as_bytes()) != workflow.digest {
+            return Err(ForgeError::failed(
+                "forge_invalid_workflow",
+                "the digest does not name this file",
+            ));
+        }
+        let project = &workflow.project;
+        let reply = self.write_call(
+            by,
+            project,
+            json!({
+                "call": "register-workflow",
+                "flow": {
+                    "name": workflow.name,
+                    "path": workflow.path,
+                    "digest": workflow.digest.as_str(),
+                },
+                "file": flow_file,
+                "member": by.agent_id().to_string(),
+            }),
+        )?;
+        let held = part::<WireWorkflow>(&reply, "workflow", "workflow")?.held(project)?;
+        if held.workflow.digest != workflow.digest {
+            return Err(unreadable("the reply is about another workflow"));
+        }
+        Ok(held)
+    }
+
+    fn list(&self, project: &ProjectRef) -> Result<WorkflowList, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "list-workflows" }))?;
+        Ok(WorkflowList {
+            workflows: part::<Vec<WireWorkflow>>(&reply, "workflows", "workflows")?
+                .into_iter()
+                .map(|w| w.held(project))
+                .collect::<Result<_, _>>()?,
+            more: part(&reply, "workflows", "more")?,
+        })
+    }
+
+    fn read(
+        &self,
+        project: &ProjectRef,
+        digest: &WorkflowDigest,
+    ) -> Result<HeldWorkflow, ForgeError> {
+        let list = self.list(project)?;
+        let found = list
+            .workflows
+            .into_iter()
+            .find(|w| w.workflow.digest == *digest);
+        match found {
+            Some(held) => Ok(held),
+            None if !list.more => Err(ForgeError::failed(
+                "forge_unknown_workflow",
+                "the project registered no such version",
+            )),
+            // flowd lists its newest versions only and has no call that reads one, so absence here proves nothing.
+            None => Err(Unsupported::new(
+                "forge_workflow_older_than_the_list",
+                Component::Ctl,
+                "a flowd call that reads one version",
+            )
+            .because(
+                "flowd left older versions out of its list, and this one is not among the newest",
+            )
+            .into()),
+        }
+    }
+
+    fn resolve(
+        &self,
+        project: &ProjectRef,
+        version: &WorkflowDigest,
+        commit_oid: &str,
+    ) -> Result<ResolvedWorkflow, ForgeError> {
+        let reply = self.read_call(
+            project,
+            json!({
+                "call": "resolve-workflow",
+                "version": version.as_str(),
+                "source_oid": commit_oid,
+            }),
+        )?;
+        let found: WireResolved = part(&reply, "resolved-workflow", "resolved")?;
+        Ok(ResolvedWorkflow {
+            version: version.clone(),
+            commit_oid: commit_oid.to_string(),
+            manifest: ManifestDigest::parse(&found.manifest_digest)
+                .ok_or_else(|| unreadable("the manifest digest is not a sha256 digest"))?,
+            required_step_ids: found.required_step_ids,
+            policy_version: found.policy_version,
+        })
     }
 }
 
@@ -577,9 +740,10 @@ impl MergeQueue for HostedPlanClient {
         project: &ProjectRef,
         ticket: &str,
         candidate_oid: &str,
-        _green: ProtectedGreen,
+        green: &ProtectedGreen,
     ) -> Result<Landed, ForgeError> {
-        // The receipt is not sent: ctl trusts no word of a caller about a green.
+        green.require(project, candidate_oid)?;
+        // The receipt is not sent: ctl trusts no word of a caller about a green, and asks flowd's ledger itself.
         let reply = self.write_call(
             by,
             project,

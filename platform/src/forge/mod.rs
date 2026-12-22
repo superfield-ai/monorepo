@@ -4,19 +4,21 @@
 //! It compiles and it has never run. The Platform executable reaches this one copy through the library crate, never
 //! as a module of its own: the API's side is `src/forge_routes.rs` and the Git worker's side is
 //! `src/forge_worker.rs`. Both do nothing unless `PLATFORM_FORGE_CONFIG` names a configuration ([`config`]). No
-//! table and no hook belongs to the forge yet.
+//! table belongs to the forge. The `pre-receive` hook (`src/refs.rs`) asks [`code::trunk_rule`] for a repository the
+//! configuration names.
 //!
 //! The executable is another crate, so a private constructor here is one the executable cannot call. That is why
-//! [`members::ReaderGrant`] and, once a verifier makes one, [`ci::ProtectedGreen`] live here.
+//! [`members::ReaderGrant`] and [`ci::ProtectedGreen`] live here, and the receipt verifier with them
+//! (`crate::ci_receipt`).
 //!
 //! Two kinds of code live here, and each block's `Status` says which it is.
 //!
 //! - **Reads and computations**, implemented and untested: branches and commits from a bare repository, write
 //!   sets and overlaps, a text forecast of a candidate, workflow digests, template checks, liveness sets, and
 //!   pages drawn as text from rows a caller supplies.
-//! - **Named refusals.** Every seam that would touch authority, billing, isolation, a receipt or a ref refuses
-//!   with an [`Unsupported`] that names the owning component and the feature it waits on, or cannot be reached
-//!   because it takes a proof type with no value.
+//! - **Named refusals.** A seam with a missing piece refuses with an [`Unsupported`] that names the owning component
+//!   and the feature it waits on. A landing takes a proof that only a verified protected receipt makes, and a reuse
+//!   takes a proof type with no value.
 //!
 //! Each block names its feature of the plan document's section 6. Those ids are not filed in the plan store.
 //!

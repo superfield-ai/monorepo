@@ -1,11 +1,13 @@
 //! Who files a run, how runs are listed, and what counts as green (forge plan §4.3).
 
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::code::CommitRow;
 use super::members::QueueFiling;
-use super::workflows::{is_sha256, WorkflowDigest};
+use super::workflows::{is_sha256, ResolvedWorkflow, WorkflowDigest};
 use super::{Component, ForgeError, ProjectRef, RepoRef, Unsupported};
+use crate::ci_receipt::{verify, Binding, TrustedKeys};
 
 // Plan: platform-forge-serial-queue and platform-forge-queue-actor-and-billing (forge plan §4.3 "What starts a
 //       run"; decision 2; §4.10 CI)
@@ -14,10 +16,12 @@ use super::{Component, ForgeError, ProjectRef, RepoRef, Unsupported};
 // Approach: a run is the `ci` service request `requests.rs` already admits (`POST /v1/ci/runs`), with one more kind
 //           of requester. That route pins a `workflow_digest`, which is the digest of the flowd manifest. A
 //           manifest holds its commit, so the pin is new for every commit and is not the registered version's
-//           name. Something must resolve one from the other before the forge can file a run by workflow. The
-//           `ManifestDigest` below keeps the two apart.
-// Status: refuses. Nothing implements `CiRuns` but `flow::Unbuilt`. This library does not link `requests.rs`, so
-//         even the agent path, which the executable serves, is refused here.
+//           name. `WorkflowRegistry::resolve` answers one from the other. The `ManifestDigest` below keeps the two
+//           apart.
+// Status: the agent path is implemented, compile only, untested. With the forge on, `POST /v1/ci/runs` takes a
+//         `workflow_version` in place of the digest, and `requests.rs` resolves it and pins both. This trait has no
+//         implementation but `flow::Unbuilt`, because only the executable reaches the database. The queue path refuses:
+//         no code files a run without an agent.
 /// Who filed a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunCaller {
@@ -65,7 +69,7 @@ pub struct RunRef {
 //           rows live in the executable's `service_requests` table, which only the executable can query.
 // Status: the list is implemented, compile only, untested. `src/forge_worker.rs` (`runs`) reads the rows from
 //         `service_requests`, because only the executable can. `CiRuns::list` here still refuses. A row is a copy for
-//         display. It is never proof of green: only `ProtectedGreen` is, and nothing can build one here.
+//         display. It is never proof of green: only `ProtectedGreen` is.
 /// What a run's row says about its result. A display copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunView {
@@ -107,6 +111,8 @@ pub struct RunRow {
     pub commit: CommitRow,
     /// The digest admission pinned. `None` when the stored request holds none.
     pub manifest: Option<ManifestDigest>,
+    /// The registered workflow the run was filed for. `None` when the caller named a manifest digest instead.
+    pub workflow: Option<WorkflowDigest>,
     pub view: RunView,
 }
 
@@ -114,27 +120,112 @@ pub struct RunRow {
 //       flowd-protected-install-on-hosted-platform
 // Intent: the queue lands a candidate only on a green that a protected flowd receipt backs, bound to that exact
 //         commit and workflow.
-// Approach: the only producer would be the executable's verifier (`ci_runs.rs`, "Green needs a receipt"), handing
-//           out this token for a request whose receipt it stored. The token is then the one input
-//           `queue::MergeEngine::land` and `code::trunk_rule` accept.
-// Status: unreachable. The type has no value on purpose, so no code in this library can claim a green, and every
-//         path that needs one cannot run until the verifier is the producer. No protected flowd is installed on
-//         any host yet. The executable is another crate and links this one, so a struct with a private field made
-//         only by a verifier in this crate is a proof the executable cannot forge. The verifier (`ci_runs.rs`,
-//         `verify`) is still in the executable and has to move here for that.
-/// Proof that a run is green by a protected receipt. It has no value in this build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtectedGreen {}
+// Approach: `ProtectedGreen` has private fields, and `prove` is the only function that makes one. It runs the receipt
+//           verifier (`ci_receipt.rs`) again on the receipt the dispatcher stored, with the keys the operator trusts
+//           and the clock of now. So a key taken away, a stale receipt, a developer receipt or another commit refuses
+//           at the landing, even when the run was green before. The executable is another crate, so it can ask for a
+//           proof and can never make one. `queue::MergeEngine::land` and `queue::MergeQueue::admit` take it.
+// Status: implemented, compile only, untested. No protected flowd is installed on any host yet, so no receipt passes
+//         and every landing is refused in practice.
+/// Proof that one run is green by a protected receipt, for one commit of one project under one workflow. It is not
+/// `Clone`: one proof is for one landing.
+#[derive(Debug)]
+pub struct ProtectedGreen {
+    project: ProjectRef,
+    run: RunRef,
+    commit_oid: String,
+    workflow: WorkflowDigest,
+    receipt_digest: String,
+}
+
+/// What Platform stored for a run it ended as green.
+#[derive(Debug, Clone, Copy)]
+pub struct StoredGreen<'a> {
+    pub run: RunRef,
+    /// The commit admission pinned.
+    pub commit_oid: &'a str,
+    /// The manifest digest admission pinned.
+    pub manifest: &'a str,
+    pub policy_version: &'a str,
+    pub receipt_digest: &'a str,
+    /// The receipt's payload and signature.
+    pub receipt: &'a Value,
+}
+
+impl ProtectedGreen {
+    /// Prove that `stored` is green for exactly what `resolved` names: one commit under one registered workflow, as
+    /// flowd resolves it now. `now` is in seconds since the Unix epoch. Any doubt is a refusal.
+    pub fn prove(
+        project: &ProjectRef,
+        resolved: &ResolvedWorkflow,
+        stored: &StoredGreen<'_>,
+        keys: &TrustedKeys,
+        now: u64,
+    ) -> Result<ProtectedGreen, ForgeError> {
+        let refuse = |why: &str| Err(ForgeError::failed("forge_no_protected_green", why));
+        if stored.commit_oid != resolved.commit_oid {
+            return refuse("run_of_another_commit");
+        }
+        // The manifest holds the workflow and the commit, so an equal digest is a run of this very workflow.
+        if stored.manifest != resolved.manifest.as_str() {
+            return refuse("run_of_another_workflow");
+        }
+        if stored.policy_version != resolved.policy_version {
+            return refuse("run_under_another_policy");
+        }
+        let project_id = project.project.to_string();
+        let binding = Binding {
+            project_id: &project_id,
+            commit_sha: &resolved.commit_oid,
+            workflow_digest: resolved.manifest.as_str(),
+            policy_version: &resolved.policy_version,
+        };
+        let verified = match verify(Some(stored.receipt), &binding, keys, now) {
+            Ok(verified) => verified,
+            Err(why) => return refuse(why),
+        };
+        if verified.digest != stored.receipt_digest {
+            return refuse("receipt_is_not_the_stored_one");
+        }
+        Ok(ProtectedGreen {
+            project: *project,
+            run: stored.run,
+            commit_oid: verified.source_oid,
+            workflow: resolved.version.clone(),
+            receipt_digest: verified.digest,
+        })
+    }
+
+    pub fn run(&self) -> RunRef {
+        self.run
+    }
+
+    pub fn commit_oid(&self) -> &str {
+        &self.commit_oid
+    }
+
+    pub fn workflow(&self) -> &WorkflowDigest {
+        &self.workflow
+    }
+
+    pub fn receipt_digest(&self) -> &str {
+        &self.receipt_digest
+    }
+
+    /// Refuse a landing of any other commit, or in any other project.
+    pub fn require(&self, project: &ProjectRef, commit_oid: &str) -> Result<(), ForgeError> {
+        if self.project == *project && self.commit_oid == commit_oid {
+            return Ok(());
+        }
+        Err(ForgeError::failed(
+            "forge_no_protected_green",
+            "the proof is for another commit or another project",
+        ))
+    }
+}
 
 /// Files, lists and proves runs.
 pub trait CiRuns {
-    /// The manifest digest a run of `workflow` on `commit_oid` must pin.
-    fn manifest_digest(
-        &self,
-        repo: &RepoRef,
-        commit_oid: &str,
-        workflow: &WorkflowDigest,
-    ) -> Result<ManifestDigest, ForgeError>;
     fn file(&self, request: &RunRequest) -> Result<RunRef, ForgeError>;
     fn list(&self, project: &ProjectRef) -> Result<Vec<RunRow>, ForgeError>;
     /// The proof that `run` is green for exactly `commit_oid`. Any doubt is a refusal.
@@ -149,17 +240,6 @@ pub(super) fn unbuilt() -> ForgeError {
         Component::Platform,
         "platform-forge-ci-lists and platform-forge-serial-queue",
     )
-    .into()
-}
-
-/// The refusal to name a manifest digest.
-pub(super) fn no_manifest() -> ForgeError {
-    Unsupported::new(
-        "forge_manifest_digest_unresolved",
-        Component::Ctl,
-        "flowd-workflow-registration-by-call",
-    )
-    .because("a run pins a manifest digest, which holds the commit, and no call resolves one from a registered workflow")
     .into()
 }
 

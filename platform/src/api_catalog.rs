@@ -676,6 +676,24 @@ fn request_schema(name: &str) -> Value {
                     "evidence": text(json!({})) }),
             &["revision", "group", "item", "evidence"],
         ),
+        "forge.workflow.register" => object(
+            json!({ "name": text(json!({})), "path": text(json!({})),
+                    "file": text(json!({ "description": "the flow file, byte for byte, at most 256 KiB" })) }),
+            &["name", "path", "file"],
+        ),
+        // `request.ci` while the forge is on: a run may name a registered workflow in place of a manifest digest.
+        "forge.request.ci" => object(
+            json!({ "repository": text(name_pattern.clone()), "commit_sha": text(json!({})), "operation": text(json!({})),
+                    "workflow_digest": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$",
+                        "description": "the manifest digest flowd resolves; give this or workflow_version" })),
+                    "workflow_version": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$",
+                        "description": "a registered workflow; give this or workflow_digest" })) }),
+            &["repository", "commit_sha", "operation"],
+        ),
+        "forge.queue.land" => object(
+            json!({ "candidate_oid": text(json!({ "pattern": "^[0-9a-f]{40}$" })), "request_id": text(json!({})) }),
+            &["candidate_oid", "request_id"],
+        ),
         "forge.queue.enter" => object(
             json!({ "ticket": text(json!({})), "head_oid": text(json!({ "pattern": "^[0-9a-f]{40,64}$" })) }),
             &["ticket", "head_oid"],
@@ -905,6 +923,11 @@ pub fn derive(policy: &Policy) -> Result<Value, &'static str> {
                 m.insert("entity".into(), json!(e));
             }
             if let Some(b) = d.body {
+                let b = if policy.forge && b == "request.ci" {
+                    "forge.request.ci"
+                } else {
+                    b
+                };
                 m.insert("request".into(), request_schema(b));
             }
             let forge_command = api::operation(d.id).is_some_and(|o| {

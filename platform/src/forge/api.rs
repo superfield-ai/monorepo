@@ -108,7 +108,8 @@ const fn refused(mut op: ForgeOp) -> ForgeOp {
     op
 }
 
-/// The operations of plan section 4.10, and the criterion and withdrawal calls the plan service already takes. A
+/// The operations of plan section 4.10, the criterion and withdrawal calls the plan service already takes, `ci.memory`
+/// for section 4.6, and `queue.land`, which is step 8 of section 4.9. An agent asks for it, and only the receipt decides. A
 /// candidate and a question are named by their ticket, because that is how the plan service finds them.
 pub const OPERATIONS: &[ForgeOp] = &[
     // Code. The only command is a Git push, which is not an API operation.
@@ -129,31 +130,31 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "A branch's commits: short id and subject. Pages with limit and after.",
     ),
     // Workflows.
-    refused(read(
+    read(
         "workflows.list",
         "workflows",
         "/v1/projects/:id/workflows",
         "workflows::WorkflowRegistry::list",
         None,
-        "A project's registered workflows.",
-    )),
-    refused(read(
+        "A project's registered workflows, newest first. Pages with limit and after.",
+    ),
+    read(
         "workflows.read",
         "workflows",
         "/v1/projects/:id/workflows/:digest",
         "workflows::WorkflowRegistry::read",
         None,
-        "One registered workflow.",
-    )),
-    refused(command(
+        "One registered workflow, by its version.",
+    ),
+    command(
         "workflows.register",
         "workflows",
         "/v1/projects/:id/workflows",
         "workflows::WorkflowRegistry::register",
-        None,
-        None,
-        "Register one version of a workflow.",
-    )),
+        GIT_WRITE,
+        Some("forge.workflow.register"),
+        "Register one version of a workflow. It is granted no secret. Needs an Idempotency-Key header.",
+    ),
     // CI.
     read(
         "ci.runs",
@@ -162,6 +163,14 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "ci::RunRow",
         GIT_READ,
         "The CI runs of the project named by project_id, newest first. Pages with limit and after.",
+    ),
+    read(
+        "ci.memory",
+        "ci",
+        "/v1/projects/:id/tickets/:ticket/checks",
+        "ci_memory::change_effect",
+        GIT_READ,
+        "What a ticket's change affects, by Sharp, and what flowd predicts in shadow. Every check still runs.",
     ),
     exists(read(
         "ci.run",
@@ -344,6 +353,15 @@ pub const OPERATIONS: &[ForgeOp] = &[
         GIT_WRITE,
         None,
         "Take a ticket out of the queue. Needs an Idempotency-Key header.",
+    ),
+    command(
+        "queue.land",
+        "queue",
+        "/v1/projects/:id/queue/:ticket/land",
+        "queue::MergeQueue::admit",
+        GIT_WRITE,
+        Some("forge.queue.land"),
+        "Land a ticket's candidate that a protected receipt made green. Needs an Idempotency-Key header.",
     ),
     command(
         "queue.answer",

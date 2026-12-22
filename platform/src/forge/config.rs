@@ -8,11 +8,13 @@
 //! ```json
 //! {
 //!   "plan_timeout_secs": 30,
+//!   "symbol_selection": false,
 //!   "projects": [
 //!     {
 //!       "project": "3f0c2b1e-8a43-4f6e-9f57-0c6b7f1f2a10",
 //!       "repository": "app",
 //!       "plan": "http://127.0.0.1:7071",
+//!       "landing_workflow": "sha256:<the version whose green lands a candidate>",
 //!       "readers": ["<the pairing address of a paired browser>"]
 //!     }
 //!   ]
@@ -28,6 +30,7 @@ use uuid::Uuid;
 
 use super::members::{BrowserRole, ReaderGrant};
 use super::plan_client::HostedPlanClient;
+use super::workflows::WorkflowDigest;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
 /// The setting. It names a file and holds no secret.
@@ -59,6 +62,10 @@ const ADDRESS_LEN: usize = 43;
 struct File {
     #[serde(default)]
     plan_timeout_secs: Option<u64>,
+    /// Whether an agent's read of a change's checks runs Sharp's symbol selection. It compiles the change in Sharp's
+    /// sandbox for up to five minutes. Off unless the file says so.
+    #[serde(default)]
+    symbol_selection: bool,
     #[serde(default)]
     projects: Vec<FileProject>,
 }
@@ -73,6 +80,10 @@ struct FileProject {
     /// The loopback address of the project's `forgectl-hosted-plan`.
     #[serde(default)]
     plan: Option<String>,
+    /// The registered workflow whose green lands a candidate. An agent may register any workflow, so the operator
+    /// names the one trunk needs. Without it nothing lands.
+    #[serde(default)]
+    landing_workflow: Option<String>,
     /// The pairing addresses of the browsers that may read the project.
     #[serde(default)]
     readers: Vec<String>,
@@ -83,6 +94,7 @@ struct FileProject {
 struct ProjectConfig {
     repository: String,
     plan: Option<HostedPlanClient>,
+    landing_workflow: Option<WorkflowDigest>,
     readers: Vec<String>,
 }
 
@@ -90,6 +102,7 @@ struct ProjectConfig {
 /// comes from the database.
 #[derive(Debug)]
 pub struct ForgeConfig {
+    symbol_selection: bool,
     projects: BTreeMap<Uuid, ProjectConfig>,
 }
 
@@ -155,16 +168,26 @@ impl ForgeConfig {
                     "project {id} lists a reader that is not a pairing address"
                 ));
             }
+            let landing_workflow = match &entry.landing_workflow {
+                None => None,
+                Some(text) => Some(WorkflowDigest::parse(text).ok_or_else(|| {
+                    format!("project {id}: landing_workflow is not a workflow version")
+                })?),
+            };
             let config = ProjectConfig {
                 repository: entry.repository,
                 plan,
+                landing_workflow,
                 readers: entry.readers,
             };
             if projects.insert(id, config).is_some() {
                 return Err(format!("project {id} appears twice"));
             }
         }
-        Ok(ForgeConfig { projects })
+        Ok(ForgeConfig {
+            symbol_selection: file.symbol_selection,
+            projects,
+        })
     }
 
     /// The plan service of a project. The caller has already found the project in its own tenant.
@@ -195,6 +218,35 @@ impl ForgeConfig {
                 )
                 .into()
             })
+    }
+
+    /// Whether the file names `name` as the repository of the project `project`, a UUID in text. The caller read both
+    /// from the database, for one tenant.
+    pub fn governs(&self, project: &str, name: &str) -> bool {
+        Uuid::parse_str(project)
+            .ok()
+            .and_then(|id| self.projects.get(&id))
+            .is_some_and(|p| p.repository == name)
+    }
+
+    /// The workflow whose green lands a candidate of this project.
+    pub fn landing_workflow(&self, project: &ProjectRef) -> Result<&WorkflowDigest, ForgeError> {
+        self.projects
+            .get(&project.project)
+            .and_then(|p| p.landing_workflow.as_ref())
+            .ok_or_else(|| {
+                Unsupported::new(
+                    "forge_landing_workflow_not_configured",
+                    Component::Platform,
+                    "an operator who names the workflow that trunk needs",
+                )
+                .into()
+            })
+    }
+
+    /// Whether an agent's read of a change's checks may run Sharp's symbol selection.
+    pub fn symbol_selection(&self) -> bool {
+        self.symbol_selection
     }
 
     /// The role a paired browser holds on a project. The caller has already checked that the browser is still paired.

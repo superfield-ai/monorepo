@@ -25,7 +25,10 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use superfield_platform::forge::build_cache::BuildStore;
-use superfield_platform::forge::ci::{ManifestDigest, RunRef, RunRow, RunView};
+use superfield_platform::forge::ci::{
+    ManifestDigest, ProtectedGreen, RunRef, RunRow, RunView, StoredGreen,
+};
+use superfield_platform::forge::ci_memory::{self, ChangeRange, PredictedRun};
 use superfield_platform::forge::code::{
     CodeReader, CommitRow, GitCodeReader, Listing, MAX_ROWS, SHORT_ID_LEN,
 };
@@ -34,12 +37,14 @@ use superfield_platform::forge::flow::UNBUILT;
 use superfield_platform::forge::members::{require_project_reader, Command, Member};
 use superfield_platform::forge::pages::{self, Nav, PageRows};
 use superfield_platform::forge::queue::{
-    MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy, SharpEngine,
+    Candidate, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy, SharpEngine,
 };
 use superfield_platform::forge::tickets::{
     overlaps, CriterionAt, OpenTicket, PlanStore, Template, Ticket, TicketAt, WriteSet,
 };
-use superfield_platform::forge::workflows::WorkflowRegistry;
+use superfield_platform::forge::workflows::{
+    HeldWorkflow, RegisteredWorkflow, WorkflowDigest, WorkflowRegistry,
+};
 use superfield_platform::forge::{ForgeError, ProjectRef, RepoRef, ReposRoot};
 use uuid::Uuid;
 
@@ -56,14 +61,14 @@ const MAX_FAN_OUT: usize = 40;
 /// The most paths one answer lists.
 const MAX_PATHS: usize = 2000;
 
-// Plan: platform-forge-branch-and-commit-lists, platform-forge-ci-lists, platform-forge-tickets,
-//       platform-forge-serial-queue, platform-forge-questions, platform-forge-pages,
-//       platform-forge-project-reader-role (forge plan §4.1, §4.3, §4.4, §4.5, §4.8, §4.10)
+// Plan: platform-forge-branch-and-commit-lists, platform-forge-workflow-registry, platform-forge-ci-lists,
+//       platform-forge-ci-memory, platform-forge-tickets, platform-forge-serial-queue, platform-forge-questions,
+//       platform-forge-pages, platform-forge-project-reader-role (forge plan §4.1 to §4.6, §4.8, §4.10)
 // Intent: agents read and command a project's code, tickets and queue by API, and a paired browser reads the same rows.
-// Approach: `answer` is one match on the operation's id, the id `forge::api::OPERATIONS` gives it. Workflows and the
-//           build store go through `UNBUILT`, which refuses by name. A later feature replaces `UNBUILT` in its own arm.
+// Approach: `answer` is one match on the operation's id, the id `forge::api::OPERATIONS` gives it. The
+//           build store goes through `UNBUILT`, which refuses by name. A later feature replaces `UNBUILT` in its own arm.
 // Status: implemented, compile only, untested. Off until `PLATFORM_FORGE_CONFIG` is set. The queue's own steps
-//         (compose, park, admit) have no caller here.
+//         compose and park have no caller here. `queue.land` admits, and only behind a `ProtectedGreen`.
 struct Forge {
     config: Arc<ForgeConfig>,
     pool: melt_pg::Pool,
@@ -116,7 +121,7 @@ pub async fn worker_op(config: &Config, forge: &Arc<ForgeConfig>, mut call: Call
 // ---- Refusals ----
 
 /// A forge error as an answer. What a failure says about this host stays in the log.
-fn refusal(e: ForgeError) -> Answer {
+pub(crate) fn refusal(e: ForgeError) -> Answer {
     match e {
         ForgeError::Unsupported(u) => (
             501,
@@ -144,7 +149,15 @@ fn refusal(e: ForgeError) -> Answer {
                 "forge_invalid_branch"
                 | "forge_invalid_repository"
                 | "forge_invalid_idempotency_key" => (400, clip(&detail, 300), false),
-                "forge_stale_cursor" | "forge_branch_moved" => (409, detail, false),
+                "forge_stale_cursor"
+                | "forge_branch_moved"
+                | "forge_trunk_moved"
+                | "forge_landing_refused"
+                | "forge_no_protected_green"
+                | "forge_no_common_ancestor"
+                | "forge_candidate_not_on_superfield_remote" => (409, detail, false),
+                "forge_unknown_workflow" => (404, detail, false),
+                "forge_invalid_workflow" => (422, clip(&detail, 300), false),
                 "forge_ticket_fields_invalid" => (422, clip(&detail, 2000), false),
                 "forge_plan_unreachable" => {
                     eprintln!("forge: {code}: {detail}");
@@ -314,6 +327,25 @@ struct EnterBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RegisterBody {
+    name: String,
+    /// The flow file's path in the repository.
+    path: String,
+    /// The flow file's text.
+    file: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LandBody {
+    /// The full object id the agent means. A candidate that was composed again is refused.
+    candidate_oid: String,
+    /// The CI run that made it green.
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerBody {
     term: String,
     /// The object id of the blob that settles the conflict.
@@ -357,6 +389,34 @@ fn question_json(q: &Question) -> Value {
     json!({ "ticket": q.ticket, "term": q.term, "path": q.path })
 }
 
+fn workflow_json(held: &HeldWorkflow) -> Value {
+    json!({
+        "name": clip(&held.workflow.name, 300),
+        "digest": held.workflow.digest.as_str(),
+        "path": held.workflow.path,
+        "step_ids": held.step_ids,
+        "registered_at": held.registered_at,
+    })
+}
+
+fn prediction_json(run: &PredictedRun) -> Value {
+    let checks: Vec<Value> = run
+        .checks
+        .iter()
+        .map(|c| {
+            json!({
+                "step_id": c.step_id, "runs": true,
+                "would_reuse": c.would_reuse.as_ref().map(|r| json!({
+                    "execution_id": r.execution_id, "commit": short(&r.source_oid),
+                })),
+                "runs_because": c.because.iter().map(|b| scrubbed(b)).collect::<Vec<_>>(),
+                "passed": c.passed, "miss": c.miss,
+            })
+        })
+        .collect();
+    json!({ "execution_id": run.execution_id, "decided_at": run.decided_at, "checks": checks })
+}
+
 fn policy_json(policy: QueuePolicy) -> Value {
     let QueuePolicy::Serial { split_budget } = policy;
     json!({ "policy": "serial", "split_budget": split_budget })
@@ -367,6 +427,7 @@ fn run_json(run: &RunRow) -> Value {
         "request_id": run.run.request_id.to_string(),
         "commit": commit_json(&run.commit),
         "workflow_digest": run.manifest.as_ref().map(ManifestDigest::as_str),
+        "workflow_version": run.workflow.as_ref().map(WorkflowDigest::as_str),
         "result": run.view.as_str(),
     });
     match &run.view {
@@ -601,7 +662,7 @@ impl Forge {
                 if input.get("key").is_some() {
                     self.command(op, &project, &member, input)
                 } else {
-                    self.read(op, &project, input)
+                    self.read(op, &who, &project, input)
                 }
             }
         }
@@ -609,13 +670,32 @@ impl Forge {
 
     // ---- Reads of one project ----
 
-    fn read(&self, op: &str, project: &ProjectRef, input: &Value) -> Result<Answer, Answer> {
+    fn read(
+        &self,
+        op: &str,
+        who: &Who,
+        project: &ProjectRef,
+        input: &Value,
+    ) -> Result<Answer, Answer> {
         let ticket = text(input, "ticket");
         let (after, limit) = paging(input);
         let doc = match op {
-            "workflows.list" | "workflows.read" => {
-                return Err(unbuilt(UNBUILT.list(project)));
+            "workflows.list" => {
+                let (list, more) = self.workflows(project, after, limit).map_err(refusal)?;
+                let rows: Vec<Value> = list.rows.iter().map(workflow_json).collect();
+                json!({ "workflows": rows, "next": list.next, "older_versions_left_out": more })
             }
+            "workflows.read" => {
+                let digest = WorkflowDigest::parse(text(input, "digest"))
+                    .ok_or_else(|| dave::fail(400, "invalid_workflow_version"))?;
+                let held = self
+                    .config
+                    .plan(project)
+                    .and_then(|plan| WorkflowRegistry::read(plan, project, &digest))
+                    .map_err(refusal)?;
+                json!({ "workflow": workflow_json(&held) })
+            }
+            "ci.memory" => self.memory(who, project, ticket)?,
             "tickets.list" => {
                 let list = self.tickets(project, after, limit).map_err(refusal)?;
                 let rows: Vec<Value> = list.rows.iter().map(ticket_json).collect();
@@ -647,7 +727,7 @@ impl Forge {
                 let ticket = self
                     .config
                     .plan(project)
-                    .and_then(|plan| plan.read(project, ticket))
+                    .and_then(|plan| PlanStore::read(plan, project, ticket))
                     .map_err(refusal)?;
                 let (base, head, set) = self.write_set(&repo, &ticket.branch).map_err(refusal)?;
                 json!({
@@ -713,6 +793,72 @@ impl Forge {
         Ok((200, doc))
     }
 
+    /// A project's registered workflows, newest first, and whether flowd left older ones out.
+    fn workflows(
+        &self,
+        project: &ProjectRef,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Listing<HeldWorkflow>, bool), ForgeError> {
+        let list = WorkflowRegistry::list(self.config.plan(project)?, project)?;
+        let page = page_of(list.workflows, after, limit, |w| w.workflow.digest.as_str())?;
+        Ok((page, list.more))
+    }
+
+    /// What a ticket's change affects. Sharp reads the two commits, and flowd's shadow log says what it would have
+    /// reused. Neither lets a check skip, and the answer says so.
+    fn memory(&self, who: &Who, project: &ProjectRef, ticket: &str) -> Result<Value, Answer> {
+        let repo = self.ticket_repository(project)?;
+        let plan = self.config.plan(project).map_err(refusal)?;
+        let ticket = PlanStore::read(plan, project, ticket).map_err(refusal)?;
+        let trunk = self.code.trunk(&repo).map_err(refusal)?.oid;
+        let head = self.code.head_oid(&repo, &ticket.branch).map_err(refusal)?;
+        // From where the branch left trunk, so what others landed since is not read as this change.
+        let fork = self.code.fork_oid(&repo, &trunk, &head).map_err(refusal)?;
+        let range = ChangeRange {
+            repo: self.code.repos.dir(&repo).map_err(refusal)?,
+            base_oid: fork,
+            head_oid: head,
+        };
+        let effect = ci_memory::change_effect(&range).map_err(refusal)?;
+        let unavailable = |e: ForgeError| {
+            let (_, why) = refusal(e);
+            json!({ "available": false, "why": why })
+        };
+        let tests = if self.config.symbol_selection() && who.agent.is_some() {
+            match ci_memory::reached_tests(&range) {
+                Ok(r) => {
+                    json!({ "available": true, "tests": r.tests.iter().take(MAX_PATHS).collect::<Vec<_>>(),
+                    "test_count": r.tests.len(), "doctests": r.doctests })
+                }
+                Err(e) => unavailable(e),
+            }
+        } else {
+            // A selection compiles the change, so a browser's read never starts one.
+            json!({ "available": false, "why": { "error": "forge_symbol_selection_not_run" } })
+        };
+        let flowd = match plan.predictions(project) {
+            Ok(p) => json!({
+                "available": true, "mode": "shadow",
+                "run": p.of_commit(&range.head_oid).map(prediction_json),
+                "older_runs_left_out": p.more, "unreadable": p.unreadable,
+            }),
+            Err(e) => unavailable(e),
+        };
+        let some = |paths: &[String]| paths.iter().take(MAX_PATHS).cloned().collect::<Vec<_>>();
+        Ok(json!({
+            "ticket": ticket.id,
+            "base": short(&range.base_oid),
+            "head": short(&range.head_oid),
+            "every_check_still_runs": true,
+            "changed": some(&effect.changed), "changed_count": effect.changed.len(),
+            "equal_for_compiled_rust_tests": some(&effect.equal_by_meaning),
+            "equal_count": effect.equal_by_meaning.len(),
+            "rust_tests_reached": tests,
+            "flowd_predictions": flowd,
+        }))
+    }
+
     /// A project's open tickets, by id. A cursor is an id, and it need not be an open ticket any more.
     fn tickets(
         &self,
@@ -769,7 +915,7 @@ impl Forge {
     fn overlaps(&self, project: &ProjectRef, ticket: &str) -> Result<Value, Answer> {
         let repo = self.ticket_repository(project)?;
         let plan = self.config.plan(project).map_err(refusal)?;
-        let mine = plan.read(project, ticket).map_err(refusal)?;
+        let mine = PlanStore::read(plan, project, ticket).map_err(refusal)?;
         let mut others = plan.open_tickets(project).map_err(refusal)?;
         others.retain(|t| t.id != mine.id);
         others.sort_by(|a, b| a.id.cmp(&b.id));
@@ -820,7 +966,7 @@ impl Forge {
             .connection()?
             .query(
                 "select r.request_id::text, r.repository, r.commit_sha, r.params->>'workflow_digest', r.status,
-                        c.receipt_digest, s.summary
+                        c.receipt_digest, s.summary, r.params->>'workflow_version'
                  from service_requests r
                  left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
                      and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
@@ -889,6 +1035,7 @@ impl Forge {
                 run: RunRef { request_id },
                 commit,
                 manifest: row[3].as_deref().and_then(ManifestDigest::parse),
+                workflow: row[7].as_deref().and_then(WorkflowDigest::parse),
                 view,
             });
         }
@@ -897,6 +1044,149 @@ impl Forge {
             .filter(|_| more)
             .map(|run| run.run.request_id.to_string());
         Ok(Listing { rows: out, next })
+    }
+
+    // ---- The landing ----
+
+    // Plan: platform-forge-serial-queue (forge plan §4.9 step 8; decision 2; PRD P5)
+    // Intent: a green candidate lands, and nothing else does.
+    // Approach: the agent names a candidate and the run of it. The proof is made here from the receipt the dispatcher
+    //           stored: the run must be of this project and this commit, and of the one workflow the operator says trunk
+    //           needs, as flowd resolves it now. `ProtectedGreen::prove` then verifies the receipt again. The remote is
+    //           asked whether the landing can happen before ctl is told of it. ctl admits on its own second proof, a
+    //           pass in flowd's ledger, and then the remote's trunk moves by compare-and-swap.
+    // Status: implemented, compile only, untested. No protected flowd exists on any host, so no receipt verifies and
+    //         every landing is refused. The two moves are not one transaction: when the second fails after the first,
+    //         the same command with the same key finishes it.
+    /// The proof that the run `request_id` made `commit_oid` green. Any doubt is a refusal.
+    fn protected_green(
+        &self,
+        project: &ProjectRef,
+        repo: &RepoRef,
+        request_id: &str,
+        commit_oid: &str,
+    ) -> Result<ProtectedGreen, Answer> {
+        let no_green = |why: &str| refusal(ForgeError::failed("forge_no_protected_green", why));
+        let workflow = self.config.landing_workflow(project).map_err(refusal)?;
+        if uuid_shape(request_id).is_none() {
+            return Err(invalid("request_id is not a request's id"));
+        }
+        let run = RunRef {
+            request_id: Uuid::parse_str(request_id).map_err(invalid)?,
+        };
+        let r = self
+            .connection()?
+            .query(
+                "select r.commit_sha, r.params->>'workflow_digest', r.policy_version, c.receipt_digest, c.receipt::text
+                 from service_requests r
+                 join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
+                 where r.request_id = $1::uuid and r.tenant_id = $2::uuid and r.project_id = $3::uuid
+                   and r.repository = $4 and r.kind = 'ci' and r.status = 'succeeded'",
+                &[
+                    Some(request_id),
+                    Some(&project.tenant.to_string()),
+                    Some(&project.project.to_string()),
+                    Some(&repo.name),
+                ],
+            )
+            .map_err(dave::pg)?;
+        let Some(row) = r.rows.first() else {
+            return Err(no_green(
+                "no run of this project with this id is green by a receipt",
+            ));
+        };
+        let column = |i: usize| row[i].as_deref().unwrap_or("");
+        if column(0) != commit_oid {
+            return Err(no_green("run_of_another_commit"));
+        }
+        let receipt: Value =
+            serde_json::from_str(column(4)).map_err(|_| no_green("receipt_malformed"))?;
+        let keys = crate::ci_runs::TrustedKeys::from_env()
+            .map_err(|_| no_green("the trusted receipt keys cannot be read"))?;
+        if keys.is_empty() {
+            return Err(no_green("this host trusts no receipt key"));
+        }
+        let resolved = self
+            .config
+            .plan(project)
+            .and_then(|plan| plan.resolve(project, workflow, commit_oid))
+            .map_err(refusal)?;
+        let stored = StoredGreen {
+            run,
+            commit_oid: column(0),
+            manifest: column(1),
+            policy_version: column(2),
+            receipt_digest: column(3),
+            receipt: &receipt,
+        };
+        ProtectedGreen::prove(
+            project,
+            &resolved,
+            &stored,
+            &keys,
+            crate::ci_runs::now_secs(),
+        )
+        .map_err(refusal)
+    }
+
+    /// Land the candidate of `ticket`.
+    fn land(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        input: &Value,
+    ) -> Result<Answer, Answer> {
+        let b: LandBody = body(input)?;
+        let repo = self.ticket_repository(project)?;
+        let plan = self.config.plan(project).map_err(refusal)?;
+        let candidate = plan
+            .candidate(project, ticket)
+            .map_err(refusal)?
+            .filter(|c| c.candidate_oid == b.candidate_oid)
+            .ok_or_else(|| dave::fail(409, "forge_candidate_replaced"))?;
+        let oid = candidate.candidate_oid.clone();
+        let green = self.protected_green(project, &repo, &b.request_id, &oid)?;
+        self.engine.prepare(&repo).map_err(refusal)?;
+        let trunk = self.code.trunk(&repo).map_err(refusal)?;
+        self.engine
+            .require_landable(&repo, &trunk, &candidate.trunk_oid, &oid)
+            .map_err(refusal)?;
+        self.record("queue.land", by, project, input)?;
+        let admitted = plan
+            .admit(by, project, ticket, &oid, &green)
+            .map_err(refusal)?;
+        if admitted.trunk_oid != oid {
+            return Err(refusal(ForgeError::failed(
+                "forge_plan_reply_unreadable",
+                "the plan service landed another commit",
+            )));
+        }
+        let composed = Candidate {
+            trunk_oid: candidate.trunk_oid,
+            candidate_oid: Some(oid.clone()),
+            merged: admitted.tickets,
+            questions: Vec::new(),
+            moved: Vec::new(),
+            unrelated: Vec::new(),
+            gated: false,
+        };
+        let landed = self.engine.land(&repo, &composed, &green).map_err(|e| {
+            let (_, why) = refusal(e);
+            (
+                502,
+                json!({ "error": "forge_landed_in_the_plan_only", "why": why, "retryable": true,
+                    "detail": "the plan's trunk moved and the Superfield remote's did not. Send it again with the same Idempotency-Key" }),
+            )
+        })?;
+        Ok((
+            200,
+            json!({
+                "trunk": short(&landed.trunk_oid), "tickets": landed.tickets,
+                "run": green.run().request_id.to_string(), "workflow_version": green.workflow().as_str(),
+                "receipt_digest": green.receipt_digest(),
+            }),
+        ))
     }
 
     // ---- Commands ----
@@ -914,7 +1204,6 @@ impl Forge {
         let ticket = text(input, "ticket");
         // What is not built refuses before anything is recorded.
         match op {
-            "workflows.register" => return Err(unbuilt(UNBUILT.list(project))),
             "tickets.apply_template" => {
                 return Err((
                     501,
@@ -935,6 +1224,20 @@ impl Forge {
         let done = || (200, json!({ "ok": true }));
         let changed = |t: Ticket| (200, json!({ "ticket": ticket_json(&t) }));
         let answer = match op {
+            "workflows.register" => {
+                let b: RegisterBody = body(input)?;
+                let proposed =
+                    RegisteredWorkflow::propose(*project, &b.name, &b.path, b.file.as_bytes())
+                        .map_err(refusal)?;
+                self.record(op, &by, project, input)?;
+                let held = plan.register(&by, &proposed, &b.file).map_err(refusal)?;
+                let status = if held.created { 201 } else { 200 };
+                (
+                    status,
+                    json!({ "workflow": workflow_json(&held), "created": held.created }),
+                )
+            }
+            "queue.land" => self.land(&by, project, ticket, input)?,
             "tickets.open" => {
                 let b: OpenBody = body(input)?;
                 fields_ok(Template::default_fields().check(&b.fields))?;
@@ -1007,12 +1310,16 @@ impl Forge {
                 let b: EnterBody = body(input)?;
                 // The queue takes the commit the agent means, as the Superfield remote holds it.
                 let repo = self.ticket_repository(project)?;
-                let branch = plan.read(project, &b.ticket).map_err(refusal)?.branch;
+                let branch = PlanStore::read(plan, project, &b.ticket)
+                    .map_err(refusal)?
+                    .branch;
                 let head = self.code.head_oid(&repo, &branch).map_err(refusal)?;
                 if !head.eq_ignore_ascii_case(&b.head_oid) {
                     let why = format!("{branch} is at {}, not at the commit named", short(&head));
                     return Err(refusal(ForgeError::failed("forge_branch_moved", why)));
                 }
+                // The merge engine trusts its own refs. A repository made before the forge was on is closed here.
+                self.engine.prepare(&repo).map_err(refusal)?;
                 self.record(op, &by, project, input)?;
                 let position = plan
                     .enter(&by, project, &b.ticket, &head)
@@ -1130,7 +1437,11 @@ impl Forge {
                 }
             }
             "ci" => {
-                rows.workflows = Some(UNBUILT.list(&project));
+                rows.workflows = Some(
+                    self.workflows(&project, None, MAX_ROWS)
+                        .map(|(list, _)| list.rows.into_iter().map(|w| w.workflow).collect())
+                        .map_err(printable),
+                );
                 let runs = self.runs(&project, after, DEFAULT_ROWS)?;
                 rows.runs = Some(shown(&mut nav, "more runs", "after", Ok(runs)));
             }
