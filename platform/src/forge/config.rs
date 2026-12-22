@@ -41,6 +41,7 @@
 //!       "project": "3f0c2b1e-8a43-4f6e-9f57-0c6b7f1f2a10",
 //!       "repository": "app",
 //!       "plan": "http://127.0.0.1:7071",
+//!       "plan_credential_file": "/srv/platform-secrets/app-plan",
 //!       "landing_workflow": "sha256:<the version whose green lands a candidate>",
 //!       "runs_queue": true,
 //!       "readers": ["<the pairing address of a paired browser>"],
@@ -49,6 +50,9 @@
 //!   ]
 //! }
 //! ```
+//!
+//! `plan_credential_file` names a file with the secret that `forgectl-hosted-plan --credential-file` wants. Without it
+//! Platform shows none, and the program has to be started without one too.
 //!
 //! `runs_queue` lets the worker compose the ticket at the head of the line and file its CI run, which the ticket's tenant
 //! pays for. Without it nothing happens to a line but what an agent asks.
@@ -79,7 +83,7 @@ use super::trunk_build::TrunkJobs;
 use super::workflows::WorkflowDigest;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
-/// The setting. It names a file and holds no secret.
+/// The setting. It names a file, and that file holds no secret. It may name files that do.
 pub const CONFIG_ENV: &str = "PLATFORM_FORGE_CONFIG";
 /// The settings the API hands its worker for the forge.
 pub const WORKER_ENV: &[&str] = &[CONFIG_ENV];
@@ -100,8 +104,8 @@ const ADDRESS_LEN: usize = 43;
 //       platform-forge-project-reader-role for the grants
 // Intent: an operator turns the forge on for one host, says which plan service holds each project's plan, and names
 //         the browsers that may read a project. Without the file nothing changes.
-// Approach: one file, checked whole. ctl's adapter serves one project per program and takes no credential, so each
-//           project names its own loopback address and Platform only reaches it. Reader grants are listed here and
+// Approach: one file, checked whole. ctl's adapter serves one project per program, so each project names its own loopback
+//           address, and the file with that program's secret when it wants one. Reader grants are listed here and
 //           not in a table, because the forge may not change the schema while it is off. A later feature that needs
 //           a setting adds a field with a default to `File` or `FileProject`.
 // Status: implemented, compile only, untested. A grant is live only while the browser is still paired, which
@@ -267,6 +271,9 @@ struct FileProject {
     /// The loopback address of the project's `forgectl-hosted-plan`.
     #[serde(default)]
     plan: Option<String>,
+    /// An absolute path. The file holds the secret that program wants.
+    #[serde(default)]
+    plan_credential_file: Option<PathBuf>,
     /// The registered workflow whose green lands a candidate. An agent may register any workflow, so the operator
     /// names the one trunk needs. Without it nothing lands.
     #[serde(default)]
@@ -342,6 +349,13 @@ impl ForgeConfig {
             if entry.repository.is_empty() {
                 return Err(format!("project {id} names no repository"));
             }
+            if let Some(file) = &entry.plan_credential_file {
+                if entry.plan.is_none() || !file.is_absolute() {
+                    return Err(format!(
+                        "project {id}: plan_credential_file needs a plan and an absolute path"
+                    ));
+                }
+            }
             let plan = match &entry.plan {
                 None => None,
                 Some(base) => {
@@ -350,8 +364,12 @@ impl ForgeConfig {
                         return Err(format!("projects {other} and {id} name one plan service"));
                     }
                     Some(
-                        HostedPlanClient::new(base, Duration::from_secs(secs))
-                            .map_err(|e| format!("project {id}: {e}"))?,
+                        HostedPlanClient::new(
+                            base,
+                            Duration::from_secs(secs),
+                            entry.plan_credential_file.clone(),
+                        )
+                        .map_err(|e| format!("project {id}: {e}"))?,
                     )
                 }
             };

@@ -14,12 +14,14 @@
 //!   this client sends can stand in for it.
 //! - `register-workflow`, `list-workflows`, `resolve-workflow` and `read-reuse-predictions` are answered by the flowd
 //!   behind ctl's program. A program that names no flowd answers `501`.
+//! - `401` means the program wants a credential and did not get its own. The operator named the wrong file, or none.
 //! - A `5xx`, a lost reply or a reply about another call leaves a write's outcome unknown. The caller repeats the
 //!   same command with the same key. This client never retries.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -53,7 +55,8 @@ const MAX_REPLY: u64 = 4 * 1024 * 1024;
 //       flowd-workflow-registration-by-call
 // Intent: Platform reads and writes a project's plan and its queue, which forgectl owns.
 // Approach: one client implements `PlanStore`, `MergeQueue` and `WorkflowRegistry`. The base URL must be an http loopback
-//           address, because the client sends no credential. A write's `call_id` is the agent and the command's
+//           address, because a call goes over plain HTTP. With `plan_credential_file` each call shows the secret in
+//           that file, and `forgectl-hosted-plan --credential-file` admits nothing else. A write's `call_id` is the agent and the command's
 //           own idempotency key, so a repeat is the same call.
 // Status: implemented, compile only, untested. `config.rs` builds one per project from `PLATFORM_FORGE_CONFIG`, and
 //         `src/forge_worker.rs` calls it. ctl's program `forgectl-hosted-plan` answers it
@@ -63,6 +66,8 @@ const MAX_REPLY: u64 = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub struct HostedPlanClient {
     base: String,
+    /// Holds the secret the adapter wants. `None` sends none.
+    credential: Option<PathBuf>,
     agent: ureq::Agent,
 }
 
@@ -180,8 +185,13 @@ fn unreadable(detail: impl std::fmt::Display) -> ForgeError {
 }
 
 impl HostedPlanClient {
-    /// A client of the adapter at `base`, such as `http://127.0.0.1:7071`. Any other shape is refused.
-    pub fn new(base: &str, timeout: Duration) -> Result<HostedPlanClient, ForgeError> {
+    /// A client of the adapter at `base`, such as `http://127.0.0.1:7071`. Any other shape is refused. `credential` names
+    /// the file with the adapter's secret, which has to hold one now.
+    pub fn new(
+        base: &str,
+        timeout: Duration,
+        credential: Option<PathBuf>,
+    ) -> Result<HostedPlanClient, ForgeError> {
         let addr = base
             .strip_prefix("http://")
             .and_then(|rest| rest.parse::<SocketAddr>().ok())
@@ -192,13 +202,35 @@ impl HostedPlanClient {
                 "the adapter's address must be http:// and a loopback address with a port",
             ));
         }
-        Ok(HostedPlanClient {
+        let client = HostedPlanClient {
             base: base.to_string(),
+            credential,
             agent: ureq::AgentBuilder::new()
                 .timeout(timeout)
                 .redirects(0)
                 .build(),
-        })
+        };
+        client.authorization()?;
+        Ok(client)
+    }
+
+    /// The header that shows the adapter's secret. The file is read again for each call, so a new secret needs no restart.
+    fn authorization(&self) -> Result<Option<String>, ForgeError> {
+        let Some(file) = &self.credential else {
+            return Ok(None);
+        };
+        let unusable = |why: String| {
+            ForgeError::failed(
+                "forge_plan_credential_unreadable",
+                format!("{}: {why}", file.display()),
+            )
+        };
+        let text = std::fs::read_to_string(file).map_err(|e| unusable(e.to_string()))?;
+        let secret = text.trim();
+        if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(unusable("it holds no one-word secret".to_string()));
+        }
+        Ok(Some(format!("Bearer {secret}")))
     }
 
     /// One call. `write` says what a lost answer means.
@@ -223,11 +255,14 @@ impl HostedPlanClient {
             "project": project.project.to_string(),
             "call": call,
         });
-        let sent = self
+        let mut post = self
             .agent
             .post(&format!("{}/plan/calls", self.base))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
+            .set("Content-Type", "application/json");
+        if let Some(value) = self.authorization()? {
+            post = post.set("Authorization", &value);
+        }
+        let sent = post.send_string(&body.to_string());
         let (status, response) = match sent {
             Ok(r) => (r.status(), r),
             Err(ureq::Error::Status(status, r)) => (status, r),
@@ -254,6 +289,11 @@ impl HostedPlanClient {
             )
             .because(format!("{}: {}", text("error"), text("detail")))
             .into()),
+            // This service's own mistake, and no answer to the agent that asked.
+            401 => Err(ForgeError::failed(
+                "forge_plan_credential_refused",
+                text("detail"),
+            )),
             // The configuration sends this project to a program that serves another one.
             404 if doc["error"] == "unknown_project" => Err(ForgeError::failed(
                 "forge_plan_service_serves_another_project",
