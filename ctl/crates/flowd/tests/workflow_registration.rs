@@ -389,7 +389,6 @@ fn a_malformed_entry_stops_the_policy_from_loading() {
     assert!(install.load(&install.policy("", GRANT)).is_ok());
     let entry = |body: &str| format!("workflow_registration:\n  - {body}\n");
     let twice = format!("{GRANT}  - project_id: acme\n    sessions: [other]\n");
-    let secret = "    secrets:\n      - {name: TOKEN, file: /nonexistent}\n";
     for (project, top, why) in [
         (
             "",
@@ -412,7 +411,6 @@ fn a_malformed_entry_stops_the_policy_from_loading() {
             "unknown field",
         ),
         ("", twice, "two entries"),
-        (secret, GRANT.to_string(), "has secrets"),
         (
             "    image: dockerfile:ci/Dockerfile\n",
             GRANT.to_string(),

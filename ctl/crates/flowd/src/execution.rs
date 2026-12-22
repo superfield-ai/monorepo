@@ -173,7 +173,7 @@ pub struct AttemptEngine {
     projects: Arc<HashMap<String, RegisteredProject>>,
     pub(crate) durable: Arc<DurableStore>,
     repos_root: PathBuf,
-    run_root: PathBuf,
+    pub(crate) run_root: PathBuf,
     pub(crate) state: Mutex<EngineState>,
     /// Serialize submissions and cancellation for each attempt. Without
     /// this, cancellation could free a slot and delete a workspace while a
@@ -216,6 +216,8 @@ pub struct AttemptEngine {
     /// (`crate::workflow_versions`).
     pub(crate) registration_grants: Vec<crate::workflow_versions::RegistrationGrant>,
     pub(crate) versions: crate::workflow_versions::VersionStore,
+    /// The operator's `workflow_secrets` entries. Without one, a registered version gets no secret.
+    pub(crate) workflow_secret_grants: Vec<crate::workflow_versions::WorkflowSecretGrant>,
     /// The operator's `check_reuse` entries (`crate::check_reuse`).
     pub(crate) reuse_grants: Vec<crate::check_reuse::ReuseGrant>,
     /// The commit this daemon was built from, an input of every reuse fingerprint.
@@ -268,6 +270,7 @@ impl AttemptEngine {
         );
         AttemptEngine {
             registration_grants: Vec::new(),
+            workflow_secret_grants: Vec::new(),
             reuse_grants: Vec::new(),
             build_stamp: forge_core::GIT_COMMIT.to_string(),
             versions,
@@ -373,6 +376,7 @@ impl AttemptEngine {
     /// workflow, and every request runs.
     pub fn with_policy(mut self, policy: &crate::config::PolicyConfig) -> Self {
         self.registration_grants = policy.workflow_registration.clone();
+        self.workflow_secret_grants = policy.workflow_secrets.clone();
         self.reuse_grants = policy.check_reuse.clone();
         self
     }
@@ -811,7 +815,7 @@ impl AttemptEngine {
     /// Resolve the secret *values* for the manifest's references from the
     /// registered protected sources. The manifest itself carries only the
     /// references; the values are read at run time and never recorded.
-    fn secret_env(
+    pub(crate) fn secret_env(
         &self,
         project: &RegisteredProject,
         manifest: &ExecutionManifest,
@@ -850,6 +854,8 @@ impl AttemptEngine {
         source_oid: &str,
         object_format: &str,
     ) -> Result<ExecutionManifest, ProtocolError> {
+        // A registered version holds only the secrets its steps declare and the operator granted it.
+        let mut step_secrets = std::collections::BTreeMap::new();
         let (pin, flow) = if spec.workflow_version.is_empty() {
             let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
             let flow = crate::flow_pin::resolve(
@@ -859,7 +865,9 @@ impl AttemptEngine {
             )?;
             (project.gate_flow.clone(), flow)
         } else {
-            self.registered_flow(&project.project_id, &spec.workflow_version)?
+            let version = self.registered_flow(&project.project_id, &spec.workflow_version)?;
+            step_secrets = version.step_secrets;
+            (version.pin, version.flow)
         };
         let steps = flow.steps;
         let required_step_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
@@ -878,6 +886,10 @@ impl AttemptEngine {
             environment: project
                 .secrets
                 .iter()
+                .filter(|s| {
+                    spec.workflow_version.is_empty()
+                        || step_secrets.values().flatten().any(|name| name == &s.name)
+                })
                 .map(|s| SecretReference {
                     name: s.name.clone(),
                     version_id: project.pinned_policy.as_ref().and_then(|p| {
@@ -913,6 +925,7 @@ impl AttemptEngine {
                 .unwrap_or_default(),
             flow_path: pin.path,
             workflow_version: spec.workflow_version.clone(),
+            step_secrets,
             flow_digest: flow.digest,
             ..ExecutionManifest::default()
         };

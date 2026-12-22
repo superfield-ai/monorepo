@@ -21,7 +21,9 @@ pub enum ForgeHostUnsupported {
 //           Two digests are in play. `GateFlowPin::digest` names the flow file's bytes, and it is the version's
 //           name. A hosted CI run pins `ReceiptPayload::manifest_digest`, and a manifest holds its `source_oid`,
 //           so that digest is new for every commit. `ResolveWorkflow` answers it for one version and one commit.
-// Status: implemented, compile only, untested (Hero Pass mode). Refused unless the operator grants it. `RegisterWorkflow` and `ResolveWorkflow` in `flowd.proto`, over `forge_flowd::workflow_versions`.
+// Status: implemented, compile only, untested (Hero Pass mode). Refused unless the operator grants it.
+//         `RegisterWorkflow` and `ResolveWorkflow` in `flowd.proto`, over `forge_flowd::workflow_versions`.
+//         Registering grants no secret. The operator grants one to one version with a `workflow_secrets` entry.
 //         Off until an operator writes a `workflow_registration` entry in `policy.yaml`. The hosted service does
 //         not call it yet.
 /// One workflow version a project registers.

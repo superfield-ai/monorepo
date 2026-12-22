@@ -751,6 +751,11 @@ pub struct ExecutionManifest {
     /// keeps its bytes and digest.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workflow_version: String,
+    /// The secrets each step of a registered version is handed, by step id. A step that is not here gets none.
+    /// `environment` then holds their union. Empty is not serialized: it means a manifest of the operator's pin,
+    /// whose every step gets `environment`, or a version with no secret.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub step_secrets: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl ExecutionManifest {
@@ -796,6 +801,7 @@ impl Default for ExecutionManifest {
             flow_path: String::new(),
             flow_digest: String::new(),
             workflow_version: String::new(),
+            step_secrets: Default::default(),
         }
     }
 }

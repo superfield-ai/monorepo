@@ -13,6 +13,21 @@
 //! one, so a delegated session never matches. With no entry nothing is registered, resolved or run by version,
 //! and the pinned gate flow stays the only one.
 //!
+//! Registering grants no secret. A version runs with none of its project's secrets, unless the operator names them
+//! for that one version:
+//!
+//! ```yaml
+//! workflow_secrets:
+//!   - project_id: acme
+//!     workflow_version: "sha256:..."
+//!     secrets: [REGISTRY_TOKEN]
+//! ```
+//!
+//! A step then gets only what it declares under `secrets:`. A step that declares a secret with no grant is refused
+//! by name, and so is the whole run. The commit under test can read a secret its step holds, as it can in the
+//! pinned gate. All steps of a version share one workspace, so the version, not the step, is what a grant trusts.
+//! Its caches are its own, and flowd scrubs its secrets from the output of every step.
+//!
 //! A version is named by the sha256 of its flow file. It is stored once and never changed. A run names it in
 //! `ExecutionSpec::workflow_version`, and flowd takes the steps from the stored bytes, never from the commit.
 //! Such a run is never gate eligible, and its receipt fails a project's own gate check, because the manifest's
@@ -27,6 +42,7 @@ use forge_flowd_protocol::{
     BeginExecutionIntent, ExecutionSpec, GateFlowPin, ProtocolError, RegisteredProject,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -43,6 +59,47 @@ pub struct RegistrationGrant {
     pub project_id: String,
     /// The enrolled session ids that may register. A child session is not its parent.
     pub sessions: Vec<String>,
+}
+
+/// One `workflow_secrets:` entry of `policy.yaml`: the secrets one registered version may be handed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowSecretGrant {
+    pub project_id: String,
+    /// `sha256:` of the flow file, so a changed file has no grant.
+    pub workflow_version: String,
+    /// Names from the project's own `secrets:`.
+    pub secrets: Vec<String>,
+}
+
+pub fn validate_secret_grants(
+    grants: &[WorkflowSecretGrant],
+    projects: &[crate::config::RegisteredProjectYaml],
+) -> Result<(), String> {
+    for (i, grant) in grants.iter().enumerate() {
+        let id = &grant.project_id;
+        let refuse = |why: String| Err(format!("workflow_secrets for project {id}: {why}"));
+        let Some(project) = projects.iter().find(|p| &p.project_id == id) else {
+            return refuse("no `projects:` entry registers this project".into());
+        };
+        if !GateFlowPin::digest_is_sha256(&grant.workflow_version) {
+            return refuse("`workflow_version` is not `sha256:` and 64 lowercase hex".into());
+        }
+        let same = |g: &WorkflowSecretGrant| {
+            &g.project_id == id && g.workflow_version == grant.workflow_version
+        };
+        if grants[..i].iter().any(same) {
+            return refuse("the version has two entries".into());
+        }
+        if grant.secrets.is_empty() {
+            return refuse("`secrets` names no secret".into());
+        }
+        let known = |s: &String| project.secrets.iter().any(|p| &p.name == s);
+        if let Some(name) = grant.secrets.iter().find(|s| !known(s)) {
+            return refuse(format!("the project registers no secret {name}"));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a grant that names no known project or no session, and a project whose runs a caller could not pin
@@ -65,11 +122,6 @@ pub fn validate_grants(
         }
         if project.application.is_some() {
             return refuse("an application workflow has its own registration");
-        }
-        if !project.secrets.is_empty() {
-            return refuse(
-                "the project has secrets, and a registered workflow would run with them",
-            );
         }
         if project.image.starts_with(forge_sandbox::DOCKERFILE_PREFIX) {
             return refuse(
@@ -183,6 +235,27 @@ impl VersionStore {
     }
 }
 
+/// A registered version, ready to run: every secret its steps declare is granted.
+pub(crate) struct RegisteredFlow {
+    pub pin: GateFlowPin,
+    pub flow: ResolvedGateFlow,
+    pub step_secrets: BTreeMap<String, Vec<String>>,
+}
+
+/// The cache partition of a run. A version that holds a secret shares no cache with any other workflow: its steps
+/// could leave the secret there.
+pub(crate) fn cache_partition(record: &forge_flowd_protocol::AttemptRecord) -> String {
+    let profile = &record.execution_profile;
+    let version = &record.manifest.workflow_version;
+    if version.is_empty() || record.manifest.environment.is_empty() {
+        return profile.clone();
+    }
+    format!(
+        "{profile}-workflow-{}",
+        version.trim_start_matches("sha256:")
+    )
+}
+
 fn steps_of(text: &str, flow: &GateFlowPin) -> Result<ResolvedGateFlow, ProtocolError> {
     Ok(ResolvedGateFlow {
         steps: crate::flow_pin::steps_from_text(text, &flow.path)?,
@@ -190,7 +263,81 @@ fn steps_of(text: &str, flow: &GateFlowPin) -> Result<ResolvedGateFlow, Protocol
     })
 }
 
+/// The secrets each step declares, by step id. A declaration grants nothing.
+fn declared_secrets(
+    text: &str,
+    path: &str,
+) -> Result<BTreeMap<String, Vec<String>>, ProtocolError> {
+    let flow = forge_flow::parse::parse_flow_yaml_named(text, path)
+        .map_err(|why| ProtocolError::PolicyDenied(format!("flow file refused: {why}")))?;
+    let named = flow.steps.iter().filter(|s| !s.secrets.is_empty());
+    Ok(named
+        .map(|s| {
+            let once: BTreeSet<&String> = s.secrets.iter().collect();
+            (s.id.clone(), once.into_iter().cloned().collect())
+        })
+        .collect())
+}
+
+/// One step's secrets as (name, value).
+type SecretValues = Vec<(String, String)>;
+
 impl AttemptEngine {
+    /// Refuse, by step and name, a declared secret the operator did not grant to this version.
+    fn check_secret_grant(
+        &self,
+        project_id: &str,
+        version: &str,
+        step: &str,
+        names: &[String],
+    ) -> Result<(), String> {
+        let grant = self
+            .workflow_secret_grants
+            .iter()
+            .find(|g| g.project_id == project_id && g.workflow_version == version);
+        let granted = |name: &String| grant.is_some_and(|g| g.secrets.contains(name));
+        match names.iter().find(|n| !granted(n)) {
+            None => Ok(()),
+            Some(name) => Err(format!(
+                "step {step} declares the secret {name}, and flowd's policy.yaml has no `workflow_secrets` entry \
+                 that grants it to workflow version {version} of project {project_id}"
+            )),
+        }
+    }
+
+    /// What `step` is handed, and every value to scrub from its output. A step of the pinned gate gets the
+    /// project's secrets, as before. A step of a registered version gets what it declared, once the grant is
+    /// asked again: an attempt can outlive the policy it began under.
+    pub(crate) fn step_secrets(
+        &self,
+        project: &RegisteredProject,
+        record: &forge_flowd_protocol::AttemptRecord,
+        step: &str,
+    ) -> Result<(SecretValues, Vec<String>), String> {
+        let manifest = &record.manifest;
+        let version = &manifest.workflow_version;
+        for (declaring, names) in &manifest.step_secrets {
+            self.check_secret_grant(&project.project_id, version, declaring, names)?;
+        }
+        let all = self.secret_env(project, manifest)?;
+        let scrub = all.iter().map(|(_, value)| value.clone()).collect();
+        if version.is_empty() {
+            return Ok((all, scrub));
+        }
+        let names = manifest.step_secrets.get(step);
+        let own = |name: &String| names.is_some_and(|n| n.contains(name));
+        let handed: SecretValues = all.into_iter().filter(|(name, _)| own(name)).collect();
+        // An earlier step's files stay when its container was not seen to end. The next step would read them.
+        if !handed.is_empty()
+            && crate::secret_delivery::secret_dir(&self.run_root, record.execution_id).exists()
+        {
+            return Err(format!(
+                "step {step} not started: an earlier step's secret files are still delivered"
+            ));
+        }
+        Ok((handed, scrub))
+    }
+
     /// The operator's grant for `project_id`, or the refusal every call gets without one.
     fn registration_grant(&self, project_id: &str) -> Result<&RegistrationGrant, ProtocolError> {
         self.registration_grants
@@ -251,7 +398,7 @@ impl AttemptEngine {
         &self,
         project_id: &str,
         version: &str,
-    ) -> Result<(GateFlowPin, ResolvedGateFlow), ProtocolError> {
+    ) -> Result<RegisteredFlow, ProtocolError> {
         self.registration_grant(project_id)?;
         let held = self.versions.load(project_id, version)?.ok_or_else(|| {
             ProtocolError::PolicyDenied(format!(
@@ -259,7 +406,16 @@ impl AttemptEngine {
             ))
         })?;
         let flow = steps_of(&held.text, &held.flow)?;
-        Ok((held.flow, flow))
+        let step_secrets = declared_secrets(&held.text, &held.flow.path)?;
+        for (step, names) in &step_secrets {
+            self.check_secret_grant(project_id, version, step, names)
+                .map_err(ProtocolError::PolicyDenied)?;
+        }
+        Ok(RegisteredFlow {
+            pin: held.flow,
+            flow,
+            step_secrets,
+        })
     }
 
     /// Refuse, before anything is reserved, a run by version that no manifest digest could name ahead of time.
