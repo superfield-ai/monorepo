@@ -1869,3 +1869,12 @@ Choice:
 - Step 2, Melt's own key code is retired onto CCSD: the key service, key files, key splitting, leases and the lease socket. It is staged and not scheduled. Field encryption (`melt-data`), chunked content and replica credentials use that code today, so each moves only when CCSD serves its need, with its own decision entry. Until then that code stays as built.
 - What changes with step 1, in the same features: the `ccsd` row and comments of `scripts/product-deps.toml` (`melt-cli` links the CCSD crates, and no other Melt crate links `ccsd-core`), `design/deploy.md` ("The CCSD socket pattern", "Storing the passwords"), `architecture.md` (the `melt-cred` rows) and the `melt-cred` row of the buy-versus-build table.
 Alternatives: linking `ccsd-core` into Melt processes (not taken: it removes the process and user boundary CCSD's design rests on). Keeping two separately built products with a version table (not taken: the owner's words). Shipping the CCSD programs as files beside `melt` (not taken: the user would still place and manage them). Retiring Melt's key code in the same step (not taken: three built consumers depend on it).
+
+## 2026-12-21: Many reads keep one audit transaction for each entry
+
+Status: owner decision of 21 December 2026, after security and confidentiality concerns about batched audit entries. Built in feature `melt-data-registry-reads-many-entities-in-one-call`.
+Choice:
+- Blueprint DATA-D-010 is followed as written, with no exception. Each audit entry is saved on its own, in its own transaction. No two entries share a transaction.
+- This must not cost one database round trip for each entry. The inserts travel together in one trip, through `melt_pg::Connection::query_pipelined`.
+- All entries are committed before any property is fetched.
+Alternatives: one multi-row insert or one transaction for all entries (not taken: the concerns above). Deferred or asynchronous audit writes (not taken: the entry must exist before the access).
