@@ -108,6 +108,23 @@ pub fn run_step_commands(
     run_step_commands_connected(request, sandbox, workdir, label, max_output_bytes, &[])
 }
 
+/// [`run_step_commands`] for a workspace an earlier step may have written.
+///
+/// Plan: flowd-protected-install-on-hosted-platform (forge plan decision 2).
+/// Intent: a step must not choose what the next step's container mounts.
+/// Approach: `git_common_dir_mounts` follows the workspace's own `.git` file, which every step can write. This entry
+/// never reads it. The caller names the clone's mount in `sandbox.docker_args`, from flowd's own records.
+/// Status: implemented, compile only, untested. A client's `run_step` still takes the path above.
+pub fn run_attempt_commands(
+    request: &RunStepRequest,
+    sandbox: &forge_core::SandboxConfig,
+    workdir: &Path,
+    label: &str,
+    max_output_bytes: u64,
+) -> Result<SpawnResult, String> {
+    run_mounted(request, sandbox, workdir, label, max_output_bytes, &[], &[])
+}
+
 /// [`run_step_commands`], with `connect_networks` joined to each command's
 /// container after `docker create` and before `docker start`
 /// (`docker-api-job-keeps-granted-egress`): how a granted `docker_api` job
@@ -122,6 +139,30 @@ pub fn run_step_commands_connected(
     max_output_bytes: u64,
     connect_networks: &[String],
 ) -> Result<SpawnResult, String> {
+    // A linked worktree's gitfile points at a host gitdir; mount the common
+    // git directory read-only so git works in the step
+    // (`ci-worktree-git-unusable-in-container`).
+    let git_mounts = forge_sandbox::git_common_dir_mounts(workdir);
+    run_mounted(
+        request,
+        sandbox,
+        workdir,
+        label,
+        max_output_bytes,
+        connect_networks,
+        &git_mounts,
+    )
+}
+
+fn run_mounted(
+    request: &RunStepRequest,
+    sandbox: &forge_core::SandboxConfig,
+    workdir: &Path,
+    label: &str,
+    max_output_bytes: u64,
+    connect_networks: &[String],
+    git_mounts: &[String],
+) -> Result<SpawnResult, String> {
     forge_sandbox::check_connectable(&forge_sandbox::effective_network(sandbox), connect_networks)?;
     let started = std::time::Instant::now();
     // One stable in-container path for every checkout
@@ -132,10 +173,6 @@ pub fn run_step_commands_connected(
     // container's view; the caller keeps reading them at their host paths.
     let mount = forge_sandbox::stable_workdir_mount(workdir);
     let translated_env = forge_sandbox::translate_env(&request.env, workdir, &mount.container_dir);
-    // A linked worktree's gitfile points at a host gitdir; mount the common
-    // git directory read-only so git works in the step
-    // (`ci-worktree-git-unusable-in-container`).
-    let git_mounts = forge_sandbox::git_common_dir_mounts(workdir);
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut container_bytes: Option<u64> = None;
@@ -186,7 +223,7 @@ pub fn run_step_commands_connected(
             &sandbox_with_env,
             workdir,
             &mount,
-            &git_mounts,
+            git_mounts,
             label,
             "sh",
             &["-c".to_string(), command.clone()],

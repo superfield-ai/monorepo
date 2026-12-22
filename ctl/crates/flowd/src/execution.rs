@@ -140,8 +140,13 @@ impl AttemptStepRuntime for ConfinedStepRunner {
             // is no caller trace to join.
             traceparent: None,
         };
-        let result =
-            crate::spawn::run_step_commands(&request, sandbox, workspace, label, max_output_bytes)?;
+        let result = crate::spawn::run_attempt_commands(
+            &request,
+            sandbox,
+            workspace,
+            label,
+            max_output_bytes,
+        )?;
         Ok(StepRun {
             exit_code: result.exit_code,
             stdout: result.stdout,
@@ -808,7 +813,17 @@ impl AttemptEngine {
         };
         let profile = self.profile_for(&manifest.execution_profile);
         crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
+        sandbox.docker_args.extend(self.clone_mount(project));
         sandbox
+    }
+
+    /// The project's own clone, read-only at its own path, so git works in the attempt's worktree. flowd computes it
+    /// from its registry and never from the workspace's `.git`, which a step can rewrite.
+    fn clone_mount(&self, project: &RegisteredProject) -> Vec<String> {
+        match self.clone_path(&project.project_id).canonicalize() {
+            Ok(clone) => vec!["-v".to_string(), format!("{0}:{0}:ro", clone.display())],
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Resolve the secret *values* for the manifest's references from the
@@ -1211,6 +1226,7 @@ impl AttemptEngine {
         };
         let profile = self.profile_for(&project.execution_profile);
         crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
+        sandbox.docker_args.extend(self.clone_mount(project));
         #[cfg(test)]
         tests::tamper_builder_sandbox(&mut sandbox);
         if let Some(why) = forge_sandbox::identity::builder_credential_violation(&sandbox, &[]) {
