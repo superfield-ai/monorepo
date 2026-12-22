@@ -17,7 +17,7 @@
 // Plan: rustc-cache-warm-from-landed-candidate (forge plan section 4.7 items 1 and 3, section 5 ctl)
 // Status: implemented, compile only, untested (Hero Pass mode). `tests/warm_from_landed.rs` was never run. Off unless
 //         a store is made trunk-only by name. The feature id is not filed in the plan store. The runner
-//         that opens, closes and warms on a hosted store is Platform's, and it does not exist. The read-only attach
+//         that opens, closes and warms on a hosted store is Platform's (`platform/src/forge/trunk_build.rs`). The read-only attach
 //         of the store in the job is FastEnv's.
 
 use serde::{Deserialize, Serialize};

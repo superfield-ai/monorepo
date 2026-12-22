@@ -68,8 +68,8 @@ const MAX_PATHS: usize = 2000;
 // Intent: agents read and command a project's code, tickets and queue by API, and a paired browser reads the same rows.
 // Approach: `answer` is one match on the operation's id, the id `forge::api::OPERATIONS` gives it. The build store is the
 //           one the configuration names, and it refuses by name without one.
-// Status: implemented, compile only, untested. Off until `PLATFORM_FORGE_CONFIG` is set. The queue's own steps
-//         compose and park have no caller here. `queue.land` admits, and only behind a `ProtectedGreen`.
+// Status: implemented, compile only, untested. Off until `PLATFORM_FORGE_CONFIG` is set. The queue's own
+//         thread composes (`forge_queue.rs`), and no route does. `queue.land` admits, and only behind a `ProtectedGreen`.
 struct Forge {
     config: Arc<ForgeConfig>,
     pool: melt_pg::Pool,

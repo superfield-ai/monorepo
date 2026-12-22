@@ -5,9 +5,11 @@
 //! (`ctl/docs/technical/rustc-cache.md`), because Platform links no ctl crate.
 //!
 //! ```text
-//! <root>/<tenant>/store             the trunk-only store. Only the program writes entries into it.
+//! <root>/<tenant>/store             the trunk-only store. Only the program writes entries into it. With
+//!                                   `build_store.jobs` it is a link to the volume every job mounts read-only.
 //! <root>/<tenant>/jobs/<build id>   one build's own store, which its job writes
 //! <root>/<tenant>/builds/<id>.json  Platform's record of one build
+//! <root>/<tenant>/trunk-job.json    the job that builds trunk now (`trunk_build.rs`)
 //! <root>/<tenant>/meter.json        the storage meter's state (`src/billing.rs`)
 //! ```
 
@@ -28,6 +30,7 @@ use super::code::{CodeReader, MAX_ROWS};
 use super::members::Command;
 use super::queue::MergeQueue;
 use super::tickets::{PlanStore, TicketState};
+use super::trunk_build::TrunkJobs;
 use super::{ForgeError, ProjectRef, RepoRef, ReposRoot};
 
 /// The longest one call of the program may take. A warm-up copies whole crates.
@@ -36,6 +39,10 @@ const PROGRAM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_REPORT_BYTES: u64 = 1024 * 1024;
 /// The most live commits one freeing pass names. Over it the pass refuses, because a cut list is a partial one.
 const MAX_LIVE: usize = 1000;
+/// The refusal of a build whose own store is not there once its job ended.
+pub const JOB_STORE_REPLACED: &str = "forge_job_store_replaced";
+/// The refusal of the program itself. It changed nothing.
+pub const PROGRAM_REFUSED: &str = "forge_build_store_refused";
 /// The size limit the program applies to a store that names none.
 const PROGRAM_BUDGET: u64 = 32 << 30;
 
@@ -48,11 +55,11 @@ const PROGRAM_BUDGET: u64 = 32 << 30;
 //           off, and a lost cache takes its records with it. One lock serves the process, and one worker process
 //           owns the directory.
 // Status: implemented, compile only, untested. Off until `build_store` is in the forge's configuration. The sweep
-//         (`src/forge_store.rs`) binds and frees. `stats` and `set_budget` have routes. `open_build`, `close_build`
-//         and `warm` have no caller, because no job runner and no landing exists in Platform yet. The store is a host
-//         directory: nothing here mounts it into a FastEnv job (`build_cache::JobCache` registers that volume).
+//         (`src/forge_store.rs`) binds and frees. `stats` and `set_budget` have routes. `trunk_build` opens, closes
+//         and warms, only with `build_store.jobs`. A ticket's own builds are opened by nobody: flowd runs them, and it
+//         reports none to Platform, so `free` calls their commits never built.
 /// Where the stores are and the program that keeps them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StoreSettings {
     /// The absolute path of `forge-rustc-cache`.
     pub program: PathBuf,
@@ -62,6 +69,8 @@ pub struct StoreSettings {
     pub max_budget_bytes: u64,
     /// The time between two sweeps.
     pub sweep_every: Duration,
+    /// The jobs that build trunk and so fill the store. `None` starts none, and the store stays as it is.
+    pub jobs: Option<TrunkJobs>,
 }
 
 /// The repository a tenant's store is filled from.
@@ -84,6 +93,8 @@ pub struct NewBuild {
     pub ticket: Option<String>,
     /// The agent whose work the build is. The usage row of stored bytes names it.
     pub agent: Uuid,
+    /// Where the build's own store is made, when that is in a volume the job mounts. `None` puts it under the root.
+    pub job_store: Option<PathBuf>,
 }
 
 /// What a job of an opened build is given: `FORGE_RUSTC_CACHE_DIR` is `job_store`, `FORGE_RUSTC_CACHE_READ_ONLY_DIR`
@@ -111,6 +122,9 @@ struct BuildRecord {
     misses: u64,
     /// The bytes its warm-up added to the tenant's store, and when. `None` until it warmed the store.
     warmed: Option<Warmed>,
+    /// The build's own store, when it is not under the root.
+    #[serde(default)]
+    job_store: Option<PathBuf>,
 }
 
 /// A `Uuid` as text, because the crate's own serde support is not turned on here.
@@ -283,7 +297,7 @@ enum ProgramError {
 impl From<ProgramError> for ForgeError {
     fn from(e: ProgramError) -> ForgeError {
         match e {
-            ProgramError::Refused(why) => ForgeError::failed("forge_build_store_refused", why),
+            ProgramError::Refused(why) => ForgeError::failed(PROGRAM_REFUSED, why),
             ProgramError::Unknown(why) => ForgeError::failed("forge_build_store_program", why),
         }
     }
@@ -410,9 +424,93 @@ impl TenantStore<'_> {
         Ok(self.dir.join("builds").join(format!("{id}.json")))
     }
 
-    fn job_store(&self, id: &str) -> Result<PathBuf, ForgeError> {
+    /// The build's own store, as its record places it.
+    fn job_store(&self, id: &str, placed: Option<&Path>) -> Result<PathBuf, ForgeError> {
         Self::checked_id(id)?;
-        Ok(self.dir.join("jobs").join(id))
+        Ok(match placed {
+            Some(path) => path.to_path_buf(),
+            None => self.dir.join("jobs").join(id),
+        })
+    }
+
+    /// The build's own store once its job ended. A job can replace a directory inside its volume with a link, and the
+    /// program would then read another tenant's store.
+    fn ended_job_store(&self, id: &str, record: &BuildRecord) -> Result<PathBuf, ForgeError> {
+        let path = self.job_store(id, record.job_store.as_deref())?;
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            Ok(path)
+        } else {
+            Err(ForgeError::failed(
+                JOB_STORE_REPLACED,
+                format!("build {id} left no store of its own"),
+            ))
+        }
+    }
+
+    /// Whether trunk's own build of `commit` was ever opened. It is opened once, whatever came of it.
+    pub fn has_trunk_build(&self, commit: &str) -> Result<bool, ForgeError> {
+        Ok(self
+            .records()?
+            .values()
+            .any(|r| r.ticket.is_none() && r.commit == commit))
+    }
+
+    /// Whether the build `id` was opened.
+    pub fn has_build(&self, id: &str) -> Result<bool, ForgeError> {
+        Ok(read_json::<BuildRecord>(&self.record_path(id)?)?.is_some())
+    }
+
+    /// Whether the store is the volume the jobs mount.
+    pub fn is_placed(&self) -> bool {
+        self.store().is_symlink() && self.store().is_dir()
+    }
+
+    /// Make `volume`, a registered volume's directory, the tenant's store. A store that is a directory of its own is
+    /// never moved into one: its entries would be served to jobs nobody said they were for.
+    pub fn place(&self, volume: &Path) -> Result<(), ForgeError> {
+        let _held = lock();
+        std::fs::create_dir_all(&self.dir).map_err(io(&self.dir))?;
+        let store = self.store();
+        match std::fs::read_link(&store) {
+            Ok(at) if at == volume => Ok(()),
+            Ok(at) => Err(ForgeError::failed(
+                "forge_store_in_another_volume",
+                format!("{} is {}", store.display(), at.display()),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::os::unix::fs::symlink(volume, &store).map_err(io(&store))
+            }
+            Err(_) => Err(ForgeError::failed(
+                "forge_store_not_a_volume",
+                format!(
+                    "{} was made before build_store.jobs was set; remove it to start an empty one",
+                    store.display()
+                ),
+            )),
+        }
+    }
+
+    fn job_file(&self) -> PathBuf {
+        self.dir.join("trunk-job.json")
+    }
+
+    /// The path of the running trunk job's token.
+    pub fn job_token(&self) -> PathBuf {
+        self.dir.join("trunk-job.token")
+    }
+
+    /// The state of the job that builds trunk. `None` when there is none.
+    pub fn read_job<T: DeserializeOwned>(&self) -> Result<Option<T>, ForgeError> {
+        read_json(&self.job_file())
+    }
+
+    pub fn write_job(&self, state: &impl Serialize) -> Result<(), ForgeError> {
+        write_json(&self.job_file(), state)
+    }
+
+    pub fn clear_job(&self) -> Result<(), ForgeError> {
+        let path = self.job_file();
+        std::fs::remove_file(&path).map_err(io(&path))
     }
 
     fn record(&self, id: &str) -> Result<BuildRecord, ForgeError> {
@@ -459,6 +557,10 @@ impl TenantStore<'_> {
     fn bound(&self, source: &StoreSource<'_>) -> Result<(), ForgeError> {
         let repository = source.repos.dir(source.repo)?;
         let store = self.store();
+        if self.settings.jobs.is_some() && !self.is_placed() {
+            // Made here, it would be a directory no job can mount.
+            self.require_store()?;
+        }
         for dir in [&store, &self.dir.join("jobs"), &self.dir.join("builds")] {
             std::fs::create_dir_all(dir).map_err(io(dir))?;
         }
@@ -493,7 +595,10 @@ impl TenantStore<'_> {
         checkout: &Path,
     ) -> Result<OpenedBuild, ForgeError> {
         let _held = lock();
-        let (path, job_store) = (self.record_path(&build.id)?, self.job_store(&build.id)?);
+        let (path, job_store) = (
+            self.record_path(&build.id)?,
+            self.job_store(&build.id, build.job_store.as_deref())?,
+        );
         self.bound(source)?;
         if path.exists() {
             return Err(ForgeError::failed("forge_build_opened_before", &build.id));
@@ -506,6 +611,7 @@ impl TenantStore<'_> {
             hits: 0,
             misses: 0,
             warmed: None,
+            job_store: build.job_store.clone(),
         };
         write_json(&path, &record)?;
         #[derive(Deserialize)]
@@ -552,13 +658,13 @@ impl TenantStore<'_> {
         if record.passed == Some(passed) {
             return Ok(());
         }
+        let job_store = self.ended_job_store(id, &record)?;
         let outcome = if passed { "passed" } else { "failed" };
         self.settings.ask::<Value>(
             &["close-build", "--id", id, "--outcome", outcome],
             &[("--store", &self.store())],
         )?;
         // The tenant's store logs no use, so a job's hits and misses are in the job's own store.
-        let job_store = self.job_store(id)?;
         let counted = self.settings.stats_of(&job_store)?;
         (record.hits, record.misses) = (counted.hits, counted.misses);
         record.passed = Some(passed);
@@ -580,6 +686,7 @@ impl TenantStore<'_> {
         if let Some(warmed) = record.warmed {
             return Ok(warmed.added_bytes);
         }
+        let job_store = self.ended_job_store(id, &record)?;
         let report: WarmReport = self
             .settings
             .ask(&["warm", "--id", id], &[("--store", &self.store())])?;
@@ -588,7 +695,7 @@ impl TenantStore<'_> {
             at_unix_secs: unix_secs(),
         });
         write_json(&self.record_path(id)?, &record)?;
-        remove_tree(&self.job_store(id)?)?;
+        remove_tree(&job_store)?;
         Ok(report.added_bytes)
     }
 
@@ -617,7 +724,10 @@ impl TenantStore<'_> {
         // A closed build of a commit that is no longer live can never warm the store.
         for (id, record) in &records {
             if record.passed.is_some() && !live.all.contains(&record.commit) {
-                remove_tree(&self.job_store(id)?)?;
+                // One in a volume goes with the volume.
+                if record.job_store.is_none() {
+                    remove_tree(&self.job_store(id, None)?)?;
+                }
             }
         }
         Ok(freed)

@@ -13,7 +13,28 @@
 //!     "program": "/opt/superfield/bin/forge-rustc-cache",
 //!     "root": "/srv/platform-build-store",
 //!     "max_budget_bytes": 34359738368,
-//!     "sweep_secs": 3600
+//!     "sweep_secs": 3600,
+//!     "jobs": {
+//!       "socket": "/srv/fastenv/service.sock",
+//!       "operator_socket": "/srv/fastenv/operator.sock",
+//!       "principal": "platform",
+//!       "deployment": "platform-forge",
+//!       "job_prefix": "trunk-",
+//!       "volume_prefix": "forge-",
+//!       "image_repository": "registry.example/rust-ci",
+//!       "image_digest": "sha256:<64 hex>",
+//!       "command": ["sh", "-c", "cd /work/source && cargo build --locked --workspace"],
+//!       "egress": ["crates-io"],
+//!       "wrapper": "/usr/local/bin/forge-rustc-cache",
+//!       "memory_bytes": 8589934592,
+//!       "cpus": 4.0,
+//!       "pids": 4096,
+//!       "disk_bytes": 1073741824,
+//!       "deadline_secs": 1800,
+//!       "store_volume": { "bytes": 42949672960, "inodes": 4000000 },
+//!       "build_volume": { "bytes": 21474836480, "inodes": 1000000 },
+//!       "source_volume": { "bytes": 2147483648, "inodes": 200000 }
+//!     }
 //!   },
 //!   "projects": [
 //!     {
@@ -34,17 +55,24 @@
 //!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
+//!
+//! `build_store.jobs` is optional too. With it Platform builds each new commit of trunk once, in one FastEnv job, and
+//! copies what it compiled into the store (`trunk_build.rs`). Without it no job starts. The runtime serves one
+//! organization per host, so only one project may then have `fills_build_store`. `profile` is `native-worker` and `env`
+//! is empty when the file does not say.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use melt_runtime::forge_jobs::VolumeBudget;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use super::build_store::StoreSettings;
 use super::members::{BrowserRole, ReaderGrant};
 use super::plan_client::HostedPlanClient;
+use super::trunk_build::TrunkJobs;
 use super::workflows::WorkflowDigest;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
@@ -102,6 +130,97 @@ struct FileBuildStore {
     max_budget_bytes: u64,
     #[serde(default)]
     sweep_secs: Option<u64>,
+    #[serde(default)]
+    jobs: Option<FileTrunkJobs>,
+}
+
+/// The jobs that build trunk (`trunk_build.rs`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileTrunkJobs {
+    socket: PathBuf,
+    operator_socket: PathBuf,
+    principal: String,
+    deployment: String,
+    job_prefix: String,
+    volume_prefix: String,
+    image_repository: String,
+    image_digest: String,
+    #[serde(default = "native_worker")]
+    profile: String,
+    command: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    /// Endpoints the runtime's operator declared. Empty means no network.
+    #[serde(default)]
+    egress: Vec<String>,
+    wrapper: String,
+    memory_bytes: u64,
+    cpus: f64,
+    pids: u64,
+    disk_bytes: u64,
+    deadline_secs: u64,
+    store_volume: FileVolume,
+    build_volume: FileVolume,
+    source_volume: FileVolume,
+}
+
+fn native_worker() -> String {
+    "native-worker".to_string()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileVolume {
+    bytes: u64,
+    inodes: u64,
+}
+
+impl From<FileVolume> for VolumeBudget {
+    fn from(v: FileVolume) -> Self {
+        VolumeBudget {
+            bytes: v.bytes,
+            inodes: v.inodes,
+        }
+    }
+}
+
+impl FileTrunkJobs {
+    fn checked(self, max_store_bytes: u64) -> Result<TrunkJobs, String> {
+        let jobs = TrunkJobs {
+            socket: self.socket,
+            operator_socket: self.operator_socket,
+            principal: self.principal,
+            deployment: self.deployment,
+            job_prefix: self.job_prefix,
+            volume_prefix: self.volume_prefix,
+            image_repository: self.image_repository,
+            image_digest: self.image_digest,
+            profile: self.profile,
+            command: self.command,
+            env: self.env,
+            egress: self.egress,
+            wrapper: self.wrapper,
+            memory_bytes: self.memory_bytes,
+            cpus: self.cpus,
+            pids: self.pids,
+            disk_bytes: self.disk_bytes,
+            deadline_secs: self.deadline_secs,
+            store: self.store_volume.into(),
+            build: self.build_volume.into(),
+            source: self.source_volume.into(),
+        };
+        jobs.check()
+            .map_err(|why| format!("build_store.jobs: {why}"))?;
+        // The program frees down to the budget only after it copied a build in.
+        if jobs.store.bytes <= max_store_bytes {
+            return Err(
+                "build_store.jobs.store_volume must hold more than build_store.max_budget_bytes"
+                    .to_string(),
+            );
+        }
+        Ok(jobs)
+    }
 }
 
 impl FileBuildStore {
@@ -121,7 +240,12 @@ impl FileBuildStore {
                 "build_store.sweep_secs must be 60 to {DEFAULT_SWEEP_SECS}"
             ));
         }
+        let jobs = self
+            .jobs
+            .map(|jobs| jobs.checked(self.max_budget_bytes))
+            .transpose()?;
         Ok(StoreSettings {
+            jobs,
             program: self.program,
             root: self.root,
             max_budget_bytes: self.max_budget_bytes,
@@ -266,6 +390,13 @@ impl ForgeConfig {
             if projects.insert(id, config).is_some() {
                 return Err(format!("project {id} appears twice"));
             }
+        }
+        let filled = projects.values().filter(|p| p.fills_build_store).count();
+        if filled > 1 && build_store.as_ref().is_some_and(|s| s.jobs.is_some()) {
+            return Err(
+                "build_store.jobs serves one organization, so one project may fill the build store"
+                    .to_string(),
+            );
         }
         Ok(ForgeConfig {
             symbol_selection: file.symbol_selection,

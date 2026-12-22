@@ -1,8 +1,7 @@
 //! The one flow (forge plan §4.9), wired through every seam of this module.
 //!
 //! Throwaway synthesis. [`walk`] asks each seam in the order the plan gives and records what it answered. It is
-//! not a request handler, and nothing in the Platform executable calls it. The executable uses only [`UNBUILT`], for the
-//! refusal of each seam that has no implementation. Each record is one of four things: real
+//! not a request handler, and nothing in the Platform executable calls it. Each record is one of four things: real
 //! work a seam did, a named refusal, a value a reviewer assumed in place of a refused answer, or a step that could
 //! not be reached. Work done on an assumed value is marked, because it proves nothing about the real one.
 //!

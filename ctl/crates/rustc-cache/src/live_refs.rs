@@ -9,7 +9,7 @@
 // Plan: rustc-cache-free-by-reference (forge plan section 4.7 item 7, section 5 ctl)
 // Status: implemented, compile only, untested (Hero Pass mode). It runs only when a caller asks for `free` by name.
 //         The feature id is not filed in the plan store. The
-//         caller of `free` on a hosted store is Platform's (`platform-forge-build-store`), which does not exist.
+//         caller of `free` on a hosted store is Platform's (`platform-forge-build-store`), `platform/src/forge_store.rs`.
 
 use std::collections::BTreeSet;
 use std::fmt;

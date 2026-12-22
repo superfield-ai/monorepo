@@ -20,7 +20,7 @@ use super::{Component, ForgeError, ProjectRef, RepoRef, ReposRoot, Unsupported};
 //           nothing without a protected receipt either (decision 2), so `admit` takes a `ProtectedGreen` too.
 // Status: implemented, compile only, untested. `src/forge_worker.rs` serves `enter`, `leave`, `line`, `answer`,
 //         `question`, `candidate` and the policy when the forge is on. No route parks or composes: those are the
-//         queue's own steps, and nothing in Platform runs them. `queue.land` calls `admit` with a `ProtectedGreen`. No
+//         queue's own steps. `src/forge_queue.rs` composes the head for a project with `runs_queue`, and ctl parks. `queue.land` calls `admit` with a `ProtectedGreen`. No
 //         protected flowd exists on any host, so it is refused in practice.
 //         `QueuePolicy` has one value because batching arrives after the serial queue.
 /// A project's queue policy. Serial only.

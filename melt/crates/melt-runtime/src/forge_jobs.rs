@@ -39,7 +39,10 @@ pub enum ForgeJobRole {
     TicketCi,
     /// A CI run the queue filed for a candidate.
     QueueCandidate,
-    /// The separate warm build of a clean tree at trunk's commit. The one writer of the store.
+    /// The build of a clean tree at trunk's commit, in the job's own store. It reads the organization's store like any
+    /// other job. A program outside every job copies the entries over once the build passed.
+    TrunkBuild,
+    /// The separate warm build of a clean tree at trunk's commit, which writes the store itself. The one job that may.
     TrunkWarm,
 }
 

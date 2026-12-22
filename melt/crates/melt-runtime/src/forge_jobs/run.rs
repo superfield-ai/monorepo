@@ -343,9 +343,25 @@ impl<'a> ForgeVolumes<'a> {
         self.register(&build.volume, job, false, budget)
     }
 
+    /// The checkout of the one job named `job`. The caller fills it, and the job names it as its `source_mount`, which is
+    /// read-only.
+    pub fn register_source(
+        &self,
+        source: &SourceMount,
+        job: &str,
+        budget: VolumeBudget,
+    ) -> Result<ForgeVolume, GrantError> {
+        self.register(&source.volume, job, false, budget)
+    }
+
     /// Delete an ended job's build folder and its data. The server refuses while the job still holds it.
     pub fn release_build(&self, build: &SourceMount) -> Result<(), GrantError> {
         self.client.unregister_volume(&build.volume)
+    }
+
+    /// Delete an ended job's checkout. The server refuses while the job still holds it.
+    pub fn release_source(&self, source: &SourceMount) -> Result<(), GrantError> {
+        self.client.unregister_volume(&source.volume)
     }
 }
 

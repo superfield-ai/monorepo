@@ -1,6 +1,7 @@
 //! One compile store per organization, borrowed by every job, written only by trunk (forge plan §4.7).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use melt_runtime::forge_jobs::{
     self, CacheRestore, ForgeJobPlan, ForgeJobRequest, ForgeJobRole, ForgeJobVolumes, ForgeJobs,
@@ -26,9 +27,10 @@ pub const BUILD_PATH: &str = "/work/target";
 // Approach: one store volume per tenant, registered shared read-only, plus one build volume per job. Melt plans the
 //           mounts (`melt_runtime::forge_jobs::plan`), so Platform names no fastenv type. The wrapper is ctl's
 //           `forge-rustc-cache`, run as a program inside the job and never linked.
-// Status: `job_mounts` refuses, because it asks for Docker parity and none is recorded. `JobCache` is the advisory
-//         path: implemented, compile only, untested. Nothing calls it, and it refuses until a live server lists the
-//         job's profile as proven. A job started by it never makes a check green.
+// Status: `job_mounts` refuses, because it asks for Docker parity and none is recorded. So no ticket's or candidate's
+//         CI job has these mounts: flowd runs those. `JobCache` is the advisory path: implemented, compile only,
+//         untested. `trunk_build` calls it for the build of trunk that fills the store. A job started by it never
+//         makes a check green.
 /// The mounts of one forge job for `tenant`.
 pub fn job_mounts(
     tenant: Uuid,
@@ -54,7 +56,7 @@ pub fn job_mounts(
 
 /// The names of a tenant's store and of one job's build folder. `prefix` is one the operator recorded for
 /// Platform's principal. The server refuses any other name.
-fn cache_volumes(prefix: &str, tenant: Uuid, job_id: &str) -> ForgeJobVolumes {
+pub(super) fn cache_volumes(prefix: &str, tenant: Uuid, job_id: &str) -> ForgeJobVolumes {
     ForgeJobVolumes {
         store: SourceMount {
             volume: format!("{prefix}rustc-store-{tenant}"),
@@ -73,7 +75,7 @@ pub fn warm_job_id(tenant: Uuid) -> String {
     format!("rustc-warm-{tenant}")
 }
 
-/// The size limits of the two volumes. The operator's own ceiling still applies.
+/// The size limits of the store and of one build folder. The operator's own ceiling still applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheBudgets {
     pub store: VolumeBudget,
@@ -87,6 +89,8 @@ pub struct JobCache {
     role: ForgeJobRole,
     job_id: String,
     volumes: ForgeJobVolumes,
+    /// The host directory of the build folder.
+    pub build_dir: PathBuf,
     /// Whether a cache hit costs no space on this host.
     pub restore: CacheRestore,
 }
@@ -121,6 +125,7 @@ impl JobCache {
             role,
             job_id: job_id.to_string(),
             volumes,
+            build_dir: build.data_dir.clone(),
             restore: forge_jobs::cache_restore(&store, &build),
         })
     }
@@ -176,8 +181,8 @@ pub fn start(jobs: &NativeJobs, planned: &PlannedForgeJob) -> Result<JobStart, F
 //           records (`build_store.rs`). Freeing is by reference: Platform supplies the live commits, and the program
 //           decides. Stored bytes are metered in `gb-month` (`src/billing.rs`), and the operator loads the price.
 // Status: implemented, compile only, untested. `build_store::StoreSettings` is the one real `BuildStore`, and it needs
-//         `build_store` in the forge's configuration. Without it every call gives `unbuilt`. No warm-up has a caller
-//         yet, so every store stays empty.
+//         `build_store` in the forge's configuration. Without it every call gives `unbuilt`. A store stays empty
+//         until the configuration has `build_store.jobs` too (`trunk_build`).
 /// What the API reports about a tenant's store. A display copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreStats {
@@ -245,6 +250,8 @@ pub trait BuildStore {
 /// storage.
 pub const STORAGE_SERVICE: &str = "build-store";
 pub const STORAGE_UNIT: &str = "gb-month";
+/// The unit one passed build of trunk is billed in, under [`STORAGE_SERVICE`]. Source holds no price for it.
+pub const TRUNK_BUILD_UNIT: &str = "trunk-build";
 
 /// The price version that prices stored bytes. It holds no amount: only the ledger computes one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

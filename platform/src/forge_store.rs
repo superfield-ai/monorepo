@@ -1,48 +1,86 @@
-//! The worker's sweep of the build stores: it binds each configured store to its trunk, meters what the store holds and
-//! frees what no live commit uses (`superfield_platform::forge::build_store`, `platform/docs/billing.md`).
+//! The worker's care for the build stores: it binds each configured store to its trunk, fills it from one build of each
+//! trunk commit, meters what it holds and frees what no live commit uses (`superfield_platform::forge::build_store`, `platform/docs/billing.md`).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use melt_core::ActorKind;
 use melt_pg::{PgError, Pool};
 use serde_json::json;
-use superfield_platform::forge::build_store::{live_set, StoreSource};
+use superfield_platform::forge::build_cache::{
+    require_storage_price, StoragePrice, STORAGE_SERVICE, STORAGE_UNIT, TRUNK_BUILD_UNIT,
+};
+use superfield_platform::forge::build_store::{
+    live_set, StoreSource, TenantStore, JOB_STORE_REPLACED, PROGRAM_REFUSED,
+};
 use superfield_platform::forge::code::{CodeReader, GitCodeReader};
 use superfield_platform::forge::config::ForgeConfig;
-use superfield_platform::forge::{ForgeError, ReposRoot};
+use superfield_platform::forge::trunk_build::{TrunkBuild, TrunkJobs};
+use superfield_platform::forge::{ForgeError, ProjectRef, RepoRef, ReposRoot};
 use uuid::Uuid;
 
 use crate::billing;
 use crate::forge_worker::configured_project;
+use crate::payments;
 use crate::registry::AuditRow;
 
 /// Who frees a store's entries.
 const ACTOR: &str = "system:forge-build-store";
 
-// Plan: platform-forge-build-store (forge plan §4.7 items 7 and 9)
-// Intent: a store is metered and freed with no agent asking for either.
+/// The time between two looks at the job that builds trunk.
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+
+// Plan: platform-forge-build-store (forge plan §4.7 items 1 to 7 and 9)
+// Intent: a store is filled, metered and freed with no agent asking for any of it.
 // Approach: one thread in the worker, which holds the repositories and the database. Metering comes first, so bytes
 //           that were there for the hour are counted before they are freed. A store that fails is logged and does
-//           not stop the others. A missing price stops metering and never stops freeing.
-// Status: implemented, compile only, untested. Off until the forge's configuration has `build_store`.
+//           not stop the others. A missing price stops filling and metering, and never stops freeing. The same thread
+//           steps the job that builds trunk, so nothing frees a store between a build's opening and its record.
+// Status: implemented, compile only, untested. Off until the forge's configuration has `build_store`. No job starts
+//         until it has `build_store.jobs` too.
 /// Sweep every configured store now and then again after each interval, for as long as the worker lives. It does
 /// nothing when the forge's configuration has no `build_store`.
 pub fn spawn_sweep(pool: Pool, forge: Arc<ForgeConfig>, repos: PathBuf) {
-    let Ok(every) = forge.build_store().map(|s| s.sweep_every) else {
+    let Ok((every, builds)) = forge
+        .build_store()
+        .map(|s| (s.sweep_every, s.jobs.is_some()))
+    else {
         return;
     };
     let code = GitCodeReader {
         repos: ReposRoot(repos),
     };
-    std::thread::spawn(move || loop {
-        for project in forge.build_store_projects() {
-            if let Err(e) = sweep(&pool, &forge, &code, project) {
-                eprintln!("forge: build store of project {project}: {e}");
+    std::thread::spawn(move || {
+        let mut swept: Option<Instant> = None;
+        // A build that waits for the same reason says it once.
+        let mut said: BTreeMap<Uuid, String> = BTreeMap::new();
+        loop {
+            if builds {
+                for project in forge.build_store_projects() {
+                    match step(&pool, &forge, &code, project) {
+                        Ok(()) => {
+                            said.remove(&project);
+                        }
+                        Err(why) if said.get(&project) != Some(&why) => {
+                            eprintln!("forge: trunk build of project {project}: {why}");
+                            said.insert(project, why);
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
+            if swept.is_none_or(|at| at.elapsed() >= every) {
+                swept = Some(Instant::now());
+                for project in forge.build_store_projects() {
+                    if let Err(e) = sweep(&pool, &forge, &code, project) {
+                        eprintln!("forge: build store of project {project}: {e}");
+                    }
+                }
+            }
+            std::thread::sleep(if builds { LOOK_EVERY.min(every) } else { every });
         }
-        std::thread::sleep(every);
     });
 }
 
@@ -97,4 +135,237 @@ fn sweep(pool: &Pool, forge: &ForgeConfig, code: &GitCodeReader, id: Uuid) -> Re
     connection(pool)?
         .transaction::<_, PgError>(|tx| row.write(tx))
         .map_err(|e| format!("freed {} entries, not audited: {e}", freed.freed))
+}
+
+// ---- The build of trunk ----
+
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Bring the build of trunk one step on: settle the job that is under way, or start one for a commit never built.
+fn step(pool: &Pool, forge: &ForgeConfig, code: &GitCodeReader, id: Uuid) -> Result<(), String> {
+    let (project, repo) = configured_project(&mut *connection(pool)?, forge, id)?;
+    let settings = forge.build_store().map_err(text)?;
+    let Some(jobs) = &settings.jobs else {
+        return Ok(());
+    };
+    let tenant = project.tenant;
+    let store = settings.tenant(tenant);
+    if let Some(mut build) = store.read_job::<TrunkBuild>().map_err(text)? {
+        if build.passed.is_none() {
+            let Some(passed) = jobs.ended(&store, &build).map_err(text)? else {
+                return Ok(());
+            };
+            build.passed = Some(passed);
+            store.write_job(&build).map_err(text)?;
+        }
+        return settle(pool, jobs, &store, tenant, &build);
+    }
+    // Both prices are known before anything runs: nothing runs unbilled (`platform/docs/billing.md`).
+    let trunk = code.trunk(&repo).map_err(text)?;
+    let source = StoreSource {
+        repos: &code.repos,
+        repo: &repo,
+        trunk_ref: &trunk.ref_name,
+    };
+    let agent = {
+        let mut c = connection(pool)?;
+        storage_price(&mut c)?;
+        payable(&mut c, tenant)?;
+        jobs.place_store(&store, tenant).map_err(text)?;
+        store.bind(&source).map_err(text)?;
+        if store.has_trunk_build(&trunk.oid).map_err(text)? {
+            return Ok(());
+        }
+        whose(&mut c, &project, &repo, &trunk.ref_name, &trunk.oid)?
+    };
+    let mut build = jobs.new_build(&trunk.oid, agent);
+    store.write_job(&build).map_err(text)?;
+    // A failure from here on leaves the record, and the next look settles it.
+    let checkout = jobs.prepare(&source, &build).map_err(text)?;
+    build.reservation = Some(hold(pool, tenant, &build.id, jobs.lease_secs())?);
+    store.write_job(&build).map_err(text)?;
+    jobs.launch(&store, &source, &checkout, &mut build)
+        .map_err(text)
+}
+
+/// Close an ended build, bill it when it passed, copy its crates into the store and remove what is left of its job.
+/// Each part may be repeated, so a crash between two of them is made good by the next look.
+fn settle(
+    pool: &Pool,
+    jobs: &TrunkJobs,
+    store: &TenantStore<'_>,
+    tenant: Uuid,
+    build: &TrunkBuild,
+) -> Result<(), String> {
+    let mut passed = build.passed == Some(true);
+    let mut why = None;
+    if store.has_build(&build.id).map_err(text)? {
+        match store.close_build(&build.id, passed) {
+            // Nobody can say what this build used. It fills nothing and is not billed. ctl keeps it as unsettled, so
+            // nothing is freed while its commit is live.
+            Err(ForgeError::Failed { code, detail })
+                if code == PROGRAM_REFUSED || code == JOB_STORE_REPLACED =>
+            {
+                why = Some(format!("{code}: {detail}"));
+                passed = false;
+            }
+            closed => closed.map_err(text)?,
+        }
+    }
+    let mut added = None;
+    if passed {
+        bill(pool, tenant, build)?;
+        let price = storage_price(&mut *connection(pool)?);
+        match price.and_then(|p| store.warm(&build.id, &p).map_err(text)) {
+            Ok(bytes) => added = Some(bytes),
+            // Trunk moved while the job ran, most often. The next commit has a build of its own.
+            Err(e) => why = Some(e),
+        }
+    } else if let Some(reservation) = &build.reservation {
+        payments::release(&mut *connection(pool)?, reservation).map_err(text)?;
+    }
+    jobs.clean(store, tenant, build).map_err(text)?;
+    let row = AuditRow {
+        action: "forge.cache.warm".into(),
+        actor_id: ACTOR.into(),
+        actor_kind: ActorKind::System,
+        resource_type: "tenant".into(),
+        resource_id: tenant.to_string(),
+        detail: Some(
+            json!({ "tenant_id": tenant.to_string(), "build": build.id, "commit": build.commit,
+                    "agent": build.agent, "passed": passed, "added_bytes": added, "why": why }),
+        ),
+    };
+    connection(pool)?
+        .transaction::<_, PgError>(|tx| row.write(tx))
+        .map_err(text)?;
+    store.clear_job().map_err(text)
+}
+
+fn storage_price(c: &mut melt_pg::Connection) -> Result<StoragePrice, String> {
+    let version = billing::version_pricing(c, STORAGE_SERVICE, STORAGE_UNIT).map_err(text)?;
+    require_storage_price(version).map_err(text)
+}
+
+/// Whether the tenant can pay for one build of trunk now. It holds nothing.
+fn payable(c: &mut melt_pg::Connection, tenant: Uuid) -> Result<(), String> {
+    match payments::admit(
+        c,
+        "",
+        &tenant.to_string(),
+        STORAGE_SERVICE,
+        TRUNK_BUILD_UNIT,
+    )
+    .map_err(text)?
+    {
+        payments::Admission::Admitted => Ok(()),
+        payments::Admission::PaymentRequired(_) => {
+            Err("payment_required: the tenant's balance does not cover a build".to_string())
+        }
+    }
+}
+
+fn usage_key(build: &str) -> String {
+    format!("{TRUNK_BUILD_UNIT}:{build}")
+}
+
+/// Hold the price of one build of trunk against the tenant's balance.
+fn hold(pool: &Pool, tenant: Uuid, build: &str, secs: u64) -> Result<String, String> {
+    let mut c = connection(pool)?;
+    c.batch_execute("begin").map_err(text)?;
+    let reserved = payments::reserve(
+        &mut c,
+        "",
+        &tenant.to_string(),
+        STORAGE_SERVICE,
+        TRUNK_BUILD_UNIT,
+        &usage_key(build),
+        payments::Hold::Lease(Duration::from_secs(secs)),
+    );
+    match reserved {
+        Ok(payments::Reserved::Held(id)) => {
+            c.batch_execute("commit").map_err(text)?;
+            Ok(id)
+        }
+        other => {
+            let _ = c.batch_execute("rollback");
+            Err(other.map_or_else(text, |_| {
+                "payment_required: the tenant's balance does not cover a build".to_string()
+            }))
+        }
+    }
+}
+
+/// Record one passed build of trunk in the ledger, once, and end its hold.
+fn bill(pool: &Pool, tenant: Uuid, build: &TrunkBuild) -> Result<(), String> {
+    let mut c = connection(pool)?;
+    c.batch_execute("begin").map_err(text)?;
+    let billed = billing::record(
+        &mut c,
+        &billing::UsageEvent {
+            idempotency_key: usage_key(&build.id),
+            tenant_id: tenant.to_string(),
+            agent_id: build.agent.clone(),
+            service: STORAGE_SERVICE.to_string(),
+            unit: TRUNK_BUILD_UNIT.to_string(),
+            quantity: 1,
+            model: None,
+        },
+    )
+    .map_err(text)
+    .and_then(|_| match &build.reservation {
+        Some(id) => payments::settle(&mut c, id).map(|_| ()).map_err(text),
+        None => Ok(()),
+    });
+    if billed.is_ok() {
+        c.batch_execute("commit").map(|_| ()).map_err(text)
+    } else {
+        let _ = c.batch_execute("rollback");
+        billed
+    }
+}
+
+/// The agent whose work trunk's commit is: the one a CI run of the commit was filed for, else the one that pushed it to
+/// trunk, as the first push of a repository is. A commit nobody answers for is not built, because its usage would name
+/// no agent.
+fn whose(
+    c: &mut melt_pg::Connection,
+    project: &ProjectRef,
+    repo: &RepoRef,
+    trunk_ref: &str,
+    commit: &str,
+) -> Result<Uuid, String> {
+    let tenant = project.tenant.to_string();
+    let tested = c
+        .query(
+            "select agent_id::text from service_requests
+             where tenant_id = $1::uuid and repository = $2 and commit_sha = $3 and kind = 'ci'
+             order by created_at limit 1",
+            &[Some(&tenant), Some(&repo.name), Some(commit)],
+        )
+        .map_err(text)?;
+    let found = |rows: &melt_pg::Rows| {
+        let agent = rows.rows.first()?.first()?.as_deref()?;
+        Uuid::parse_str(agent.strip_prefix("agent:").unwrap_or(agent)).ok()
+    };
+    if let Some(agent) = found(&tested) {
+        return Ok(agent);
+    }
+    let pushed = json!([{ "ref": trunk_ref, "new": commit }]).to_string();
+    let git = format!("{}.git", repo.name);
+    let pushes = c
+        .query(
+            "select actor_id from audit_log
+             where action = 'git.push' and resource_type = 'git_repository' and actor_kind = 'agent'
+               and detail->>'tenant' = $1 and split_part(resource_id, '/', 2) in ($2, $3)
+               and detail->>'outcome' = 'succeeded' and detail->'refs' @> $4::jsonb
+             order by id desc limit 1",
+            &[Some(&tenant), Some(&repo.name), Some(&git), Some(&pushed)],
+        )
+        .map_err(text)?;
+    found(&pushes).ok_or_else(|| {
+        format!("forge_trunk_commit_names_no_agent: no agent tested or pushed {commit}")
+    })
 }

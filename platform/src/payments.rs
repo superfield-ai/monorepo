@@ -513,8 +513,7 @@ pub fn billing_link(c: &mut Connection, tenant_id: &str) -> Result<String> {
 
 /// Decide whether a billable request may run, without holding anything: the balance plus the advance headroom,
 /// less what admitted work still holds, must be above zero. Work that will run calls [`reserve`] instead.
-// No edge caller is left: only the tests call this.
-#[cfg_attr(not(test), allow(dead_code))]
+// No edge caller is left: the forge's build store asks it before it prepares a build (`forge_store.rs`).
 pub fn admit(
     c: &mut Connection,
     origin: &str,
