@@ -3,8 +3,10 @@
 #[path = "support/pushed.rs"]
 mod pushed;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use pushed::{git, try_git, Pushed, MAIN};
-use sharp::cargo_check::HostCheck;
+use sharp::cargo_check::{CheckFuture, CheckRequest, CheckRunner, HostCheck};
 use sharp::forge::{
     self, Answer, CandidateMember, CandidateReport, CandidateRequest, ForgeError, ForgeUnsupported,
     MemberOutcome, OpenTerm,
@@ -117,58 +119,104 @@ fn an_answer_outlives_its_branch_and_a_prune() {
     assert_eq!(p.show(&r.candidate_oid.unwrap(), "a.txt"), both);
 }
 
+fn record(p: &Pushed, term: &OpenTerm) -> serde_json::Value {
+    let key = projection_git::term_key(&p.repo(), &term.term).unwrap();
+    let notes = projection_git::RESOLUTION_NOTES;
+    let text = git(&p.bare(), &["notes", "--ref", notes, "show", &key.to_hex()]);
+    serde_json::from_str(&text).unwrap()
+}
+
 #[test]
-fn the_first_answer_stands_and_names_who_gave_it() {
+fn a_later_answer_supersedes_the_earlier_one_and_names_it() {
     let p = conflicted();
     let term = question(&compose(&p, &["feat"]), 0);
     let first = TEXT.replace("one", "FIRST");
+    let old = forge::answer(&p.bare(), &said(&term, &first)).unwrap();
+    let before = record(&p, &term);
+    assert_eq!(before["answered_by"], "agent-7");
+    let landed = compose(&p, &["feat"]).candidate_oid.unwrap();
+    // The same answer again is no new record.
     forge::answer(&p.bare(), &said(&term, &first)).unwrap();
-    forge::answer(&p.bare(), &said(&term, &first)).unwrap();
-    let e = forge::answer(&p.bare(), &said(&term, "second\n")).unwrap_err();
-    let already = ForgeUnsupported::AlreadyAnswered {
-        term: term.term.clone(),
-    };
-    assert_eq!(e, ForgeError::Unsupported(already));
-    let c = compose(&p, &["feat"]).candidate_oid.unwrap();
-    assert_eq!(p.show(&c, "a.txt"), first);
+    assert_eq!(record(&p, &term), before);
 
-    let repo = p.repo();
-    let key = projection_git::term_key(&repo, &term.term).unwrap();
-    let memo = git(
-        &p.bare(),
-        &[
-            "notes",
-            "--ref",
-            projection_git::RESOLUTION_NOTES,
-            "show",
-            &key.to_hex(),
-        ],
+    let second = TEXT.replace("one", "SECOND");
+    forge::answer(&p.bare(), &said(&term, &second)).unwrap();
+    let c = compose(&p, &["feat"]).candidate_oid.unwrap();
+    assert_eq!(p.show(&c, "a.txt"), second);
+    assert_eq!(p.show(&landed, "a.txt"), first);
+    // The new record names the old one, and both survive git's housekeeping.
+    let after = record(&p, &term);
+    assert_eq!(after["supersedes"]["blob"], old.as_str());
+    git(&p.bare(), &["gc", "-q", "--prune=now"]);
+    let named = after["supersedes"]["record"].as_str().unwrap();
+    let text = git(&p.bare(), &["cat-file", "blob", named]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+        before
     );
-    assert!(memo.contains("agent-7"), "{memo}");
+    assert_eq!(git(&p.bare(), &["cat-file", "blob", &old]), first.trim());
 }
 
-/// Two agents answer at once. One answer stands, whoever wins, and the loser is told.
+/// A landing after a new answer uses the new text, and the gate runs on it though both tips are the same.
 #[test]
-fn of_two_answers_at_once_one_stands() {
+fn a_landing_after_a_new_answer_runs_the_gate_again() {
+    use sharp::land;
+    let p = conflicted();
+    p.advance_main(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\n[lib]\npath = \"l.rs\"\n",
+        ),
+        ("l.rs", ""),
+    ]);
+    let term = question(&compose(&p, &["feat"]), 0);
+    let options = land::Options {
+        dry_run: true,
+        no_push: true,
+    };
+    let runs = Counted::default();
+    for (i, text) in ["FIRST", "SECOND"].into_iter().enumerate() {
+        forge::answer(&p.bare(), &said(&term, &TEXT.replace("one", text))).unwrap();
+        let out = land::land_with(&p.repo(), "feat", "main", &options, &runs).unwrap();
+        assert_eq!(runs.0.load(Ordering::SeqCst), i + 1, "{out}");
+        let tree = out["tree"].as_str().unwrap();
+        assert!(p.show(tree, "a.txt").starts_with(text));
+    }
+}
+
+/// The host runner, counting the gates it runs.
+#[derive(Debug, Default)]
+struct Counted(AtomicUsize);
+
+impl CheckRunner for Counted {
+    fn run<'a>(&'a self, req: &'a CheckRequest) -> CheckFuture<'a> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        HostCheck.run(req)
+    }
+}
+
+/// Two agents answer at once. Neither is lost: one record supersedes the other.
+#[test]
+fn of_two_answers_at_once_one_supersedes_the_other() {
     let p = conflicted();
     let term = question(&compose(&p, &["feat"]), 0);
-    let texts = ["left\n", "right\n"];
     let start = std::sync::Barrier::new(2);
-    let results: Vec<_> = std::thread::scope(|s| {
-        let run = |text: &'static str| {
+    let blobs: Vec<String> = std::thread::scope(|s| {
+        let all = ["left\n", "right\n"].map(|text| {
             let (bare, answer, start) = (p.bare(), said(&term, text), &start);
-            move || {
+            s.spawn(move || {
                 start.wait();
-                forge::answer(&bare, &answer)
-            }
-        };
-        let all = texts.map(|t| s.spawn(run(t)));
+                forge::answer(&bare, &answer).unwrap()
+            })
+        });
         all.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    let won: Vec<usize> = (0..2).filter(|i| results[*i].is_ok()).collect();
-    assert_eq!(won.len(), 1, "{results:?}");
-    let c = compose(&p, &["feat"]).candidate_oid.unwrap();
-    assert_eq!(p.show(&c, "a.txt"), texts[won[0]]);
+    let stands = record(&p, &term);
+    let named = [&stands["blob"], &stands["supersedes"]["blob"]];
+    assert!(
+        blobs.iter().all(|b| named.contains(&&serde_json::json!(b))),
+        "{stands}"
+    );
 }
 
 #[test]

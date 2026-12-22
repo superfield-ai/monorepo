@@ -635,15 +635,23 @@ const GATE_LOOKBACK_OPS: usize = 256;
 /// operation log names for `projection_ref`. The ref itself goes when trunk
 /// moves (§6), but the note stays on the commit, so a dry run or a landing
 /// another process overtook still spares the gate on a disjoint trunk delta.
+/// The tree the gate ran on comes with it, for [`same_but_for_trunk`].
 fn remembered_gate(
     repo: &Repo,
     projection_ref: &str,
     branch_tip: ObjectId,
-) -> Result<Option<ObjectId>, SharpError> {
-    let gate_of = |commit: ObjectId| -> Result<Option<ObjectId>, SharpError> {
-        Ok(projection_git::load_note(repo, commit)?
+) -> Result<Option<Gated>, SharpError> {
+    let gate_of = |commit: ObjectId| -> Result<Option<Gated>, SharpError> {
+        let at = projection_git::load_note(repo, commit)?
             .filter(|n| n.branch_tip == branch_tip)
-            .and_then(|n| n.gated_at))
+            .and_then(|n| n.gated_at);
+        Ok(match at {
+            Some(trunk) => Some(Gated {
+                trunk,
+                tree: gitlib::read_commit(repo, commit)?.tree,
+            }),
+            None => None,
+        })
     };
     if let Some(commit) = gitlib::ref_target(repo, projection_ref)? {
         if let Some(g) = gate_of(commit)? {
@@ -659,6 +667,27 @@ fn remembered_gate(
         }
     }
     Ok(None)
+}
+
+/// A gate that passed: the trunk commit it stands for and the tree it ran on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Gated {
+    trunk: ObjectId,
+    tree: ObjectId,
+}
+
+/// Whether `tree` is the gated tree but for paths trunk changed since. A later answer to a term changes the merge
+/// of the same two tips, and no gate ran on that one.
+fn same_but_for_trunk(
+    repo: &Repo,
+    gated: Gated,
+    tree: ObjectId,
+    trunk: ObjectId,
+) -> Result<bool, SharpError> {
+    let delta: BTreeSet<String> = trunk_delta(repo, gated.trunk, trunk)?.into_iter().collect();
+    Ok(changeset::changed_paths(repo, gated.tree, tree)?
+        .iter()
+        .all(|p| delta.contains(p)))
 }
 
 // ── The plain path (§8) ─────────────────────────────────────────────────────
@@ -724,7 +753,7 @@ pub fn land_report(
     let episode = open_episode(repo)?;
 
     // A gate that already ran for this branch tip carries over (§7).
-    let mut gated_at: Option<ObjectId> = match gitlib::ref_target(repo, &branch_ref)? {
+    let mut gated: Option<Gated> = match gitlib::ref_target(repo, &branch_ref)? {
         Some(tip) => remembered_gate(
             repo,
             &projection_git::projection_ref(&target_ref, &branch_ref),
@@ -752,6 +781,10 @@ pub fn land_report(
         let footprint = branch_footprint(repo, branch_tip, target_tip)?;
 
         // 2. the gate, or the incremental skip
+        let gated_at = match gated {
+            Some(g) if same_but_for_trunk(repo, g, p.tree, target_tip)? => Some(g.trunk),
+            _ => None,
+        };
         let report = match regate_decision(repo, gated_at, target_tip, &footprint)? {
             Ok(why) => skipped(p.tree, gated_at.unwrap_or(target_tip), &why),
             Err(overlap) => {
@@ -773,7 +806,10 @@ pub fn land_report(
                 r
             }
         };
-        gated_at = Some(report.gated_at);
+        gated = Some(Gated {
+            trunk: report.gated_at,
+            tree: p.tree,
+        });
         projection_git::set_gated_at(repo, p.commit, report.gated_at)?;
 
         if opts.dry_run {
@@ -1679,11 +1715,26 @@ mod tests {
         gitlib::update_ref_cas(&repo, "refs/heads/feat", feat, None, "t").unwrap();
         let pref = projection_git::projection_ref("main", "feat");
 
-        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), None);
+        assert_eq!(
+            remembered_gate(&repo, &pref, feat)
+                .unwrap()
+                .map(|g| g.trunk),
+            None
+        );
         let p = projection_git::compute(&repo, "feat", "main").unwrap();
-        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), None);
+        assert_eq!(
+            remembered_gate(&repo, &pref, feat)
+                .unwrap()
+                .map(|g| g.trunk),
+            None
+        );
         projection_git::set_gated_at(&repo, p.commit, base).unwrap();
-        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), Some(base));
+        assert_eq!(
+            remembered_gate(&repo, &pref, feat)
+                .unwrap()
+                .map(|g| g.trunk),
+            Some(base)
+        );
 
         // Trunk moved and the projection ref went with it (§6); the note on
         // the projection commit is still found through the operation log.
@@ -1691,7 +1742,12 @@ mod tests {
             projection_git::invalidate(&repo, "main").unwrap(),
             vec![pref.clone()]
         );
-        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), Some(base));
+        assert_eq!(
+            remembered_gate(&repo, &pref, feat)
+                .unwrap()
+                .map(|g| g.trunk),
+            Some(base)
+        );
         // A different branch tip does not inherit it.
         assert_eq!(remembered_gate(&repo, &pref, base).unwrap(), None);
     }

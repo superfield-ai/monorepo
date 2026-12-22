@@ -807,20 +807,19 @@ pub fn notes_set(
     object: ObjectId,
     bytes: &[u8],
 ) -> Result<(), SharpError> {
-    notes_set_unless(repo, notes_ref, object, bytes, |_| Ok(false)).map(|_| ())
+    notes_update(repo, notes_ref, object, |_| Ok(Some(bytes.to_vec()))).map(|_| ())
 }
 
-/// [`notes_set`], except that an existing note `keep` accepts stays: it is returned and nothing is written. The
-/// look and the write are one compare-and-swap, so of two writers one keeps the other's note.
-pub fn notes_set_unless(
+/// [`notes_set`] with the text made from the note that is there: its blob id and its bytes. `None` from `text`
+/// writes nothing. The look and the write are one compare-and-swap, so `text` runs again when another writer
+/// comes between. The note it replaces stays in the history of the notes ref. Returns whether it wrote.
+pub fn notes_update(
     repo: &Repo,
     notes_ref: &str,
     object: ObjectId,
-    bytes: &[u8],
-    keep: impl Fn(&[u8]) -> Result<bool, SharpError>,
-) -> Result<Option<Vec<u8>>, SharpError> {
+    text: impl Fn(Option<(ObjectId, &[u8])>) -> Result<Option<Vec<u8>>, SharpError>,
+) -> Result<bool, SharpError> {
     let name = notes_ref_name(notes_ref);
-    let blob = write_blob(repo, bytes)?;
     let hex = object.to_string();
     let new_path = note_fanout_path(object);
     let mut last_err = None;
@@ -831,17 +830,23 @@ pub fn notes_set_unless(
             None => None,
         };
         let mut deletes = Vec::new();
-        if let Some(t) = base_tree {
-            if let Some((old_path, old)) = note_lookup(repo, t, &hex)? {
-                let old = read_blob(repo, old)?;
-                if keep(&old)? {
-                    return Ok(Some(old));
-                }
+        let there = match base_tree {
+            Some(t) => note_lookup(repo, t, &hex)?,
+            None => None,
+        };
+        let bytes = match there {
+            Some((old_path, old)) => {
                 if old_path != new_path {
                     deletes.push(old_path);
                 }
+                text(Some((old, &read_blob(repo, old)?)))?
             }
-        }
+            None => text(None)?,
+        };
+        let Some(bytes) = bytes else {
+            return Ok(false);
+        };
+        let blob = write_blob(repo, &bytes)?;
         let tree = edit_tree(
             repo,
             base_tree,
@@ -856,7 +861,7 @@ pub fn notes_set_unless(
             &format!("Notes added by 'sharp' for {hex}\n"),
         )?;
         match update_ref_cas(repo, &name, commit, tip, &format!("notes add {hex}")) {
-            Ok(()) => return Ok(None),
+            Ok(()) => return Ok(true),
             Err(e @ SharpError::RefCasFailed { .. }) => last_err = Some(e),
             Err(e) => return Err(e),
         }

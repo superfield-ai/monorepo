@@ -243,49 +243,62 @@ pub fn memo_get(repo: &Repo, term: &str) -> Result<Option<ObjectId>, SharpError>
 
 /// Record `blob` as the resolution of `term`.
 pub fn memo_set(repo: &Repo, term: &str, blob: ObjectId, mode: &str) -> Result<(), SharpError> {
-    let key = term_key(repo, term)?;
     let body = json!({ "term": term, "blob": blob, "mode": mode });
-    gitlib::notes_set(repo, RESOLUTION_NOTES, key, &serde_json::to_vec(&body)?)
+    memo_write(repo, term, blob, body, false)
 }
 
-/// The blob a memo names, when git still has it.
-fn memo_blob(repo: &Repo, term: &str, memo: &[u8]) -> Result<Option<ObjectId>, SharpError> {
-    let v: Value = serde_json::from_slice(memo)?;
-    let hex = v
-        .get("blob")
-        .and_then(Value::as_str)
-        .ok_or_else(|| SharpError::Git(format!("memo for {term} has no blob")))?;
-    let blob = ObjectId::from_hex(hex)?;
-    Ok(gitlib::has_object(repo, blob).then_some(blob))
-}
-
-fn keep_blob(repo: &Repo, blob: ObjectId) -> Result<(), SharpError> {
-    let bytes = gitlib::read_blob(repo, blob)?;
-    gitlib::notes_set_unless(repo, RESOLVED_BLOBS, blob, &bytes, |_| Ok(true)).map(|_| ())
-}
-
-/// Record `blob` as the answer to `term` unless the term has one. Returns the blob that stands: `blob`, or the
-/// earlier answer.
+/// Record `blob` as the answer to `term`, with who gave it. The answer that is there already is not written again.
 pub fn memo_answer(
     repo: &Repo,
     term: &str,
     blob: ObjectId,
     answered_by: &str,
-) -> Result<ObjectId, SharpError> {
-    keep_blob(repo, blob)?;
-    let key = term_key(repo, term)?;
+) -> Result<(), SharpError> {
+    let bytes = gitlib::read_blob(repo, blob)?;
+    gitlib::notes_update(repo, RESOLVED_BLOBS, blob, |there| {
+        Ok(there.is_none().then(|| bytes.clone()))
+    })?;
     let body = json!({ "term": term, "blob": blob, "answered_by": answered_by });
-    let earlier = gitlib::notes_set_unless(
-        repo,
-        RESOLUTION_NOTES,
-        key,
-        &serde_json::to_vec(&body)?,
-        |memo| Ok(memo_blob(repo, term, memo)?.is_some()),
-    )?;
-    match earlier {
-        Some(memo) => Ok(memo_blob(repo, term, &memo)?.unwrap_or(blob)),
-        None => Ok(blob),
+    memo_write(repo, term, blob, body, true)?;
+    drop_projections(repo)
+}
+
+/// Write one resolution record. History only grows (`docs/git-backed-design.md` §2.4): a record with another blob
+/// supersedes the one there and names it, and the older record stays in the history of [`RESOLUTION_NOTES`].
+fn memo_write(
+    repo: &Repo,
+    term: &str,
+    blob: ObjectId,
+    body: Value,
+    once: bool,
+) -> Result<(), SharpError> {
+    let key = term_key(repo, term)?;
+    gitlib::notes_update(repo, RESOLUTION_NOTES, key, |there| {
+        let mut body = body.clone();
+        if let Some((record, bytes)) = there {
+            let old: Value = serde_json::from_slice(bytes)?;
+            if old["blob"] != json!(blob) {
+                body["supersedes"] = json!({ "record": record, "blob": old["blob"] });
+            } else if once {
+                return Ok(None);
+            } else if let Some(earlier) = old.get("supersedes") {
+                body["supersedes"] = earlier.clone();
+            }
+        }
+        Ok(Some(serde_json::to_vec(&body)?))
+    })
+    .map(|_| ())
+}
+
+/// Delete every stored projection. Each is a cache of a merge, and an answer is an input of that merge.
+fn drop_projections(repo: &Repo) -> Result<(), SharpError> {
+    for (name, commit) in gitlib::list_refs(repo, PROJECTION_PREFIX)? {
+        match gitlib::delete_ref_cas(repo, &name, commit) {
+            Ok(()) | Err(SharpError::RefCasFailed { .. }) => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
 /// The conflict note of a projection commit.

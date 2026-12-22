@@ -31,8 +31,6 @@ pub enum ForgeUnsupported {
     PushMayWriteSharpRefs,
     #[error("{0} was here before pushes to sharp's own refs were closed, so nobody can say who wrote it")]
     SharpRefsBeforeGuard(String),
-    #[error("term {term} has another answer already, and the first answer stands")]
-    AlreadyAnswered { term: String },
     #[error("a {0} question is about the whole merged tree: the branch must change, a file's text cannot answer it")]
     NotAnsweredByText(String),
     #[error("equivalence by meaning covers rust only")]
@@ -626,9 +624,10 @@ pub struct Answer {
 /// Keep `answer` for every later merge in this repository that meets the same term. Returns the id of the blob
 /// it stands for. It moves no branch and no trunk ref. Compose again to use it.
 ///
-/// The first answer stands. The same answer again is accepted, and another one is refused
-/// ([`ForgeUnsupported::AlreadyAnswered`]), because tickets may have landed on the first. The consumer decides
-/// who may answer: it hands on only a term that a candidate gave to that ticket.
+/// The newest answer applies to every later candidate. It supersedes the earlier one as a new record that names it
+/// (`docs/git-backed-design.md` §2.4). The earlier record and its text stay, and what landed on it is not touched.
+/// The same answer again writes nothing. The consumer decides who may answer: it hands on only a term that a
+/// candidate gave to that ticket, or that ticket's own earlier [`Answer`] with new content.
 pub fn answer(repo: &Path, answer: &Answer) -> Result<String, ForgeError> {
     require_plain_push_merge(repo)?;
     let repo = open_repo(repo)?;
@@ -663,10 +662,7 @@ pub fn answer(repo: &Path, answer: &Answer) -> Result<String, ForgeError> {
         )));
     }
     let blob = gitlib::write_blob(&repo, &answer.content)?;
-    let stands = projection_git::memo_answer(&repo, &id, blob, answer.answered_by.trim())?;
-    if stands != blob {
-        return Err(ForgeUnsupported::AlreadyAnswered { term: id }.into());
-    }
+    projection_git::memo_answer(&repo, &id, blob, answer.answered_by.trim())?;
     Ok(blob.to_hex())
 }
 
