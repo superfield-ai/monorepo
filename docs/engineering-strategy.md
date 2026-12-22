@@ -583,7 +583,7 @@ How level two chooses (`ci/affected-packages.py`, called by `ci/select-packages.
 - **Flake audits.** A check under an open flake audit reruns. No audit store exists yet, so the seam (`open_flake_audits` in `forge_workflow::evidence_reuse`) is empty until `ci-flake-audit-and-recheck-log` fills it.
 - **Turning shadow on.** The rule takes effect with the ctl release that carries it. An installed forgectl that predates the key refuses the whole `.forgectl.yaml`, so `ci.evidence_reuse` goes on trunk only after that release is on `PATH`. Until then the mode is `off`, and the docs-only rule and full reruns stay in force.
 
-**The forge plan asks for more, and it is not decided.** `docs/prototypes/forge-prototype-plan.md` section 4.6 proposes that the hosted forge gate its customers' merges on a result reused across tickets. None of the owner's decisions of 22 December 2026 turns that on. This section's rule stands until the owner approves a shadow report.
+**The forge plan asks for more, and it is not decided.** `docs/prototypes/forge-prototype-plan.md` section 4.6 proposes that the hosted forge gate its customers' merges on a result reused across tickets. None of the owner's decisions of 22 December 2026 turns that on. This section's rule stands until the owner approves a shadow report. The code for it exists on the prototype branch, compile only, untested, and off. flowd enforces only with an `owner_approval` that its own shadow log bears out. Platform takes the receipt only for a project with `reuse_decided_in`, and never to land.
 
 ### The Blueprint lane
 

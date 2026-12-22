@@ -20,16 +20,19 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
 - [x] **Workflow registration:** register, list and read workflows through ctl (`platform-forge-workflow-registry`)
 - [x] **CI runs:** start runs and list their results (`platform-forge-ci-lists`)
 - [ ] **Green results:** accept flowd's signed receipt, then land the candidate (`platform-forge-serial-queue`)
-  - Left: a protected flowd to sign the receipt. Platform's side is written: it verifies the receipt, asks ctl to admit, then moves trunk.
-  - One run serves both checks when a project has `one_run` and its plan service has `--landing-workflow`. ctl then reads the attempt from flowd and verifies the receipt itself. Without both, ctl asks flowd's v1 ledger and a candidate has to run twice.
+  - Left: a protected flowd to sign the receipt, on a host. Platform's side is written: it verifies the receipt, asks ctl to admit, then moves trunk.
+  - Platform and ctl each take a closed-account receipt from the one key an operator names (`PLATFORM_CI_CLOSED_ACCOUNT_KEY`, `--landing-closed-account-key`), and from none by default.
+  - One run serves both checks when a project has `one_run` and its plan service has `--landing-workflow`. ctl then reads the attempt from flowd and verifies the receipt itself. `attempt_readers` in flowd's policy lets ctl's own session read it. Without both, ctl asks flowd's v1 ledger and a candidate has to run twice.
   - A landing that was cut off between ctl's trunk and the remote's is finished with `queue.finish_landing`, also after the receipt's 24 hours. With `parks_failed_runs` a ticket whose run failed leaves the head of the line.
 - [x] **CI memory:** use the answers of Sharp and flowd about which checks a change affects (`platform-forge-ci-memory`)
-  - One read shows both answers. Every check still runs. Skipping one is the open box under ctl.
+  - One read shows both answers, whether flowd is in `shadow` or `enforce`, and the reuse that answered the head commit's run, if one did.
+  - Platform takes flowd's reuse receipt for a project with `reuse_decided_in`. Such a result bills nothing and lands nothing. Every check still runs today. Turning that on is the open box under ctl.
 - [x] **Build storage:** call the cache's warm and free commands, then show its size (`platform-forge-build-store`)
   - One FastEnv job builds each new trunk commit and fills the store. No ticket's CI job reads the store yet: flowd runs those jobs, and `build_cache::job_mounts` refuses them until FastEnv is at parity. So the bytes each ticket added are answered as not known.
 - [x] **Queue billing:** charge a queue run to its tenant and name the entering agent (`platform-forge-queue-actor-and-billing`)
 - [x] **Storage price:** meter stored bytes (`platform-forge-build-store`)
   - No price is in the source. Until an operator loads one, nothing is metered and nothing fills a store.
+  - When a balance runs out, no new build starts and nothing is deleted. Whether bytes may be deleted, and when, is an open owner question (`platform/docs/billing.md`).
 
 ## FastEnv
 
@@ -50,12 +53,15 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
   - With `--sharp`. A split with another composer than the candidate's is refused. Sharp's gate needs the sandbox launcher that `SHARP_CHECK_SANDBOX` names, and it refuses without one.
 - [x] **Lost tickets:** two `queue-add` commands at once can lose one on an unshared plan, at `ctl/crates/core/src/plan/sidecar.rs:1005` (no feature yet)
 - [ ] **Real skipping of repeat checks** (`flowd-reuse-receipt`). On hold: it needs two weeks of predictions with no miss, then the owner's approval
-  - Left: the enforcing mode and its receipt. Both refuse by name.
+  - Written, and off: flowd's `mode: enforce`, its receipt, ctl's adapter that asks for it, and Platform's verifier for it.
+  - Left: the two weeks of predictions, the owner's approval in flowd's policy, and a `protected` flowd. A closed-account flowd signs no reuse.
+  - Left: a program that writes the list of open flake audits for flowd. Without the list the checks run.
+  - Left: a receipt for a gate that reuses some of its checks and runs the others. Today it is the whole gate or nothing.
 
 ## Melt
 
 - [ ] **The link from flow command steps to forge jobs** (`melt-flow-command-step-run-port`)
-  - Left: a host that installs it. The link is `melt/crates/melt-flow-jobs`. No program in this repository runs a flow with it, so a `run` step is still refused. Its job names now have the form FastEnv's operator socket admits.
+  - Left: a Melt app that installs it. Deduced from "Orphan code decisions" in `docs/engineering-strategy.md`: melt-flow is for the Melt apps that Platform hosts, and not for Platform or ctl. The link is `melt/crates/melt-flow-jobs`. No program in this repository runs a flow with it, so a `run` step is still refused. Its job names now have the form FastEnv's operator socket admits.
 
 ## Sharp
 
@@ -64,6 +70,12 @@ Nothing remains to build for the prototype.
 ## Setup and documents
 
 - [ ] **A protected flowd with no second user id.** Nothing can land through Platform without a protected flowd. Today's protected install asks for a system user of its own. The owner refused a second user id on 25 November 2026 and asked to refactor whatever needs one. The owner never asked for a separate CI machine: that was an agent's reading of the refusal (`flowd-protected-install-on-hosted-platform`)
-  - Left: all of it. No code was written.
+  - Written: flowd runs as the one closed account a product already has, checks the host by name before it starts and before each signature, and signs `protected-closed-account` (`ctl/docs/technical/daemon.md` section 9.5). The installer has `--profile closed-account`. Its script was never run or parsed.
+  - Left: the owner's answer. Does a closed account meet the decision of 25 November 2026?
+  - Left: a host that qualifies. It needs systemd 253 or newer, and no agent or person at the account's uid. None does today.
+  - Left: the same for FastEnv jobs. The profile covers Docker jobs only, and the forge's CI belongs on FastEnv.
+- [ ] **Lifting the protection of a ref** (no feature yet)
+  - Deduced: the tenant's owner, by proof of the recovery key, now that a browser commands nothing (`platform/docs/architecture.md`, "Protected refs"). The owner has not confirmed it.
+  - Left: all of the code. Nothing lifts a protection today, and trunk's is never lifted.
 - [x] **The forge decisions in the main documents** (`platform-forge-strategy-record`, and section 7 of the plan)
   - What the owner did not decide is marked there as deduced or as open.

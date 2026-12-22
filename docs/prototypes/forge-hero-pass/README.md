@@ -9,6 +9,7 @@ This is a compile-only architecture proposal for [the forge prototype plan](../f
 - Those feature ids exist in the plan document only. None is filed in the plan store, except `flowd-protected-install-on-hosted-platform`.
 - The live plan was only read. The pass edited no canonical document. Built after it, the edits of the plan's section 7 were made.
 - **Built further on 22 December 2026.** Platform, ctl and FastEnv with Melt were each finished on a branch of their own, then merged here and joined. [The build checklist](../forge-build-checklist.md) says what is ticked and what is left. The sections on the three phases below describe the pass as it was.
+- **Joined again the same day.** A flowd with no second user id and a set of loose ends were merged. Platform's receipt check, ctl's admission and CI memory were then connected to them. Each part is off until an operator configures it.
 - The Platform executable declared none of this in the pass. Built after it: `platform/src/forge_routes.rs` and `platform/src/forge_worker.rs` serve the library's forge when `PLATFORM_FORGE_CONFIG` is set. The variable is unset by default. No table was added. Built later still: the existing `pre-receive` hook asks the trunk rule for a repository the configuration names, workflows are registered through ctl, and a landing waits on a verified receipt. Last, three joins no single product could make, each off until it is configured: `forgectl-hosted-plan --remote` reads pushed branches and publishes candidates, `runs_queue` composes and tests the head of a line (`platform/src/forge_queue.rs`), and `build_store.jobs` builds each trunk commit in a FastEnv job (`platform/src/forge/trunk_build.rs`).
 
 ## Shape
@@ -69,14 +70,14 @@ The walk reaches FastEnv through Melt. It does not reach ctl in code, or `melt_f
 These cannot be had today, so what needs them does not run:
 
 - `ci::ProtectedGreen`. `MergeEngine::land`, `MergeQueue::admit` and `RefMover::QueueLanding` need it. Only `ProtectedGreen::prove` makes one, from a protected flowd's receipt, and no host has a protected flowd.
-- `ci_memory::ProtectedReuse` in Platform. It has no value.
+- `ci_memory::ProtectedReuse`. Only `ProtectedReuse::prove` makes one, from a reuse receipt. flowd signs none without the owner's approval, and none exists.
 
 These refuse on every call:
 
 - **Sharp:** `require_load_test`.
 - **FastEnv:** `require_ci_parity`, `step_reads`, and three of the ten gaps with Docker CI. `require_reflink` refuses every probe answer but yes.
 - **Melt:** `forge_jobs::plan`, `forge_jobs::complete_step_reads`, and `ForgeJobs::plan` for a job that must count as Docker CI.
-- **ctl:** `QueuePolicy::Batched` and flowd's `RequestReuse`.
+- **ctl:** `QueuePolicy::Batched`. flowd's `RequestReuse` refuses until a `check_reuse` entry holds the owner's approval.
 - **Platform:** every `Unbuilt` method, `job_mounts`, `pages::generated`, `tickets.apply_template`, `require_queue_run_billing` for an entry that names no agent, `require_storage_price` with no price loaded, and `require_project_reader` for a browser with no grant.
 
 Known limits of the code that does work:
@@ -97,7 +98,11 @@ Known limits of the code that does work:
 
 **ctl's trunk and the remote's trunk are two refs.** ctl composes and lands in its own checkout. A landing also needs the candidate on the Superfield remote. `forgectl-hosted-plan --remote` now fetches the pushed branches and pushes each candidate there, and it refuses to compose while the two trunks differ. A landing still moves two refs, one after the other. When the second move fails, trunk has moved in the plan only. The agent's repeated `queue.land` repairs that while the receipt is fresh. `queue.finish_landing`, added later the same day, repairs it at any time, and only for a landing Platform recorded and ctl confirms.
 
-**One candidate may run twice.** ctl admits a candidate on a pass in flowd's v1 ledger. Platform lands it on a v2 receipt. Since then ctl can read that same v2 attempt from flowd and verify its receipt, so one run is enough. It is opt-in on both sides (`one_run` and `--landing-workflow`). ctl's gate policy for `merge-feature` still needs the v1 socket.
+**One candidate may run twice.** ctl admits a candidate on a pass in flowd's v1 ledger. Platform lands it on a v2 receipt. Since then ctl can read that same v2 attempt from flowd and verify its receipt, so one run is enough. It is opt-in on both sides (`one_run` and `--landing-workflow`). ctl's gate policy for `merge-feature` still needs the v1 socket. ctl's session needs `attempt_readers` in flowd's policy, or the credential of the session that runs the attempts.
+
+**A failed run is not run again on the same commit.** Platform's idempotency key for a queue run is the candidate and the workflow. An agent that leaves the line and enters again with the same commit, on the same trunk, gets the same candidate and the same failed request. A new commit, or a trunk that moved, makes a new candidate. ctl's refusal text says so.
+
+**A reused result had to be kept from landing.** Platform's receipt check and ctl's admission would disagree about it: ctl wants a real attempt of the candidate, and a reuse has none. So `ProtectedGreen::prove` refuses a reuse by name, and the queue's own run never asks for one. This is deduced.
 
 **The store recorded no commit and no ticket.** Fixed in part after the pass: `forge-rustc-cache` records which commits use an entry, and Platform keeps a record of each build it opens. No build carries a ticket yet, so `GET /v1/cache` answers `null` for the bytes of each ticket, with a named reason.
 
@@ -111,16 +116,16 @@ Known limits of the code that does work:
 
 ## Blockers, by owner
 
-| Blocker                                                                                                                                                         | Owner         |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| Nothing of the forge is tested, in any product                                                                                                                  | each          |
-| No protected flowd exists, and today's install needs a second user id, which the owner refused (`flowd-protected-install-on-hosted-platform`). So nothing lands | ctl, owner    |
-| flowd shows an attempt only to the session that began it, so ctl needs that session's credential                                                                | ctl, Platform |
-| The batched policy and the enforced reuse of a check refuse. The reuse waits on two weeks of predictions and the owner's approval                               | ctl, owner    |
-| No recorded run proves the CI profile, no reflink was observed inside a job, and no step read record of a real job can be complete                              | FastEnv       |
-| No program runs a Melt flow with forge jobs. melt-flow has no consumer the owner named (`melt/crates/melt-flow/Cargo.toml`)                                     | Melt, owner   |
-| No price for stored bytes or for a build of trunk is loaded. What happens to a store when its tenant's balance runs out is open                                 | owner         |
-| Who may lift the protection of a ref is open, since a browser commands nothing (`platform/docs/architecture.md`)                                                | owner         |
+| Blocker                                                                                                                                                                                                                                                                  | Owner           |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------- |
+| Nothing of the forge is tested, in any product                                                                                                                                                                                                                           | each            |
+| No protected flowd is installed (`flowd-protected-install-on-hosted-platform`), so nothing lands. The closed-account profile needs no second user id. Whether it meets the owner's decision of 25 November 2026 is open. No host qualifies, and it covers no FastEnv job | ctl, owner      |
+| A protected landing needs matching settings in three places: Platform's two key settings and `one_run`, ctl's landing flags, and flowd's `attempt_readers`. No runbook lists them                                                                                        | ctl, Platform   |
+| The batched policy refuses. The enforced reuse of a check is written and off: it waits on two weeks of predictions, the owner's approval and a protected flowd                                                                                                           | ctl, owner      |
+| No recorded run proves the CI profile, no reflink was observed inside a job, and no step read record of a real job can be complete                                                                                                                                       | FastEnv         |
+| No Melt app that Platform hosts runs a flow with forge jobs. That such apps are melt-flow's consumers is deduced (`docs/engineering-strategy.md`, "Orphan code decisions")                                                                                               | Melt            |
+| No price for stored bytes or for a build of trunk is loaded. Whether a store's bytes may be deleted when its tenant's balance runs out is open. Until then nothing is deleted for it, and the debt has no bound (`platform/docs/billing.md`)                             | owner           |
+| Lifting the protection of a ref: the tenant's owner by proof of the recovery key. This is deduced and not confirmed, and nothing is built (`platform/docs/architecture.md`)                                                                                              | owner, Platform |
 
 ## Retained versus throwaway
 
@@ -172,5 +177,16 @@ cargo check --offline -j 5 -p superfield-platform --features defeat-hooks --bins
 ```
 
 Both finished with exit code 0 and no warning. No test ran, so nothing shows that the tests of these packages still pass.
+
+After flowd's closed-account profile and the loose ends were merged and joined, these ran on the final code:
+
+```sh
+cargo check --offline -j 5 --all-targets -p superfield-platform -p forgectl -p forge-hosted-plan -p forge-flowd -p workctl \
+  -p sharp -p fastenv -p melt-runtime -p melt-flow -p melt-flow-jobs -p melt-ui
+cargo check --offline -j 5 -p superfield-platform --features defeat-hooks --bins
+python3 scripts/check-product-deps.py
+```
+
+All three finished with exit code 0, and the compiles gave no warning. The new database statements of schema version 38 never ran against a database.
 
 Compilation shows only that the checked targets type-check together. It does not show correct behavior, security or unchanged behavior.
