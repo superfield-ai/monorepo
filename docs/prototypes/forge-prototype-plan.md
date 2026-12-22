@@ -86,7 +86,7 @@ Sharp is agent version control on Git's own formats (`crates/sharp/README.md`). 
 
 - **Exists.** `POST /v1/ci/runs` pins a commit and a workflow digest. A run turns green only on a protected flowd receipt. An agent stops a run with `POST /v1/requests/:id/cancel`, which needs an agent session. The flowd adapter speaks HTTP to Platform, so Platform links no ctl crate.
 - **Gap: two digests.** The `workflow_digest` a run pins is the digest of flowd's manifest. A manifest holds its commit, so that digest is new for every commit. A registered workflow's version is named by the digest of its flow file (4.2). No call resolves the manifest digest of a commit from a registered workflow. `flowd-workflow-registration-by-call` needs one.
-- **Not proven.** No deployed Platform runs customer CI. Every receipt so far is a developer profile, which Platform refuses. The protected install waits on a host with a dedicated flowd user.
+- **Not proven.** No deployed Platform runs customer CI. Every receipt so far is a developer profile, which Platform refuses. The protected install asks for a second user id, which the owner refused on 25 November 2026. It has to be refactored to need none.
 - **Adds.** An API and a page that list a project's registered workflows. An API and a page that list runs and their results. `platform/docs/ui-scheme.md` already proposes `GET /v1/ci/runs`, unbuilt.
 - **What starts a run.** Two callers only. An agent files a run for a commit. The queue files a run for a batch. A push alone starts nothing (PRD, "Service independence").
 - **Gap: a run with no agent behind it.** Every request today comes from an agent session, and each usage row names the agent that caused it. The only acts without a session are worker acts such as `system:deploy-executor`, which are not requests.
@@ -367,7 +367,7 @@ By decision 11 these are not reasons to cut scope. Each names the component work
 - **Sharp carries the plan and is the least proven part.** Its merge verbs have no consumer, and sit behind a flag. Its gate proves compilation only. It has no batch, no server and no load test.
 - **CI memory conflicts with the receipt rules** that make a green trustworthy. Its measured payoff in this repository is small.
 - **CI on FastEnv has no parity proof.** Canon rates a FastEnv CI backend as a second unproven runtime on the critical path.
-- **The protected install needs a host with a dedicated flowd user.** No such host is chosen. The owner has said no second user id is planned on the development host.
+- **Today's protected install needs a system user of its own.** The owner refused a second user id on 25 November 2026 and asked to refactor whatever needs one. A separate CI machine is not an owner requirement. The refactor must still keep the receipt key out of reach of the code and the agents that flowd judges.
 - **forgectl has no way in for a hosted service.**
 - **A host needs the fastenv host grant**, or FastEnv refuses by name.
 - **The build cache saving depends on the host filesystem.**

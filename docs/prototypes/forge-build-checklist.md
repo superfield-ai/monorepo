@@ -45,5 +45,5 @@ Nothing remains to build for the prototype.
 
 ## Setup and documents
 
-- [ ] **A protected flowd** on a dedicated CI host. Nothing can land through Platform without it (`flowd-protected-install-on-hosted-platform`)
+- [ ] **A protected flowd with no second user id.** Nothing can land through Platform without a protected flowd. Today's protected install asks for a system user of its own. The owner refused a second user id on 25 November 2026 and asked to refactor whatever needs one. The owner never asked for a separate CI machine: that was an agent's reading of the refusal (`flowd-protected-install-on-hosted-platform`)
 - [ ] **The forge decisions in the main documents** (`platform-forge-strategy-record`, and section 7 of the plan)
