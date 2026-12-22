@@ -38,6 +38,11 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   `set-criterion-evidence`. They run the checklist commands of `forgectl`. The
   hosted call needs evidence and the revision it read. `read-ticket` lists the
   criteria. Untested.
+- `forgectl-hosted-plan` takes a withdrawal request
+  (`ctl-hosted-plan-adapter`): `request-withdrawal` takes the ticket out of the
+  queue, gives up its claim and notes the reason on its handoff. The ticket
+  stays open, and `list-tickets` shows the request. Only the owner drops work,
+  with `force-close --wontfix`. Untested.
 
 ## 0.25.0
 

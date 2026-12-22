@@ -14,10 +14,10 @@ use forge_core::config::{Config, Overrides};
 use forge_core::exit::EXIT_CAPABILITY;
 use forge_core::hosted_plan::{
     self, HostedPlanCall, HostedPlanError, HostedPlanReply, HostedPlanRequest, HostedState,
-    HostedTicket, TicketFields,
+    HostedTicket, HostedWithdrawal, TicketFields,
 };
 use forge_core::plan::{find_noted_commit, CommitNote, SaveOutcome};
-use forge_core::{Database, FeatureKind, FeatureStatus};
+use forge_core::{claim_state, ClaimState, Database, FeatureKind, FeatureStatus};
 use forge_workflow::hosted_queue::{self as queue, CandidateComposer, PlainGit};
 use forgectl::{now_secs, Commands};
 
@@ -256,6 +256,16 @@ fn apply(
                 member: member.clone(),
             })
         }
+        HostedPlanCall::RequestWithdrawal {
+            ticket,
+            revision,
+            reason,
+            member,
+        } => {
+            at_revision(db, ticket, revision)?;
+            request_withdrawal(db, ticket, reason, member)?;
+            answered(db, "request-withdrawal", ticket, member)
+        }
         HostedPlanCall::CompleteCriterion {
             ticket,
             revision,
@@ -316,6 +326,78 @@ fn apply(
     }
 }
 
+/// Take `id` out of the line, give up its claim and note the request on its handoff. The status is left to
+/// forgectl's own derivation: a ticket that was in progress by its claim alone reads as specced again.
+///
+/// Only the ticket's own agent may: another agent's live claim or place in the line is refused.
+fn request_withdrawal(
+    db: &mut Database,
+    id: &str,
+    reason: &str,
+    member: &str,
+) -> Result<(), HostedPlanError> {
+    let now = now_secs();
+    let feature = &db.features[id];
+    let holder = feature.claimed_by.clone();
+    if let ClaimState::Held { by, .. } = claim_state(feature, now) {
+        // An agent may have claimed the ticket with `forgectl claim`, under its plain name.
+        if by != caller(member) && by != member {
+            return Err(HostedPlanError::refused(
+                "claim_held_by_other",
+                format!("{by} holds the claim on {id}"),
+            ));
+        }
+    }
+    let waiting = db
+        .queue_entry(id)
+        .map(|entry| entry.entered_by.clone())
+        .or_else(|| db.parked.get(id).map(|parked| parked.entered_by.clone()));
+    if let Some(entered_by) = &waiting {
+        hosted_plan::require_shared_records(db)?;
+        if let Some(other) = entered_by.as_ref().filter(|by| *by != member) {
+            return Err(HostedPlanError::refused(
+                "entered_by_other",
+                format!("{other} entered {id} in the queue"),
+            ));
+        }
+    }
+    let request = HostedWithdrawal {
+        member: member.to_string(),
+        reason: reason.to_string(),
+        requested_at: now,
+    };
+    let handoff = hosted_plan::with_withdrawal(&db.features[id].agent_handoff, &request)?;
+    let id_of = || id.to_string();
+    run(db, Commands::SetHandoff { id: id_of(), handoff }, member)?;
+    if let Some(holder) = holder {
+        // As the holder, which was just checked, so no `--force` is needed.
+        run_as(
+            db,
+            Commands::ReleaseClaim {
+                id: id_of(),
+                force: false,
+            },
+            &holder,
+        )?;
+    }
+    if waiting.is_some() {
+        let dir = std::env::current_dir().map_err(|e| HostedPlanError::Failed(e.to_string()))?;
+        queue::leave(db, id, &dir)?;
+    }
+    Ok(())
+}
+
+/// Refuse a handoff that writes a withdrawal request by hand: `request-withdrawal` alone records who asked.
+fn no_forged_withdrawal(before: &str, handoff: Option<&String>) -> Result<(), HostedPlanError> {
+    let written = handoff.and_then(|text| hosted_plan::withdrawal_of(text));
+    if written.is_some() && written != hosted_plan::withdrawal_of(before) {
+        return Err(HostedPlanError::Invalid(
+            "the field handoff holds a withdrawal request; use request-withdrawal".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Who a forgectl command run for `member` is recorded as.
 fn caller(member: &str) -> String {
     format!("hosted:{member}")
@@ -323,7 +405,12 @@ fn caller(member: &str) -> String {
 
 /// Run one forgectl command on `db`, in memory. The command's own words go to this program's log.
 fn run(db: &mut Database, command: Commands, member: &str) -> Result<(), HostedPlanError> {
-    let outcome = forgectl::execute_command(db, command, Some(&caller(member)), now_secs());
+    run_as(db, command, &caller(member))
+}
+
+/// [`run`] under a caller name taken as it is.
+fn run_as(db: &mut Database, command: Commands, name: &str) -> Result<(), HostedPlanError> {
+    let outcome = forgectl::execute_command(db, command, Some(name), now_secs());
     if outcome.succeeded() {
         return Ok(());
     }
@@ -403,6 +490,7 @@ fn open_ticket(
     fields: TicketFields,
     member: &str,
 ) -> Result<(), HostedPlanError> {
+    no_forged_withdrawal("", fields.handoff.as_ref())?;
     if db.features.contains_key(id) {
         return Err(HostedPlanError::refused(
             "ticket_exists",
@@ -443,6 +531,7 @@ fn edit_ticket(
     fields: TicketFields,
     member: &str,
 ) -> Result<(), HostedPlanError> {
+    no_forged_withdrawal(&db.features[ticket].agent_handoff, fields.handoff.as_ref())?;
     let id = || ticket.to_string();
     let commands = [
         fields
@@ -483,7 +572,7 @@ fn close_ticket(db: &mut Database, id: &str, member: &str) -> Result<(), HostedP
         return Err(HostedPlanError::Forbidden {
             code: "close_needs_owner",
             detail: format!(
-                "branch {branch} has no tip on {trunk}, so closing {id} would drop its work: that is wontfix, which only the owner runs"
+                "branch {branch} has no tip on {trunk}, so closing {id} would drop its work: that is wontfix, which only the owner runs; request-withdrawal asks for it"
             ),
         });
     }
@@ -533,6 +622,16 @@ fn queue_call(
             branch_sha,
             entered_by,
         } => {
+            let (_, shown) = hosted_plan::find(db, ticket)?;
+            if let Some(request) = shown.withdrawal {
+                return Err(HostedPlanError::refused(
+                    "withdrawal_requested",
+                    format!(
+                        "{} asked the owner to drop {ticket}; take that line out of its handoff first",
+                        request.member
+                    ),
+                ));
+            }
             let position = queue::enter(db, ticket, branch_sha, entered_by, now)?;
             let reply = HostedPlanReply::QueuePosition { position };
             Ok(done("queue-enter", ticket, entered_by, reply))

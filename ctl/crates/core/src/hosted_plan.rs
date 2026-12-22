@@ -176,7 +176,8 @@ impl From<HostedPlanUnsupported> for HostedPlanError {
 //           Who asked is a name the service authenticated: this store records it and never checks it.
 // Status: implemented, compile only, untested. `forgectl-hosted-plan` serves it (`crates/hosted-plan`), and nothing
 //         starts that program. A ticket's `close` is `force-close --merged` only. A criterion is ticked by
-//         `complete-checklist-item`, with evidence.
+//         `complete-checklist-item`, with evidence. An agent cannot drop a ticket: it records a withdrawal request
+//         in the handoff, and the owner runs `--wontfix`.
 /// The six states a feature moves through. Most are derived, not set by hand (`ctl/docs/prd.md`, P1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -271,6 +272,13 @@ pub enum HostedPlanCall {
         evidence: String,
         member: String,
     },
+    /// Ask the owner to drop the ticket. The ticket leaves the line and gives up its claim, and nothing closes.
+    RequestWithdrawal {
+        ticket: String,
+        revision: String,
+        reason: String,
+        member: String,
+    },
     ReadQueue {},
     QueueEnter {
         ticket: String,
@@ -345,6 +353,55 @@ pub struct HostedTicket {
     /// The ticket's criteria, in the reply to `read-ticket` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Vec<HostedCriterion>>,
+    /// The open request to drop the ticket. A new handoff without its line takes the request back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawal: Option<HostedWithdrawal>,
+}
+
+/// An agent's request that the owner drop a ticket. It drops nothing, and no dependent is satisfied by it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedWithdrawal {
+    pub member: String,
+    pub reason: String,
+    /// Unix seconds.
+    pub requested_at: u64,
+}
+
+/// What the handoff line of a request begins with. The rest of the line is the request as JSON.
+const WITHDRAWAL_LINE: &str = "Withdrawal request: ";
+
+/// The open request in a handoff.
+///
+/// A feature's handoff is where forgectl already keeps notes for whoever takes the feature up next, and every
+/// `forgectl` keeps it as it is. A key of its own would be lost the first time an older one saved the feature.
+pub fn withdrawal_of(handoff: &str) -> Option<HostedWithdrawal> {
+    handoff
+        .lines()
+        .rev()
+        .filter_map(|line| line.strip_prefix(WITHDRAWAL_LINE))
+        .find_map(|json| serde_json::from_str(json).ok())
+}
+
+/// `handoff` with `request` as its one open request.
+pub fn with_withdrawal(
+    handoff: &str,
+    request: &HostedWithdrawal,
+) -> Result<String, HostedPlanError> {
+    let json =
+        serde_json::to_string(request).map_err(|e| HostedPlanError::Failed(e.to_string()))?;
+    let mut kept: Vec<&str> = handoff
+        .lines()
+        .filter(|line| !line.starts_with(WITHDRAWAL_LINE))
+        .collect();
+    while kept.last().is_some_and(|line| line.trim().is_empty()) {
+        kept.pop();
+    }
+    let mut text = kept.join("\n");
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    Ok(text + WITHDRAWAL_LINE + &json)
 }
 
 /// One acceptance criterion. `group` and `item` name it in a write.
@@ -651,6 +708,17 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
             named("item", item)?;
             named("member", member)
         }
+        HostedPlanCall::RequestWithdrawal {
+            ticket,
+            revision,
+            reason,
+            member,
+        } => {
+            id("ticket", ticket)?;
+            named("revision", revision)?;
+            named("reason", reason)?;
+            named("member", member)
+        }
         HostedPlanCall::QueueEnter {
             ticket,
             branch_sha,
@@ -726,6 +794,7 @@ pub fn ticket_of(feature: &Feature) -> Option<HostedTicket> {
         revision: format!("sha256:{}", digest_lines([record.to_string()])),
         fields: None,
         criteria: None,
+        withdrawal: withdrawal_of(&feature.agent_handoff),
     })
 }
 
