@@ -23,7 +23,7 @@ No new behavior in these chapters is proven by this design revision. Existing te
 | Scheduling       | Fence overlapping controllers, count slow/prepared starts, atomically drain with claims racing the drain request                                   |
 | Effects          | Lose completion after a durable effect and retry; prove effect-destination idempotency and stale-writer fencing where promised                     |
 | Provider mapping | Assert only declared spans/capabilities; Docker network behavior cannot pass merely because the collector is reachable                             |
-| Compatibility    | Run the actual testpg, Platform, CI and agent images/protocols before moving each consumer                                                |
+| Compatibility    | Run the actual testpg, Platform, CI and agent images/protocols before moving each consumer                                                         |
 
 The identity test explicitly distinguishes a stolen opaque session handle, which must fail without its bound workload, from a deliberately transferred accepted control connection, which has the bounded capability semantics selected in chapter 9. Tests must not claim nontransferability if the protocol deliberately permits that delegation.
 
