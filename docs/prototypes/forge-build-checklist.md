@@ -25,7 +25,7 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
 - [x] **CI memory:** use the answers of Sharp and flowd about which checks a change affects (`platform-forge-ci-memory`)
   - One read shows both answers. Every check still runs. Skipping one is the open box under ctl.
 - [x] **Build storage:** call the cache's warm and free commands, then show its size (`platform-forge-build-store`)
-  - One FastEnv job builds each new trunk commit and fills the store. No ticket's CI job reads the store yet: flowd runs those jobs, and `build_cache::job_mounts` refuses them until FastEnv is at parity.
+  - One FastEnv job builds each new trunk commit and fills the store. No ticket's CI job reads the store yet: flowd runs those jobs, and `build_cache::job_mounts` refuses them until FastEnv is at parity. So the bytes each ticket added are answered as not known.
 - [x] **Queue billing:** charge a queue run to its tenant and name the entering agent (`platform-forge-queue-actor-and-billing`)
 - [x] **Storage price:** meter stored bytes (`platform-forge-build-store`)
   - No price is in the source. Until an operator loads one, nothing is metered and nothing fills a store.
@@ -45,7 +45,7 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
 
 - [x] **Workflow registration over HTTP,** so that Platform can call it (`flowd-workflow-registration-by-call`)
 - [x] **Sharp in the failed-batch split,** which still merges with plain Git (`ctl-failed-batch-split-wired`)
-  - With `--sharp`. A split with another composer than the candidate's is refused.
+  - With `--sharp`. A split with another composer than the candidate's is refused. Sharp's gate needs the sandbox launcher that `SHARP_CHECK_SANDBOX` names, and it refuses without one.
 - [x] **Lost tickets:** two `queue-add` commands at once can lose one on an unshared plan, at `ctl/crates/core/src/plan/sidecar.rs:1005` (no feature yet)
 - [ ] **Real skipping of repeat checks** (`flowd-reuse-receipt`). On hold: it needs two weeks of predictions with no miss, then the owner's approval
   - Left: the enforcing mode and its receipt. Both refuse by name.

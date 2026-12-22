@@ -87,9 +87,9 @@ Known limits of the code that does work:
 
 ## Findings
 
-**The land-gate fix is in the code.** The first pass and the strategy call `sharp-land-gate-policy-from-trunk-and-no-build-scripts` a blocker. It merged on 14 November 2026. `crates/sharp/src/land.rs:203` (`load_trunk_policy`) reads the policy from trunk's tree. The gate runs through the sandbox at `land.rs:303`, and the hooks come from trunk at `land.rs:323`. Build scripts are off in `crates/sharp/src/rust_analyzer_client.rs:153`. This was found by reading, not by running. What still blocks a consumer is the feature flag, which `sharp-forge-verbs-for-library-consumers` owns.
+**The land-gate fix is in the code.** The first pass and the strategy call `sharp-land-gate-policy-from-trunk-and-no-build-scripts` a blocker. It merged on 14 November 2026. `crates/sharp/src/land.rs:203` (`load_trunk_policy`) reads the policy from trunk's tree. The gate runs through the sandbox at `land.rs:303`, and the hooks come from trunk at `land.rs:323`. Build scripts are off in `crates/sharp/src/rust_analyzer_client.rs:153`. This was found by reading, not by running. The feature flag was the last block. `sharp-forge-verbs-for-library-consumers` deleted it after the pass, so nothing hides a verb. Platform links the verbs, and ctl runs `sharp compose-candidate`.
 
-Text outside this pass is now stale on that point: `crates/sharp/README.md`, a comment in `crates/sharp/Cargo.toml`, and the orphan code table of `docs/engineering-strategy.md`.
+`crates/sharp/README.md` and the orphan code table of `docs/engineering-strategy.md` say so too.
 
 **A manifest digest is resolved per commit.** The pass found no call for it. ctl added `resolve-workflow`, and `platform/src/requests.rs` uses it.
 
@@ -99,7 +99,9 @@ Text outside this pass is now stale on that point: `crates/sharp/README.md`, a c
 
 **One candidate may run twice.** ctl admits a candidate on a pass in flowd's v1 ledger. Platform lands it on a v2 receipt. Nothing turns one into the other.
 
-**The store recorded no commit and no ticket.** Fixed after the pass: `forge-rustc-cache` records which commits use an entry, and Platform keeps a record of each build it opens.
+**The store recorded no commit and no ticket.** Fixed in part after the pass: `forge-rustc-cache` records which commits use an entry, and Platform keeps a record of each build it opens. No build carries a ticket yet, so `GET /v1/cache` answers `null` for the bytes of each ticket, with a named reason.
+
+**A review of the joined code found eight faults, and each is fixed, compile only, untested.** FastEnv would have refused the name of every trunk build job. A build whose job never started counted as a build of its commit. Sharp would have refused every composition in ctl's checkout, because nothing had closed pushes to Sharp's own refs there. Any agent could close a ticket by pushing one of trunk's commits under its branch name. The storage meter held a table lock and a connection across a child program. One lock covered every tenant's store. The cache read showed an empty map for a figure nobody had. The Sharp design claimed a gate that is not there by default, and the plan with this file described a deleted flag.
 
 **Sharp's merge equality drops trailing commas.** By reading, `(1,)` and `(1)` compare equal in `ast_equivalence::ast_equal`. The compile gate stands behind it there. The new call does not reuse it.
 
@@ -161,5 +163,14 @@ python3 scripts/check-product-deps.py
 ```
 
 Both compiles finished with exit code 0 and no warning. The boundary reader exits 1 with one line: `ctl/crates/hosted-plan` links `forgectl`, which it takes for product `core`. By reading, the link stays inside ctl. `product_of` names a product's own root directory `core`, because its path has one part. The script was left as it is.
+
+After the review of the joined code was acted on, these ran on the final code:
+
+```sh
+cargo check --offline -j 5 -p sharp -p forge-workflow -p forge-hosted-plan -p forgectl -p workctl -p superfield-platform --all-targets
+cargo check --offline -j 5 -p superfield-platform --features defeat-hooks --bins
+```
+
+Both finished with exit code 0 and no warning. No test ran, so nothing shows that the tests of these packages still pass.
 
 Compilation shows only that the checked targets type-check together. It does not show correct behavior, security or unchanged behavior.

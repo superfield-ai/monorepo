@@ -2,7 +2,7 @@
 
 **Status:** first draft, 22 December 2026. Not canonical yet. It was reviewed against canon the same day: section 12 lists what was read in full. Section 5 lists what each component owes the forge. Section 6 is the feature list. It files nothing in the plan store: the owner promotes features from it. Section 7 lists where this plan and canon disagree. Each of those edits is made by the feature that needs it.
 
-**Hero Pass candidate, 22 December 2026.** Two Hero Passes ran on this draft. The second took its scope from section 6, so each breadcrumb names a feature of that section. The candidate is a compile-only proposal: untested, not deployable, and unreached by the Platform executable. [forge-hero-pass/README.md](forge-hero-pass/README.md) describes it. [forge-hero-pass/coverage.md](forge-hero-pass/coverage.md) maps each feature of section 6 to its file, its symbol and its standing.
+**Hero Pass candidate, 22 December 2026.** Two Hero Passes ran on this draft. The second took its scope from section 6, so each breadcrumb names a feature of that section. The candidate is a compile-only proposal: untested and not deployable. Built further the same day, the Platform executable reaches the forge only when `PLATFORM_FORGE_CONFIG` is set, and it is unset by default. Sections 4 and 5 describe the code as it was before that work, except where a line says otherwise. [forge-hero-pass/README.md](forge-hero-pass/README.md) describes it. [forge-hero-pass/coverage.md](forge-hero-pass/coverage.md) maps each feature of section 6 to its file, its symbol and its standing.
 
 ## 1. Goal
 
@@ -46,7 +46,7 @@ Sharp is agent version control on Git's own formats (`crates/sharp/README.md`). 
 
 | Forge need                                          | Sharp capability                                                                                            | State in canon                                                                                |
 | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Platform reads a pushed repository with no checkout | `read`, `tree`, `log`, `diff`                                                                               | Built. Works on a bare repository. Not in the default build                                   |
+| Platform reads a pushed repository with no checkout | `read`, `tree`, `log`, `diff`                                                                               | Built. Works on a bare repository                                                             |
 | A ticket knows what it writes                       | The write set of a commit made outside Sharp is its tree diff against its first parent (`src/changeset.rs`) | Built, path level. The read set is empty for a plain push                                     |
 | Two tickets collide before work is wasted           | `admit` checks declared paths against every in-flight branch                                                | Built, path level. It answers `unknown` when nothing is declared                              |
 | A ticket knows whether it merges                    | `projection`: the merge over trunk, kept as a commit                                                        | Built. Nothing runs in the background. In a Cargo tree one projection costs one `cargo check` |
@@ -56,7 +56,7 @@ Sharp is agent version control on Git's own formats (`crates/sharp/README.md`). 
 | Two sources are equal by meaning                    | `ast_equal`: Rust only, whitespace and trailing commas                                                      | Built inside the merge ladder. Not a CI capability. Comments still count as a change          |
 | CI knows what a change reaches                      | `symbol-selection`                                                                                          | Shadow mode. Rust only. It needs a working tree, so it cannot run on a bare repository        |
 
-**What "built" means here.** Every verb except `symbol-selection` sits behind a non-default cargo feature. The strategy flags that code and says a land-gate fix (`sharp-land-gate-policy-from-trunk-and-no-build-scripts`) must land before any consumer turns it on. The plan store shows that fix merged on 14 November 2026, and the code holds it (`crates/sharp/src/land.rs`, `load_trunk_policy`). Only the feature flag remains. No script or ctl code calls those verbs today. Platform would be their first consumer.
+**What "built" means here.** Every verb is in the one build. Until 22 December 2026 every verb except `symbol-selection` sat behind a non-default cargo feature. It waited for a land-gate fix (`sharp-land-gate-policy-from-trunk-and-no-build-scripts`), which merged on 14 November 2026 (`crates/sharp/src/land.rs`, `load_trunk_policy`). The flag is deleted. Two consumers call the verbs, both compile only, untested and off by default. Platform links the library (`platform/src/forge/`). ctl runs `sharp compose-candidate` when an operator passes `--sharp`.
 
 **What the gate proves.** The merge gate proves the merged tree compiles. It does not prove behavior. Sharp's own taxonomy says a wrong merge that compiles still passes. The TypeScript path of the semantic merge has no compile gate. A landing does: `land` runs `tsc --noEmit` when the tree has a root `tsconfig.json` and no root `Cargo.toml`. A tree with both gets `cargo check` only. The test corpus is twelve Rust scenarios.
 
@@ -364,7 +364,7 @@ The PRD's service catalog already supports this plan. Its "Source control" row n
 
 By decision 11 these are not reasons to cut scope. Each names the component work that carries the most uncertainty.
 
-- **Sharp carries the plan and is the least proven part.** Its merge verbs have no consumer, and sit behind a flag. Its gate proves compilation only. It has no batch, no server and no load test.
+- **Sharp carries the plan and is the least proven part.** Its merge verbs have two consumers, Platform and `sharp compose-candidate` for ctl, and neither has ever run them. Its gate proves compilation only. It has no server and no load test, and its batch (`compose_candidate`) is untested.
 - **CI memory conflicts with the receipt rules** that make a green trustworthy. Its measured payoff in this repository is small.
 - **CI on FastEnv has no parity proof.** Canon rates a FastEnv CI backend as a second unproven runtime on the critical path.
 - **Today's protected install needs a system user of its own.** The owner refused a second user id on 25 November 2026 and asked to refactor whatever needs one. A separate CI machine is not an owner requirement. The refactor must still keep the receipt key out of reach of the code and the agents that flowd judges.
