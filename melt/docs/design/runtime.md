@@ -270,7 +270,7 @@ The owner decided on 9 October 2026 that melt may link Superfield libraries list
 | `build_base` content store `content/blobs/sha256/<hex>`                           | No OCI manifests, indexes, configs, or registry code exist in fastenv.                                                                                                                                                                                                                              | Wrote an OCI image layout store and a distribution client.                                                         |
 | `deployment::HealthProbe` and `HealthStatus` (`crates/fastenv/src/deployment.rs`) | The shape fits, but it is two small enums in a binary crate. Linking it pulls fastenv's whole tree (clap, chrono, serde_yaml, tracing-subscriber, and more) and would add `core` to melt's allow list, which opens every crate under `crates/`.                                                     | Mirrored the probe kinds (`Tcp`, `Http`) and the four health states, with the same names. `Exec` is not built yet. |
 
-A shared OCI library that fastenv and melt-runtime both link would remove the duplication. That is a fastenv feature, filed in fastenv's plan group, not a melt workaround.
+A shared OCI library that fastenv and melt-runtime both link would remove the duplication. That is a fastenv feature, filed in fastenv's plan group, not a melt workaround. The document types are shared now: both parse the index, the manifest and the configuration with `fastenv::oci_image` (`docs/decisions.md`, 2026-12-17).
 
 ## Crates bought
 
@@ -278,7 +278,6 @@ Each has a line in `docs/deps.md`.
 
 - `seccompiler`: compiles the seccomp filter to BPF. Pure Rust, from rust-vmm. melt writes no BPF.
 - `libc`: the system calls (`clone`, `mount`, `pivot_root`, `setns`, `unshare`, `prctl`, `capset`, `mknod`, `setxattr`). Already bought by `melt-cred` and `melt-worker`. Each call is wrapped once in `sys.rs`.
-- `oci-spec` (image feature only): the OCI image manifest, index, configuration, and descriptor types.
 - `tar` and `flate2`: reading layer archives.
 - `sha2`: digests. A named exception.
 - `ureq` with `rustls`: the registry client. `anomaly`, which melt already links, uses the same crate.

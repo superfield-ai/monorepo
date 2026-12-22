@@ -4,6 +4,17 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-17: fastenv reads OCI image documents itself, and `oci-spec` is dropped
+
+Status: owner decision of 17 December 2026, for feature `fastenv-oci-image-types-replace-oci-spec`. The owner's words: "cut oci-spec". It reverses one choice of the 2026-10-09 entry on melt-runtime's launcher: buying `oci-spec`. The rest of that entry stands as the later entries left it.
+Choice:
+- `fastenv::oci_image` holds plain serde structs for the fields read of the image index, the image manifest and the image configuration, and a checked `Digest` type. `melt-runtime` and fastenv's node registry both parse with them. `serde` and `serde_json` do the parsing and stay imported.
+- The refusals are those of `oci-spec` 0.10.0 for every field that is read, and the digest grammar is the same.
+- Two differences are intended. A wrong type or a repeated key in an optional field that neither crate reads is ignored, where `oci-spec` refused the document. The value is never used. An error message names the architecture `armbe` as written, where `oci-spec` printed `arm64be` by mistake. No host selects either name.
+- `Cargo.lock` keeps `oci-spec` for `libcontainer` and `libcgroups`, which only fastenv's optional `youki` feature builds. That feature is off by default.
+Deciding rule: the buy-versus-build rule of `docs/engineering-strategy.md` section 3 refuses tooling whose main value is macros. For about a dozen fields, `oci-spec` brought builder, getter, enum and const-format macro crates into every build that links `melt-runtime`.
+Alternatives: keep buying `oci-spec` (refused by the owner); a new shared crate (not needed: `melt-runtime` already links fastenv).
+
 ## 2026-12-15: fastenv provides the main isolation between workloads, and separate Unix accounts are an opt-in
 
 Status: owner decision of 15 December 2026, for feature `docs-fastenv-isolation-not-separate-accounts`. It changes direction. The owner's words, relayed by the carbonext session with the owner's approval: "Drop separate accounts permanently from the carbonext design, and ensure we are not actively recommending it in ~/superfield/monorepo in blueprint or in melt. I think this is overzealous. There is a case for a certain amount of user separation, but not on every named service by default. Fastenv should be providing the majority of the isolation benefits, not the Linux OS." The rules are in [design/deploy.md](design/deploy.md), "Isolation between workloads", "The one-account model" and "Separate accounts".

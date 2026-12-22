@@ -128,6 +128,8 @@ pub struct Image {
     pub entrypoint: Vec<String>,
     pub env: Vec<String>,
     pub user: String,
+    /// The paths of the config's `Volumes`. Empty writes no `Volumes`.
+    pub volumes: Vec<String>,
     /// The `org.opencontainers.image.ref.name` written into `index.json`.
     pub tag: Option<String>,
     pub layer_media_type: &'static str,
@@ -140,6 +142,7 @@ impl Image {
             entrypoint: vec![],
             env: vec![],
             user: String::new(),
+            volumes: vec![],
             tag: None,
             layer_media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
         }
@@ -192,7 +195,7 @@ pub fn write_image(layout: &Path, image: &Image) -> Built {
         );
         layer_digests.push(d);
     }
-    let config = json!({
+    let mut config = json!({
         "architecture": host_arch(),
         "os": "linux",
         "config": {
@@ -202,6 +205,14 @@ pub fn write_image(layout: &Path, image: &Image) -> Built {
         },
         "rootfs": {"type": "layers", "diff_ids": diff_ids},
     });
+    if !image.volumes.is_empty() {
+        config["config"]["Volumes"] = image
+            .volumes
+            .iter()
+            .map(|v| (v.clone(), json!({})))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
     let config_bytes = serde_json::to_vec(&config).unwrap();
     let (config_digest, config_size) = put_blob(layout, &config_bytes);
     let manifest = json!({
