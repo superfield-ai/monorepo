@@ -169,16 +169,15 @@ pub fn start(jobs: &NativeJobs, planned: &PlannedForgeJob) -> Result<JobStart, F
         .map_err(|e| ForgeError::failed("forge_job_not_started", e))
 }
 
-// Plan: platform-forge-build-store (forge plan §4.7 items 7 and 9; §4.10 Cache); it waits on
-//       rustc-cache-free-by-reference and rustc-cache-warm-from-landed-candidate
+// Plan: platform-forge-build-store (forge plan §4.7 items 7 and 9; §4.10 Cache)
 // Intent: the API reports store size, hit rate and the bytes each ticket added, an agent sets the budget, and
 //         stored bytes are metered.
-// Approach: the figures are the output of `forge-rustc-cache stats`, run as a program. Freeing is by reference:
-//           Platform supplies the live commits, and the wrapper's store decides. A unit such as `gb-month` would
-//           join `billing.rs`.
-// Status: `StoreStats::parse` and `live_commits` are implemented in the library, untested, not wired.
-//         `BuildStore` and `require_storage_price` refuse: no store exists on a host, and billing has no storage
-//         price. The wrapper records no ticket, so bytes per ticket have no source.
+// Approach: the figures are the output of `forge-rustc-cache stats`, run as a program, and Platform's own build
+//           records (`build_store.rs`). Freeing is by reference: Platform supplies the live commits, and the program
+//           decides. Stored bytes are metered in `gb-month` (`src/billing.rs`), and the operator loads the price.
+// Status: implemented, compile only, untested. `build_store::StoreSettings` is the one real `BuildStore`, and it needs
+//         `build_store` in the forge's configuration. Without it every call gives `unbuilt`. No warm-up has a caller
+//         yet, so every store stays empty.
 /// What the API reports about a tenant's store. A display copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreStats {
@@ -186,7 +185,8 @@ pub struct StoreStats {
     pub bytes: u64,
     pub hits: u64,
     pub misses: u64,
-    /// `None` until a build records which ticket it was for.
+    /// What each ticket's warm-ups added, whether or not the entries are still there. `None` when nothing reads the
+    /// build records.
     pub bytes_added_by_ticket: Option<BTreeMap<String, u64>>,
 }
 
@@ -241,14 +241,40 @@ pub trait BuildStore {
     fn set_budget(&self, by: &Command, bytes: u64) -> Result<(), ForgeError>;
 }
 
-/// Whether stored bytes can be metered. Always refused.
-pub fn require_storage_price() -> Result<(), ForgeError> {
-    Err(Unsupported::new(
-        "forge_storage_price_unbuilt",
-        Component::Platform,
-        "platform-forge-build-store",
-    )
-    .into())
+/// The service and the unit stored bytes are metered in. `gb-month` is the unit `platform/docs/billing.md` names for
+/// storage.
+pub const STORAGE_SERVICE: &str = "build-store";
+pub const STORAGE_UNIT: &str = "gb-month";
+
+/// The price version that prices stored bytes. It holds no amount: only the ledger computes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoragePrice {
+    version: u32,
+}
+
+impl StoragePrice {
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+/// Whether stored bytes can be metered. `in_force` is the price version in force, when it prices stored bytes
+/// (`src/billing.rs` reads it from the catalog). Without one the refusal names the missing price, and no code has a
+/// price of its own.
+pub fn require_storage_price(in_force: Option<u32>) -> Result<StoragePrice, ForgeError> {
+    in_force
+        .map(|version| StoragePrice { version })
+        .ok_or_else(|| {
+            Unsupported::new(
+                "forge_storage_not_priced",
+                Component::Platform,
+                "an operator who loads a price version with `superfield-platform prices load`",
+            )
+            .because(format!(
+                "no price for {STORAGE_SERVICE}/{STORAGE_UNIT} is in force"
+            ))
+            .into()
+        })
 }
 
 /// The refusal every unbuilt store call gives.
@@ -256,8 +282,8 @@ pub(super) fn unbuilt() -> ForgeError {
     Unsupported::new(
         "forge_build_store_unbuilt",
         Component::Platform,
-        "platform-forge-build-store",
+        "an operator who adds build_store to the forge configuration",
     )
-    .because("no host holds a store for a tenant")
+    .because("this host is configured to hold no build store")
     .into()
 }
