@@ -1416,6 +1416,28 @@ pub trait ExecutionBackend: Send + Sync {
         ))
     }
 
+    /// The versions `project_id` registered, for a session that may register. A backend with no version store
+    /// refuses.
+    fn list_workflows(
+        &self,
+        _project_id: &str,
+        _session_id: &str,
+    ) -> Result<forge_host::RegisteredWorkflows, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend registers no workflow".to_string(),
+        ))
+    }
+
+    /// What was predicted in shadow for the runs of `project_id`. It decides nothing.
+    fn reuse_predictions(
+        &self,
+        _project_id: &str,
+    ) -> Result<forge_host::ReusePredictions, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend predicts no reuse".to_string(),
+        ))
+    }
+
     /// Decide whether an earlier run's result stands for this request, and sign that. The answer is a receipt or
     /// the reasons to run.
     fn request_reuse(

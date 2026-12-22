@@ -441,6 +441,40 @@ message RequestReuseResponse {
   repeated string rerun_because = 3;
 }
 
+// The workflow versions a project registered, newest first. It needs what
+// registering needs: the action `workflow.register`, and a session the
+// operator's policy names.
+message ListWorkflowsRequest {
+  string project_id = 1;
+}
+
+message ListedWorkflow {
+  string name = 1;
+  string path = 2;
+  string version = 3;
+  string registered_by = 4;
+  uint64 registered_at = 5;
+  repeated string step_ids = 6;
+}
+
+message ListWorkflowsResponse {
+  repeated ListedWorkflow workflows = 1;
+  // True when older versions were left out.
+  bool more = 2;
+}
+
+// What flowd predicted in shadow about reusing earlier results
+// (flowd-reuse-receipt). Every check still runs. A prediction is a log line,
+// never evidence.
+message ReadReusePredictionsRequest {
+  string project_id = 1;
+}
+
+message ReadReusePredictionsResponse {
+  // One `forge_host::ReusePredictions`.
+  string predictions_json = 1;
+}
+
 service FlowdAdmin {
   rpc EnrollController(EnrollControllerRequest) returns (EnrollControllerResponse);
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
@@ -460,6 +494,8 @@ service Flowd {
   rpc RegisterWorkflow(RegisterWorkflowRequest) returns (RegisterWorkflowResponse);
   rpc ResolveWorkflow(ResolveWorkflowRequest) returns (ResolveWorkflowResponse);
   rpc RequestReuse(RequestReuseRequest) returns (RequestReuseResponse);
+  rpc ListWorkflows(ListWorkflowsRequest) returns (ListWorkflowsResponse);
+  rpc ReadReusePredictions(ReadReusePredictionsRequest) returns (ReadReusePredictionsResponse);
 }
 // ---------------------------------------------------------------------------
 // Context service (ctx-flowd-service, docs/contextctl/architecture.md §§2, 6, 7.1)

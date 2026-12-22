@@ -22,10 +22,10 @@ pub enum ForgeHostUnsupported {
 //           name. A hosted CI run pins `ReceiptPayload::manifest_digest`, and a manifest holds its `source_oid`,
 //           so that digest is new for every commit. `ResolveWorkflow` answers it for one version and one commit.
 // Status: implemented, compile only, untested (Hero Pass mode). Refused unless the operator grants it.
-//         `RegisterWorkflow` and `ResolveWorkflow` in `flowd.proto`, over `forge_flowd::workflow_versions`.
+//         `RegisterWorkflow`, `ResolveWorkflow` and `ListWorkflows` in `flowd.proto`, over
+//         `forge_flowd::workflow_versions`. `forgectl-hosted-plan` makes the three calls for the hosted service.
 //         Registering grants no secret. The operator grants one to one version with a `workflow_secrets` entry.
-//         Off until an operator writes a `workflow_registration` entry in `policy.yaml`. The hosted service does
-//         not call it yet.
+//         Off until an operator writes a `workflow_registration` entry in `policy.yaml`.
 /// One workflow version a project registers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +77,14 @@ pub struct RegisteredWorkflow {
     pub step_ids: Vec<String>,
 }
 
+/// The versions a project holds, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredWorkflows {
+    pub workflows: Vec<RegisteredWorkflow>,
+    /// True when older versions were left out.
+    pub more: bool,
+}
+
 /// What a run of one registered version at one commit must pin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedWorkflow {
@@ -94,7 +102,7 @@ pub struct ResolvedWorkflow {
 //           step from a real run.
 // Status: implemented in shadow only, compile only, untested (Hero Pass mode) (`forge_flowd::check_reuse`). Off until
 //         an operator writes a `check_reuse` entry. Every step still runs, and flowd logs what a reuse would have
-//         done. Nothing signs this receipt: `RequestReuse` is a named refusal until the owner approves enforcement
+//         done. `ReadReusePredictions` reads that log back. Nothing signs this receipt: `RequestReuse` is a named refusal until the owner approves enforcement
 //         after two weeks of clean shadow. The operator's step list is needed and is not enough. flowd cannot see
 //         flake audits, so each decision is to run. The hosted verifier knows no such schema and refuses it.
 /// The schema of a reuse receipt. It is not `flowd.execution-receipt.v2`, and no verifier of that schema reads it.
@@ -169,6 +177,52 @@ pub struct ReuseReceipt {
     pub payload: ReuseReceiptPayload,
     /// Lowercase hex Ed25519 over [`ReuseReceiptPayload::signed_message`].
     pub signature: String,
+}
+
+/// The schema of [`ReusePredictions`].
+pub const REUSE_PREDICTIONS_SCHEMA: &str = "flowd.reuse-predictions.v1";
+
+/// What flowd predicted in shadow, newest run first. It is a log and never evidence: no check was skipped for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReusePredictions {
+    /// [`REUSE_PREDICTIONS_SCHEMA`].
+    pub schema: String,
+    pub project_id: String,
+    /// `shadow`, the only mode there is.
+    pub mode: String,
+    /// Always true. A prediction never stands for a run.
+    pub every_check_still_runs: bool,
+    pub runs: Vec<PredictedRun>,
+    /// True when older runs were left out.
+    pub more: bool,
+    /// Records flowd could not read. They may belong to this project or to another.
+    pub unreadable: u32,
+}
+
+/// The predictions for one run of the pinned gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredictedRun {
+    pub execution_id: OperationId,
+    pub source_oid: String,
+    /// `None` when some input was unknown.
+    pub fingerprint: Option<String>,
+    pub decided_at: u64,
+    pub checks: Vec<PredictedCheck>,
+}
+
+/// One check: what was predicted, and what running it said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredictedCheck {
+    pub step_id: String,
+    /// Always `run`.
+    pub decision: String,
+    pub because: Vec<String>,
+    /// The earlier run whose result would have stood for this check.
+    pub would_reuse: Option<ReusedRun>,
+    /// What running the check said. `None` while it has no result.
+    pub passed: Option<bool>,
+    /// A reuse was predicted and the check failed.
+    pub miss: bool,
 }
 
 /// One request to reuse an earlier result, as the authority admitted it.

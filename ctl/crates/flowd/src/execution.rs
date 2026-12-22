@@ -1310,6 +1310,21 @@ impl ExecutionBackend for AttemptEngine {
         self.register_version(registration, file)
     }
 
+    fn list_workflows(
+        &self,
+        project_id: &str,
+        session_id: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflows, ProtocolError> {
+        self.list_versions(project_id, session_id)
+    }
+
+    fn reuse_predictions(
+        &self,
+        project_id: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ReusePredictions, ProtocolError> {
+        self.shadow_predictions(project_id)
+    }
+
     fn request_reuse(
         &self,
         request: &forge_flowd_protocol::forge_host::ReuseRequest,

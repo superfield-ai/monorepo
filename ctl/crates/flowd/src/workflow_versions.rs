@@ -36,7 +36,8 @@
 use crate::execution::AttemptEngine;
 use crate::flow_pin::ResolvedGateFlow;
 use forge_flowd_protocol::forge_host::{
-    check_registration, RegisteredWorkflow, ResolvedWorkflow, WorkflowRegistration,
+    check_registration, RegisteredWorkflow, RegisteredWorkflows, ResolvedWorkflow,
+    WorkflowRegistration,
 };
 use forge_flowd_protocol::{
     BeginExecutionIntent, ExecutionSpec, GateFlowPin, ProtocolError, RegisteredProject,
@@ -50,6 +51,8 @@ use std::sync::Mutex;
 pub const MAX_FLOW_BYTES: usize = 256 * 1024;
 /// The most versions one project may hold. Nothing removes a version.
 pub const MAX_VERSIONS: usize = 4096;
+/// The most versions one list names.
+pub const MAX_LISTED: usize = 200;
 const FORMAT: u32 = 1;
 
 /// One `workflow_registration:` entry of `policy.yaml`.
@@ -203,6 +206,21 @@ impl VersionStore {
             })
     }
 
+    /// The newest [`MAX_LISTED`] versions of `project_id`, and whether there are more. A version is written once, so
+    /// its file's time is when it was registered. A damaged one fails the whole list: a list without it would lie.
+    fn newest(&self, project_id: &str) -> Result<(Vec<StoredVersion>, bool), ProtocolError> {
+        let dir = self.dir(project_id);
+        let files = crate::check_reuse::newest_json(&dir)
+            .map_err(|e| ProtocolError::Unavailable(format!("{}: {e}", dir.display())))?;
+        let more = files.len() > MAX_LISTED;
+        let mut held = Vec::new();
+        for path in files.into_iter().take(MAX_LISTED) {
+            let hex = path.file_stem().unwrap_or_default().to_string_lossy();
+            held.extend(self.load(project_id, &format!("sha256:{hex}"))?);
+        }
+        Ok((held, more))
+    }
+
     /// Store `version` unless it is there. The answer says whether this call stored it.
     fn insert(&self, version: StoredVersion) -> Result<(StoredVersion, bool), ProtocolError> {
         let _one_writer = self.write.lock().unwrap_or_else(|e| e.into_inner());
@@ -351,20 +369,49 @@ impl AttemptEngine {
             })
     }
 
+    /// Refuse a session the operator's `workflow_registration` entry for `project_id` does not name.
+    fn check_registrar(&self, project_id: &str, session: &str) -> Result<(), ProtocolError> {
+        self.project(project_id)?;
+        let grant = self.registration_grant(project_id)?;
+        if grant.sessions.iter().any(|s| s == session) {
+            return Ok(());
+        }
+        Err(ProtocolError::PolicyDenied(format!(
+            "session {session} may not register a workflow for project {project_id}: the operator's \
+             `workflow_registration` entry does not name it"
+        )))
+    }
+
+    /// The versions of `project_id`, for a session that may register one.
+    pub(crate) fn list_versions(
+        &self,
+        project_id: &str,
+        session: &str,
+    ) -> Result<RegisteredWorkflows, ProtocolError> {
+        self.check_registrar(project_id, session)?;
+        let (held, more) = self.versions.newest(project_id)?;
+        let workflows = held.into_iter().map(|version| {
+            let steps = steps_of(&version.text, &version.flow)?.steps;
+            Ok(RegisteredWorkflow {
+                flow: version.flow,
+                registered_by: version.registered_by,
+                registered_at: version.registered_at,
+                created: false,
+                step_ids: steps.into_iter().map(|s| s.id).collect(),
+            })
+        });
+        Ok(RegisteredWorkflows {
+            workflows: workflows.collect::<Result<_, ProtocolError>>()?,
+            more,
+        })
+    }
+
     pub(crate) fn register_version(
         &self,
         registration: &WorkflowRegistration,
         file: &[u8],
     ) -> Result<RegisteredWorkflow, ProtocolError> {
-        self.project(&registration.project_id)?;
-        let grant = self.registration_grant(&registration.project_id)?;
-        if !grant.sessions.contains(&registration.registered_by) {
-            return Err(ProtocolError::PolicyDenied(format!(
-                "session {} may not register a workflow for project {}: the operator's \
-                 `workflow_registration` entry does not name it",
-                registration.registered_by, registration.project_id
-            )));
-        }
+        self.check_registrar(&registration.project_id, &registration.registered_by)?;
         if file.len() > MAX_FLOW_BYTES {
             return Err(ProtocolError::InvalidRequest(format!(
                 "the flow file has {} bytes, over the limit of {MAX_FLOW_BYTES}",

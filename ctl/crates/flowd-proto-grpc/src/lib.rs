@@ -1667,6 +1667,71 @@ impl Flowd for FlowdService {
         .await
     }
 
+    async fn list_workflows(
+        &self,
+        request: TonicRequest<pb::ListWorkflowsRequest>,
+    ) -> Result<TonicResponse<pb::ListWorkflowsResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let project_id = request.get_ref().project_id.clone();
+            let caller = self.session_store.authenticate_and_authorize(
+                &token,
+                "workflow.register",
+                Some(&project_id),
+            )?;
+            let backend = self.execution_backend_required()?.clone();
+            let listed = tokio::task::spawn_blocking(move || {
+                backend.list_workflows(&project_id, &caller.session_id)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {e}")))?
+            .map_err(Self::status_from_protocol_error)?;
+            let workflows = listed.workflows.into_iter();
+            Ok(TonicResponse::new(pb::ListWorkflowsResponse {
+                workflows: workflows
+                    .map(|w| pb::ListedWorkflow {
+                        name: w.flow.name,
+                        path: w.flow.path,
+                        version: w.flow.digest,
+                        registered_by: w.registered_by,
+                        registered_at: w.registered_at,
+                        step_ids: w.step_ids,
+                    })
+                    .collect(),
+                more: listed.more,
+            }))
+        })
+        .await
+    }
+
+    async fn read_reuse_predictions(
+        &self,
+        request: TonicRequest<pb::ReadReusePredictionsRequest>,
+    ) -> Result<TonicResponse<pb::ReadReusePredictionsResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let project_id = request.get_ref().project_id.clone();
+            // Whoever may run the checks may read what was predicted about them.
+            self.session_store.authenticate_and_authorize(
+                &token,
+                "run.submit",
+                Some(&project_id),
+            )?;
+            let backend = self.execution_backend_required()?.clone();
+            let read = tokio::task::spawn_blocking(move || backend.reuse_predictions(&project_id))
+                .await
+                .map_err(|e| Status::internal(format!("task join error: {e}")))?
+                .map_err(Self::status_from_protocol_error)?;
+            Ok(TonicResponse::new(pb::ReadReusePredictionsResponse {
+                predictions_json: serde_json::to_string(&read)
+                    .map_err(|e| Status::internal(e.to_string()))?,
+            }))
+        })
+        .await
+    }
+
     async fn request_reuse(
         &self,
         request: TonicRequest<RequestReuseRequest>,
