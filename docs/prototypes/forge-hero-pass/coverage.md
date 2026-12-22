@@ -20,9 +20,9 @@ Each feature has one standing:
 | Platform | 1           | 8     | 3       | 1            | 13    |
 | Sharp    | 1           | 3     | 4       | 0            | 8     |
 | ctl      | 0           | 6     | 2       | 2            | 10    |
-| FastEnv  | 0           | 1     | 2       | 0            | 3     |
-| Melt     | 0           | 1     | 2       | 0            | 3     |
-| All      | 2           | 19    | 13      | 3            | 37    |
+| FastEnv  | 1           | 2     | 0       | 0            | 3     |
+| Melt     | 1           | 2     | 0       | 0            | 3     |
+| All      | 4           | 21    | 9       | 3            | 37    |
 
 ### Platform
 
@@ -86,7 +86,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | --------------------------------- | -------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | `melt-runtime-forge-jobs`         | Mixed | `melt/crates/melt-runtime/src/forge_jobs.rs`: `plan`, `complete_step_reads`. `forge_jobs/run.rs`: `ForgeJobs`, `ForgeVolumes`, `cache_restore`. `forge_jobs/reads.rs`: `StepReads`, `StepReadRecords` | Implemented, compile only, untested. `ForgeJobs` plans and submits an advisory job. Parity is refused. The live server must have proven the job's profile. No job has been submitted |
 | `melt-flow-command-step-run-port` | Mixed | `melt/crates/melt-flow/src/run_port.rs`: `CommandJobs`, `JobRunPort`. `host.rs`: `FlowHandler::with_command_jobs` | Implemented, compile only, untested. The port starts and observes a job through a supplied `CommandJobs`. No caller supplies one, so every host still refuses a `run` step |
-| `melt-ui-read-only-page-surface`  | Mixed    | `melt/crates/melt-ui/src/read_only_page.rs`: `to_domain_spec`, `render_text` | The spec and the text form are implemented. No surface renderer draws the spec |
+| `melt-ui-read-only-page-surface`  | Implemented | `melt/crates/melt-ui/src/read_only_page.rs`: `to_domain_spec`, `render_text`. `read_only_page/surface.rs`: `ReadOnlySurface` | Implemented, compile only, untested. The accepted spec is served for a role and drawn as wire nodes. Its one action is `view.navigate`. No route serves it |
 
 ### Parts of the plan with no feature
 
@@ -114,7 +114,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | `ctl-release-0-26-0-ships-no-release-due`                      | consumer findings | Outside. A release                                                                                                                                                                                  |
 | `fastenv-cli-own-package-no-clap-in-library`                   | ungrouped         | Outside. Same crate as `crates/fastenv/src/forge_ci.rs`. The candidate adds one `pub mod` line to `crates/fastenv/src/lib.rs`, which that feature may also edit                                     |
 | `fastenv-oci-image-types-replace-oci-spec`                     | ungrouped         | Outside. Same crate, no shared file but `lib.rs`                                                                                                                                                    |
-| `melt-flow-reply-names-stop-reason-and-batch-refusal`          | consumer findings | Outside. Same crate as `melt/crates/melt-flow/src/run_port.rs`. The candidate adds one `pub mod` line to `melt/crates/melt-flow/src/lib.rs`                                                         |
+| `melt-flow-reply-names-stop-reason-and-batch-refusal`          | consumer findings | Outside. Same crate as `melt/crates/melt-flow/src/run_port.rs`. The candidate adds one `pub mod` line to `melt/crates/melt-flow/src/lib.rs` and a hook to `host.rs`                                                         |
 | `melt-data-registry-reads-many-entities-in-one-call`           | consumer findings | Outside                                                                                                                                                                                             |
 | `melt-deploy-stop-keeps-dependencies-while-the-scheduler-runs` | consumer findings | Outside                                                                                                                                                                                             |
 | `melt-etl-delete-imap`                                         | ungrouped         | Outside                                                                                                                                                                                             |
