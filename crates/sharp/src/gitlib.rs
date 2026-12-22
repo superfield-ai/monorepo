@@ -807,6 +807,18 @@ pub fn notes_set(
     object: ObjectId,
     bytes: &[u8],
 ) -> Result<(), SharpError> {
+    notes_set_unless(repo, notes_ref, object, bytes, |_| Ok(false)).map(|_| ())
+}
+
+/// [`notes_set`], except that an existing note `keep` accepts stays: it is returned and nothing is written. The
+/// look and the write are one compare-and-swap, so of two writers one keeps the other's note.
+pub fn notes_set_unless(
+    repo: &Repo,
+    notes_ref: &str,
+    object: ObjectId,
+    bytes: &[u8],
+    keep: impl Fn(&[u8]) -> Result<bool, SharpError>,
+) -> Result<Option<Vec<u8>>, SharpError> {
     let name = notes_ref_name(notes_ref);
     let blob = write_blob(repo, bytes)?;
     let hex = object.to_string();
@@ -820,7 +832,11 @@ pub fn notes_set(
         };
         let mut deletes = Vec::new();
         if let Some(t) = base_tree {
-            if let Some((old_path, _)) = note_lookup(repo, t, &hex)? {
+            if let Some((old_path, old)) = note_lookup(repo, t, &hex)? {
+                let old = read_blob(repo, old)?;
+                if keep(&old)? {
+                    return Ok(Some(old));
+                }
                 if old_path != new_path {
                     deletes.push(old_path);
                 }
@@ -840,7 +856,7 @@ pub fn notes_set(
             &format!("Notes added by 'sharp' for {hex}\n"),
         )?;
         match update_ref_cas(repo, &name, commit, tip, &format!("notes add {hex}")) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(None),
             Err(e @ SharpError::RefCasFailed { .. }) => last_err = Some(e),
             Err(e) => return Err(e),
         }

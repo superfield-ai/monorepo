@@ -31,8 +31,10 @@ pub enum ForgeUnsupported {
     PushMayWriteSharpRefs,
     #[error("{0} was here before pushes to sharp's own refs were closed, so nobody can say who wrote it")]
     SharpRefsBeforeGuard(String),
-    #[error("sharp resolutions are local notes: they do not travel over push or fetch, and no server keeps them")]
-    ResolutionsAreLocal,
+    #[error("term {term} has another answer already, and the first answer stands")]
+    AlreadyAnswered { term: String },
+    #[error("a {0} question is about the whole merged tree: the branch must change, a file's text cannot answer it")]
+    NotAnsweredByText(String),
     #[error("equivalence by meaning covers rust only")]
     EquivalenceRustOnly,
     #[error("equivalence is unknown: {0}")]
@@ -605,29 +607,69 @@ fn branch_target(repo: &Repo, name: &str) -> Result<Option<ObjectId>, ForgeError
     Ok(gitlib::ref_target(repo, name)?)
 }
 
-// Plan: sharp-forge-server-resolutions (forge plan section 5 Sharp, section 4.5)
+// Plan: sharp-forge-server-resolutions (forge plan §5 Sharp, §4.5)
 // Intent: a conflict answered once stays answered for every later ticket that meets the same term.
-// Approach: the memo `projection_git::memo_get` and `memo_set` read moves behind this trait, so a server can
-//           keep one store per repository. The local notes stay the default implementation.
-// Status: refuses. Nothing implements the trait, and the ladder does not read it.
-/// A store of resolutions, keyed by term, that outlives one checkout.
-pub trait ResolutionStore {
-    type Error;
-    /// The blob a term was resolved to, when one was recorded.
-    fn resolution(&self, repo: &str, term: &str) -> Result<Option<String>, Self::Error>;
-    /// Record that `term` resolves to `blob_oid`. `answered_by` names who answered, for the audit record.
-    fn record(
-        &self,
-        repo: &str,
-        term: &str,
-        blob_oid: &str,
-        answered_by: &str,
-    ) -> Result<(), Self::Error>;
+// Approach: the forge has one bare repository per project, and Sharp runs beside it. So the memo that
+//           `projection_git` keeps in that repository is the server's store: every ticket of the repository
+//           reads it, and no push can write it (`prepare_plain_push`). `answer` writes it and moves no branch,
+//           unlike `resolve`, which also commits the answer on one branch.
+// Status: implemented, compile only, untested. An answer is the text of a file. "Delete the file" has no form.
+/// The answer to one question of a candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The term as the question gave it. Its id is computed again from its three sides.
+    pub term: OpenTerm,
+    /// The whole resolved file.
+    pub content: Vec<u8>,
+    /// Who answered, for the audit record. Sharp does not interpret it.
+    pub answered_by: String,
 }
 
-/// Whether a resolution store that travels exists. Always refused.
-pub fn require_server_resolutions() -> Result<(), ForgeUnsupported> {
-    Err(ForgeUnsupported::ResolutionsAreLocal)
+/// Keep `answer` for every later merge in this repository that meets the same term. Returns the id of the blob
+/// it stands for. It moves no branch and no trunk ref. Compose again to use it.
+///
+/// The first answer stands. The same answer again is accepted, and another one is refused
+/// ([`ForgeUnsupported::AlreadyAnswered`]), because tickets may have landed on the first. The consumer decides
+/// who may answer: it hands on only a term that a candidate gave to that ticket.
+pub fn answer(repo: &Path, answer: &Answer) -> Result<String, ForgeError> {
+    require_plain_push_merge(repo)?;
+    let repo = open_repo(repo)?;
+    let term = &answer.term;
+    // These two are about the whole merged tree. No text for one file is keyed to that.
+    if term.classification == "gate" || term.classification.starts_with("resource:") {
+        return Err(ForgeUnsupported::NotAnsweredByText(term.classification.clone()).into());
+    }
+    if answer.answered_by.trim().is_empty() {
+        return Err(ForgeError::Request("an answer names who gave it".into()));
+    }
+    let side = |oid: &Option<String>| -> Result<Option<ObjectId>, ForgeError> {
+        let Some(hex) = oid else { return Ok(None) };
+        let id = ObjectId::from_hex(hex).map_err(|e| ForgeError::Request(e.to_string()))?;
+        // A submodule side names a commit elsewhere, and a directory side is a tree. Neither is a file.
+        if gitlib::object_kind(&repo, id).ok().as_deref() != Some("blob") {
+            return Err(ForgeError::Request(format!(
+                "{hex} is not a file of this repository"
+            )));
+        }
+        Ok(Some(id))
+    };
+    let id = term_id(
+        side(&term.base_oid)?,
+        side(&term.ours_oid)?,
+        side(&term.theirs_oid)?,
+    );
+    if id != term.term {
+        return Err(ForgeError::Request(format!(
+            "term {} does not name these three sides",
+            term.term
+        )));
+    }
+    let blob = gitlib::write_blob(&repo, &answer.content)?;
+    let stands = projection_git::memo_answer(&repo, &id, blob, answer.answered_by.trim())?;
+    if stands != blob {
+        return Err(ForgeUnsupported::AlreadyAnswered { term: id }.into());
+    }
+    Ok(blob.to_hex())
 }
 
 // ── CI memory ───────────────────────────────────────────────────────────────

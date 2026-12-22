@@ -44,6 +44,10 @@ pub const CONFLICT_NOTES: &str = "refs/notes/sharp/conflict";
 /// Per term id: the resolved blob (§4, §6.1).
 pub const RESOLUTION_NOTES: &str = "refs/notes/sharp/resolutions";
 
+/// Per resolved blob: the blob itself. A memo only names its blob in JSON, which git does not follow, so this
+/// ref is what keeps the answer from `git gc`.
+pub const RESOLVED_BLOBS: &str = "refs/notes/sharp/resolved";
+
 const ABOUT: &str = "Speculative merge of a branch over a target: clean or dilemma with terms (§6)";
 
 /// One unresolved path of a projection (§6.1 "term").
@@ -242,6 +246,46 @@ pub fn memo_set(repo: &Repo, term: &str, blob: ObjectId, mode: &str) -> Result<(
     let key = term_key(repo, term)?;
     let body = json!({ "term": term, "blob": blob, "mode": mode });
     gitlib::notes_set(repo, RESOLUTION_NOTES, key, &serde_json::to_vec(&body)?)
+}
+
+/// The blob a memo names, when git still has it.
+fn memo_blob(repo: &Repo, term: &str, memo: &[u8]) -> Result<Option<ObjectId>, SharpError> {
+    let v: Value = serde_json::from_slice(memo)?;
+    let hex = v
+        .get("blob")
+        .and_then(Value::as_str)
+        .ok_or_else(|| SharpError::Git(format!("memo for {term} has no blob")))?;
+    let blob = ObjectId::from_hex(hex)?;
+    Ok(gitlib::has_object(repo, blob).then_some(blob))
+}
+
+fn keep_blob(repo: &Repo, blob: ObjectId) -> Result<(), SharpError> {
+    let bytes = gitlib::read_blob(repo, blob)?;
+    gitlib::notes_set_unless(repo, RESOLVED_BLOBS, blob, &bytes, |_| Ok(true)).map(|_| ())
+}
+
+/// Record `blob` as the answer to `term` unless the term has one. Returns the blob that stands: `blob`, or the
+/// earlier answer.
+pub fn memo_answer(
+    repo: &Repo,
+    term: &str,
+    blob: ObjectId,
+    answered_by: &str,
+) -> Result<ObjectId, SharpError> {
+    keep_blob(repo, blob)?;
+    let key = term_key(repo, term)?;
+    let body = json!({ "term": term, "blob": blob, "answered_by": answered_by });
+    let earlier = gitlib::notes_set_unless(
+        repo,
+        RESOLUTION_NOTES,
+        key,
+        &serde_json::to_vec(&body)?,
+        |memo| Ok(memo_blob(repo, term, memo)?.is_some()),
+    )?;
+    match earlier {
+        Some(memo) => Ok(memo_blob(repo, term, &memo)?.unwrap_or(blob)),
+        None => Ok(blob),
+    }
 }
 
 /// The conflict note of a projection commit.
