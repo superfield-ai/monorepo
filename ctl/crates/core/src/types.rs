@@ -364,6 +364,33 @@ pub struct QueueEntry {
     pub expected_trunk_parent: Option<String>,
 }
 
+/// A ticket out of the line until its agent answers one conflict (`ctl-serial-queue-for-hosted-plan`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedTicket {
+    pub ticket: String,
+    /// The composer's name for the conflict.
+    pub term: String,
+    pub path: String,
+    pub branch: String,
+    pub branch_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_by: Option<String>,
+    pub parked_at: u64,
+}
+
+/// The answer to one conflict, kept for every ticket that meets it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermAnswer {
+    pub term: String,
+    pub path: String,
+    /// The blob that settles `path`.
+    pub resolution_blob: String,
+    /// The ticket that asked.
+    pub ticket: String,
+    pub member: String,
+    pub answered_at: u64,
+}
+
 /// One dependency on a feature in another plan or repo.
 ///
 /// `reference` is `<plan-or-repo>:<feature-id>`, checked by

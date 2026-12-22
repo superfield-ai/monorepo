@@ -28,7 +28,7 @@ use super::schema::{self, FileRead, PLAN_FORMAT_VERSION};
 use super::sidecar::{self, StoreState};
 use super::yaml;
 use crate::batches::BatchRecord;
-use crate::types::QueueEntry;
+use crate::types::{ParkedTicket, QueueEntry, TermAnswer};
 use crate::Database;
 
 /// The file whose presence says a plan's queue and batch records are shared.
@@ -36,8 +36,11 @@ pub const MARKER: &str = "shared-records.yaml";
 pub(super) const QUEUE: &str = "queue";
 pub(super) const BATCHES: &str = "batches";
 pub(super) const CONFLICTS: &str = "queue-conflicts";
+/// Tickets that wait for an answer, and the answers. Born shared: `local.json` never held them.
+pub(super) const PARKED: &str = "queue-parked";
+pub(super) const ANSWERS: &str = "queue-answers";
 /// Every kind this module owns.
-pub(super) const KINDS: [&str; 3] = [QUEUE, BATCHES, CONFLICTS];
+pub(super) const KINDS: [&str; 5] = [QUEUE, BATCHES, CONFLICTS, PARKED, ANSWERS];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Marker {
@@ -127,6 +130,12 @@ pub(super) fn render(db: &Database, out: &mut BTreeMap<PathBuf, String>) -> Resu
         };
         put(out, CONFLICTS, ticket, conflict)?;
     }
+    for (ticket, parked) in &db.parked {
+        put(out, PARKED, ticket, parked.clone())?;
+    }
+    for (term, answer) in &db.answers {
+        put(out, ANSWERS, term, answer.clone())?;
+    }
     Ok(())
 }
 
@@ -189,6 +198,13 @@ pub(super) fn load(store: &Path, db: &mut Database, state: &mut StoreState) -> R
     for conflict in records::<Conflict>(store, CONFLICTS, state, |c| &c.ticket)? {
         db.composition_conflicts
             .insert(conflict.ticket, conflict.paths);
+    }
+
+    for parked in records::<ParkedTicket>(store, PARKED, state, |p| &p.ticket)? {
+        db.parked.insert(parked.ticket.clone(), parked);
+    }
+    for answer in records::<TermAnswer>(store, ANSWERS, state, |a| &a.term)? {
+        db.answers.insert(answer.term.clone(), answer);
     }
 
     let moving = !(local_line.is_empty() && local_batches.is_empty() && local_conflicts.is_empty());

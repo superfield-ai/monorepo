@@ -274,6 +274,23 @@ pub enum HostedPlanCall {
         resolution_blob: String,
         member: String,
     },
+    /// Compose trunk, the tickets ahead of this one in the line, then it. The candidate is a batch record that
+    /// `forgectl run-ci queue-<ticket> --batch` runs through flowd.
+    ComposeCandidate {
+        ticket: String,
+    },
+    ReadCandidate {
+        ticket: String,
+    },
+    /// Land the candidate by compare-and-swap. flowd has to have passed `candidate_oid`.
+    AdmitCandidate {
+        ticket: String,
+        candidate_oid: String,
+        member: String,
+    },
+    ReadQuestion {
+        ticket: String,
+    },
 }
 
 impl HostedPlanCall {
@@ -282,6 +299,8 @@ impl HostedPlanCall {
         matches!(
             self,
             HostedPlanCall::ListTickets {}
+                | HostedPlanCall::ReadCandidate { .. }
+                | HostedPlanCall::ReadQuestion { .. }
                 | HostedPlanCall::ReadTicket { .. }
                 | HostedPlanCall::ReadQueue {}
         )
@@ -401,15 +420,60 @@ pub struct HostedQueueEntry {
     pub entered_by: Option<String>,
 }
 
+/// The candidate of one ticket: trunk plus `tickets`, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedCandidate {
+    /// The batch record's name, for `forgectl run-ci <name> --batch`.
+    pub name: String,
+    pub trunk_oid: String,
+    pub candidate_oid: String,
+    pub tickets: Vec<String>,
+    /// `green`, `red` or `untested`, as recorded. An admission asks flowd again.
+    pub verdict: String,
+    pub landed: bool,
+}
+
+/// One conflict that waits for the ticket's agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedQuestion {
+    pub ticket: String,
+    pub term: String,
+    pub path: String,
+}
+
 /// The reply to one call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum HostedPlanReply {
-    Tickets { tickets: Vec<HostedTicket> },
-    Ticket { ticket: HostedTicket },
-    Queue { entries: Vec<HostedQueueEntry> },
-    QueuePosition { position: usize },
+    Tickets {
+        tickets: Vec<HostedTicket>,
+    },
+    Ticket {
+        ticket: HostedTicket,
+    },
+    Queue {
+        entries: Vec<HostedQueueEntry>,
+    },
+    QueuePosition {
+        position: usize,
+    },
     Done {},
+    /// `candidate` is `null` when the ticket is in none. `parked` and `moved` name the tickets a composition took
+    /// out of the line: the first wait for an answer, the second for their agents to enter them again.
+    Candidate {
+        candidate: Option<HostedCandidate>,
+        parked: Vec<String>,
+        moved: Vec<String>,
+    },
+    Question {
+        question: Option<HostedQuestion>,
+    },
+    Landed {
+        trunk_oid: String,
+        tickets: Vec<String>,
+    },
 }
 
 fn is_hex(text: &str, len: usize) -> bool {
@@ -446,7 +510,21 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
     };
     match &request.call {
         HostedPlanCall::ListTickets {} | HostedPlanCall::ReadQueue {} => Ok(()),
-        HostedPlanCall::ReadTicket { ticket } => id("ticket", ticket),
+        HostedPlanCall::ReadTicket { ticket }
+        | HostedPlanCall::ReadCandidate { ticket }
+        | HostedPlanCall::ReadQuestion { ticket }
+        | HostedPlanCall::ComposeCandidate { ticket } => id("ticket", ticket),
+        HostedPlanCall::AdmitCandidate {
+            ticket,
+            candidate_oid,
+            member,
+        } => {
+            id("ticket", ticket)?;
+            if !is_hex(candidate_oid, 40) {
+                return invalid("candidate_oid is not a 40-hex commit id".into());
+            }
+            named("member", member)
+        }
         HostedPlanCall::OpenTicket {
             ticket,
             branch,
@@ -599,6 +677,24 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
                 })
                 .collect(),
         }),
+        HostedPlanCall::ReadCandidate { ticket } => {
+            find(db, ticket)?;
+            Ok(HostedPlanReply::Candidate {
+                candidate: candidate_of(db, &format!("queue-{ticket}")),
+                parked: Vec::new(),
+                moved: Vec::new(),
+            })
+        }
+        HostedPlanCall::ReadQuestion { ticket } => {
+            find(db, ticket)?;
+            Ok(HostedPlanReply::Question {
+                question: db.parked.get(ticket).map(|p| HostedQuestion {
+                    ticket: p.ticket.clone(),
+                    term: p.term.clone(),
+                    path: p.path.clone(),
+                }),
+            })
+        }
         _ => Err(HostedPlanError::Invalid("the call is not a read".into())),
     }
 }
@@ -621,16 +717,15 @@ pub fn require_shared_records(db: &Database) -> Result<(), HostedPlanUnsupported
 // Plan: ctl-serial-queue-for-hosted-plan (forge plan §4.5, §5 ctl; working default 2)
 // Intent: the forge ships a plain serial queue first, because the measured evidence says it removes the
 //         largest cost. Batch size, longest wait and split budget arrive later, per project.
-// Approach: under the serial policy the ticket under test is the head of the line, so its candidate is trunk
-//           plus that ticket. The tickets ahead of it have landed or left. The batched policy would hand a failed
-//           batch to `lanes::split_failed_batch` with the project's budget and run each subset afresh.
-// Status: `next_candidate` is implemented for `Serial` and untested. It reads the order it is given and refuses
-//         `Batched`. Nothing calls it.
+// Approach: a candidate is trunk plus the tickets ahead plus the ticket. `forge_workflow::hosted_queue` composes it
+//           through a trait, stores it as a batch record and lands it through the batch path. Only flowd's run
+//           ledger makes one green.
+// Status: implemented for `Serial`, compile only, untested. `Batched` refuses.
 /// A project's queue policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum QueuePolicy {
-    /// One ticket at a time: trunk plus the head of the queue.
+    /// One ticket at a time: trunk plus the tickets ahead plus it.
     Serial,
     Batched {
         max_batch: u32,
@@ -639,15 +734,27 @@ pub enum QueuePolicy {
     },
 }
 
-/// The members of the next candidate, in order, under `policy`. Empty when the line is empty.
-pub fn next_candidate(
-    policy: QueuePolicy,
-    line: &[HostedQueueEntry],
-) -> Result<&[HostedQueueEntry], HostedPlanUnsupported> {
-    match policy {
-        QueuePolicy::Serial => Ok(&line[..line.len().min(1)]),
-        QueuePolicy::Batched { .. } => Err(HostedPlanUnsupported::BatchingAfterSerial),
+impl QueuePolicy {
+    /// Refuse a policy the queue does not run yet.
+    pub fn require_built(self) -> Result<(), HostedPlanUnsupported> {
+        match self {
+            QueuePolicy::Serial => Ok(()),
+            QueuePolicy::Batched { .. } => Err(HostedPlanUnsupported::BatchingAfterSerial),
+        }
     }
+}
+
+/// The recorded candidate of batch `name`, as the contract shows it.
+pub fn candidate_of(db: &Database, name: &str) -> Option<HostedCandidate> {
+    let batch = db.batch(name)?;
+    Some(HostedCandidate {
+        name: batch.name.clone(),
+        trunk_oid: batch.expected_trunk.clone(),
+        candidate_oid: batch.tip_commit.clone(),
+        tickets: batch.member_ids(),
+        verdict: batch.verdict_label().to_string(),
+        landed: batch.state == crate::batches::BatchState::Landed,
+    })
 }
 
 // Plan: ctl-failed-batch-split-wired (forge plan §4.5 "Gap: splitting")

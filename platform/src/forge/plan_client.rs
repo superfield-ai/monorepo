@@ -10,6 +10,8 @@
 //! - `501` names what ctl has not built.
 //! - Any other `4xx` is a definite refusal that changed nothing. Its body has `retryable`: `409 lost_write` says
 //!   another writer saved first, and the same call sent again may succeed. `409 stale_revision` wants a new read.
+//! - ctl also answers `compose-candidate`, `read-candidate`, `admit-candidate` and `read-question`. This client sends
+//!   none of them yet.
 //! - A `5xx`, a lost reply or a reply about another call leaves a write's outcome unknown. The caller repeats the
 //!   same command with the same key. This client never retries.
 

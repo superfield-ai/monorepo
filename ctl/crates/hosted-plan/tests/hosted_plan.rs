@@ -2,6 +2,8 @@
 
 forge_core::scratch_home_ctor!();
 
+#[path = "hosted_plan/queue.rs"]
+mod queue;
 mod support;
 
 use std::os::unix::fs::MetadataExt;
@@ -473,7 +475,7 @@ fn a_call_that_is_not_the_contract_changes_nothing() {
 #[test]
 fn a_queue_write_is_refused_while_the_records_are_node_local() {
     let world = World::new("queue");
-    let adapter = world.start();
+    let adapter = world.start_with(&[]);
     let enter = json!({ "call": "queue-enter", "ticket": "a", "branch_sha": "a".repeat(40), "entered_by": MEMBER });
     adapter
         .call("c", enter)

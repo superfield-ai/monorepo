@@ -13,11 +13,12 @@ use forge_ci::hosted_plan_adapter::PlanService;
 use forge_core::config::{Config, Overrides};
 use forge_core::exit::EXIT_CAPABILITY;
 use forge_core::hosted_plan::{
-    self, HostedPlanCall, HostedPlanError, HostedPlanReply, HostedPlanRequest,
-    HostedPlanUnsupported, HostedState, TicketFields,
+    self, HostedPlanCall, HostedPlanError, HostedPlanReply, HostedPlanRequest, HostedState,
+    TicketFields,
 };
 use forge_core::plan::{find_noted_commit, CommitNote, SaveOutcome};
 use forge_core::{Database, FeatureKind, FeatureStatus};
+use forge_workflow::hosted_queue::{self as queue, CandidateComposer, PlainGit};
 use forgectl::{now_secs, Commands};
 
 /// The trailer that names a hosted call on the plan commit it made.
@@ -39,6 +40,8 @@ pub struct StoreService {
     project: String,
     flags: Overrides,
     store: PathBuf,
+    /// Merges the tickets of a candidate.
+    composer: Box<dyn CandidateComposer>,
     /// One write at a time in this process, so a repeat that arrives while the first is still running waits for it
     /// and then finds its record. Writers in other processes are the store's to arbitrate.
     writing: Mutex<()>,
@@ -69,6 +72,7 @@ impl StoreService {
             project: project.to_string(),
             flags,
             store,
+            composer: Box::new(PlainGit),
             writing: Mutex::new(()),
         };
         if share_records {
@@ -99,6 +103,12 @@ impl StoreService {
         Err("the queue and batch records could not be shared: other writers kept saving".into())
     }
 
+    /// Compose candidates with `composer` in place of plain git, such as Sharp's.
+    pub fn with_composer(mut self, composer: Box<dyn CandidateComposer>) -> StoreService {
+        self.composer = composer;
+        self
+    }
+
     pub fn store(&self) -> &Path {
         &self.store
     }
@@ -121,9 +131,19 @@ impl StoreService {
     fn write(&self, request: &HostedPlanRequest) -> Answer {
         let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let digest = digest_of(request)?;
-        if let Some(earlier) = find_noted_commit(&self.store, CALL_TRAILER, &request.call_id)
-            .map_err(HostedPlanError::Failed)?
-        {
+        // These two answer from the state of the line, so a repeat needs no record. The same ticket can meet the same
+        // conflict again after its answer, and a record would answer "parked" for a ticket that is in the line.
+        let by_state = matches!(
+            request.call,
+            HostedPlanCall::QueuePark { .. } | HostedPlanCall::ComposeCandidate { .. }
+        );
+        let earlier = if by_state {
+            None
+        } else {
+            find_noted_commit(&self.store, CALL_TRAILER, &request.call_id)
+                .map_err(HostedPlanError::Failed)?
+        };
+        if let Some(earlier) = earlier {
             if earlier.get(DIGEST_TRAILER) != Some(&digest) {
                 return Err(HostedPlanError::CallIdReused(request.call_id.clone()));
             }
@@ -137,26 +157,35 @@ impl StoreService {
                     ))
                 });
         }
-        let mut db = self.load()?;
-        let done = apply(&mut db, &request.call)?;
-        let result = serde_json::to_string(&done.reply)
-            .map_err(|e| HostedPlanError::Failed(e.to_string()))?;
-        db.note_next_commit(CommitNote {
-            subject: format!("hosted {}", done.subject),
-            trailers: vec![
-                (CALL_TRAILER.into(), request.call_id.clone()),
-                (DIGEST_TRAILER.into(), digest),
-                (MEMBER_TRAILER.into(), done.member),
-                (RESULT_TRAILER.into(), result),
-            ],
-        });
-        match db.save(&self.store) {
-            Ok(()) => Ok(done.reply),
-            Err(why) if db.last_save_outcome() == SaveOutcome::Refused => {
-                Err(HostedPlanError::LostWrite(why))
+        // An admission moves trunk before its save. A save that is refused after that must not answer "nothing
+        // changed", so the call goes on from what is there: it finds its candidate on trunk and records it.
+        let landing = matches!(request.call, HostedPlanCall::AdmitCandidate { .. });
+        for _ in 0..SHARE_ATTEMPTS {
+            let mut db = self.load()?;
+            let done = apply(&mut db, self.composer.as_ref(), &request.call)?;
+            let result = serde_json::to_string(&done.reply)
+                .map_err(|e| HostedPlanError::Failed(e.to_string()))?;
+            db.note_next_commit(CommitNote {
+                subject: format!("hosted {}", done.subject),
+                trailers: vec![
+                    (CALL_TRAILER.into(), request.call_id.clone()),
+                    (DIGEST_TRAILER.into(), digest.clone()),
+                    (MEMBER_TRAILER.into(), done.member),
+                    (RESULT_TRAILER.into(), result),
+                ],
+            });
+            match db.save(&self.store) {
+                Ok(()) => return Ok(done.reply),
+                Err(_) if landing && db.last_save_outcome() == SaveOutcome::Refused => {}
+                Err(why) if db.last_save_outcome() == SaveOutcome::Refused => {
+                    return Err(HostedPlanError::LostWrite(why))
+                }
+                Err(why) => return Err(HostedPlanError::Failed(why)),
             }
-            Err(why) => Err(HostedPlanError::Failed(why)),
         }
+        Err(HostedPlanError::Failed(
+            "the candidate is on trunk and other writers kept saving; send the call again".into(),
+        ))
     }
 }
 
@@ -189,7 +218,11 @@ struct Done {
     member: String,
 }
 
-fn apply(db: &mut Database, call: &HostedPlanCall) -> Result<Done, HostedPlanError> {
+fn apply(
+    db: &mut Database,
+    composer: &dyn CandidateComposer,
+    call: &HostedPlanCall,
+) -> Result<Done, HostedPlanError> {
     match call {
         HostedPlanCall::OpenTicket {
             ticket,
@@ -223,16 +256,10 @@ fn apply(db: &mut Database, call: &HostedPlanCall) -> Result<Done, HostedPlanErr
                 member: member.clone(),
             })
         }
-        HostedPlanCall::ListTickets {}
-        | HostedPlanCall::ReadTicket { .. }
-        | HostedPlanCall::ReadQueue {} => {
-            Err(HostedPlanError::Invalid("the call is a read".into()))
-        }
-        HostedPlanCall::QueueEnter { .. }
-        | HostedPlanCall::QueueLeave { .. }
-        | HostedPlanCall::QueuePark { .. }
-        | HostedPlanCall::AnswerQuestion { .. } => {
-            Err(HostedPlanUnsupported::RecordsAreNodeLocal.into())
+        read if read.is_read() => Err(HostedPlanError::Invalid("the call is a read".into())),
+        _ => {
+            hosted_plan::require_shared_records(db)?;
+            queue_call(db, composer, call)
         }
     }
 }
@@ -407,6 +434,155 @@ fn close_ticket(db: &mut Database, id: &str, member: &str) -> Result<(), HostedP
             code: "close_refused",
             detail: format!(
                 "force-close --merged ended with exit code {code}, and nothing changed; its reason is in the adapter's log"
+            ),
+            retryable: true,
+        }),
+    }
+}
+
+/// The member a composition is recorded under: the queue composes, and no agent asks for it.
+const THE_QUEUE: &str = "queue";
+
+fn queue_call(
+    db: &mut Database,
+    composer: &dyn CandidateComposer,
+    call: &HostedPlanCall,
+) -> Result<Done, HostedPlanError> {
+    let now = now_secs();
+    let dir = std::env::current_dir().map_err(|e| HostedPlanError::Failed(e.to_string()))?;
+    let done = |verb: &str, ticket: &str, member: &str, reply: HostedPlanReply| Done {
+        reply,
+        subject: format!("{verb} {ticket}"),
+        member: member.to_string(),
+    };
+    let nothing = HostedPlanReply::Done {};
+    match call {
+        HostedPlanCall::QueueEnter {
+            ticket,
+            branch_sha,
+            entered_by,
+        } => {
+            let position = queue::enter(db, ticket, branch_sha, entered_by, now)?;
+            let reply = HostedPlanReply::QueuePosition { position };
+            Ok(done("queue-enter", ticket, entered_by, reply))
+        }
+        HostedPlanCall::QueueLeave { ticket, member } => {
+            queue::leave(db, ticket, &dir)?;
+            Ok(done("queue-leave", ticket, member, nothing))
+        }
+        HostedPlanCall::QueuePark { ticket, term, path } => {
+            queue::park(db, ticket, term, path, now)?;
+            Ok(done("queue-park", ticket, THE_QUEUE, nothing))
+        }
+        HostedPlanCall::AnswerQuestion {
+            ticket,
+            term,
+            resolution_blob,
+            member,
+        } => {
+            queue::answer(db, ticket, term, resolution_blob, member, &dir, now)?;
+            Ok(done("answer-question", ticket, member, nothing))
+        }
+        HostedPlanCall::ComposeCandidate { ticket } => {
+            hosted_plan::find(db, ticket)?;
+            let composed = queue::compose(db, composer, ticket, &dir, now)?;
+            let reply = HostedPlanReply::Candidate {
+                candidate: composed
+                    .name
+                    .and_then(|name| hosted_plan::candidate_of(db, &name)),
+                parked: composed.parked,
+                moved: composed.moved,
+            };
+            Ok(done("compose-candidate", ticket, THE_QUEUE, reply))
+        }
+        HostedPlanCall::AdmitCandidate {
+            ticket,
+            candidate_oid,
+            member,
+        } => {
+            let tickets = admit(db, ticket, candidate_oid, member, now)?;
+            let reply = HostedPlanReply::Landed {
+                trunk_oid: candidate_oid.clone(),
+                tickets,
+            };
+            Ok(done("admit-candidate", ticket, member, reply))
+        }
+        other => Err(HostedPlanError::Invalid(format!(
+            "{other:?} is not a queue call"
+        ))),
+    }
+}
+
+/// Land the candidate of `ticket`, which has to be `candidate`. Returns the tickets that landed.
+///
+/// flowd passed it or it does not land: the verdict comes from flowd's ledger, flowd's policy is asked for
+/// `merge-feature`, and trunk moves by compare-and-swap. This is `merge-feature <name> --batch --no-push`.
+fn admit(
+    db: &mut Database,
+    ticket: &str,
+    candidate: &str,
+    member: &str,
+    now: u64,
+) -> Result<Vec<String>, HostedPlanError> {
+    use forge_core::batches::BatchState;
+    use forge_workflow::batch;
+    let name = queue::candidate_name(ticket);
+    let refused = HostedPlanError::refused;
+    let Some(record) = db.batch(&name).cloned() else {
+        return Err(refused(
+            "no_candidate",
+            format!("{ticket} has no candidate; compose one"),
+        ));
+    };
+    let tickets = record.member_ids();
+    if record.tip_commit != candidate {
+        return Err(refused(
+            "candidate_replaced",
+            format!("the candidate of {ticket} is {} now", record.tip_commit),
+        ));
+    }
+    if record.state == BatchState::Landed {
+        return Ok(tickets);
+    }
+    let trunk = db.effective_default_branch().to_string();
+    if forge_git::git_is_ancestor(candidate, &trunk) {
+        // The landing was cut off after trunk moved: only the record of it is missing.
+        batch::reconcile_batches(db);
+        return Ok(tickets);
+    }
+    if !queue::still_in_line(db, &record) {
+        return Err(refused(
+            "line_changed",
+            format!("a ticket of this candidate left the line or moved; compose {ticket} again"),
+        ));
+    }
+    queue::adopt_tip_verdict(db, &name, now)?;
+    let refusals = batch::batch_refusals(db, &name);
+    if !refusals.is_empty() {
+        let detail = refusals.join("; ");
+        let code = if detail.contains("run-stale") {
+            "trunk_moved"
+        } else {
+            "candidate_not_ready"
+        };
+        return Err(refused(code, detail));
+    }
+    let command = Commands::MergeFeature {
+        id: name,
+        no_push: true,
+        batch: true,
+    };
+    let outcome = forgectl::execute_command(db, command, Some(&caller(member)), now);
+    match outcome.exit_code() {
+        0 => Ok(tickets),
+        EXIT_CAPABILITY => Err(HostedPlanError::Forbidden {
+            code: "gate_refused",
+            detail: "flowd's policy refuses merge-feature for this program".into(),
+        }),
+        code => Err(HostedPlanError::Refused {
+            code: "admission_refused",
+            detail: format!(
+                "merge-feature --batch ended with exit code {code}, and trunk did not move; its reason is in the adapter's log"
             ),
             retryable: true,
         }),

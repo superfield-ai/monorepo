@@ -106,6 +106,12 @@ pub struct Database {
     /// this node's own (`ctl-shared-batch-and-queue-records`, [`crate::plan::shared`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub records_shared: bool,
+    /// Tickets out of the line until a conflict is answered, by ticket. Saved in a shared plan only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub parked: HashMap<String, crate::types::ParkedTicket>,
+    /// The answers, by term. Saved in a shared plan only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub answers: HashMap<String, crate::types::TermAnswer>,
 
     /// What the plan store looked like when this database was loaded.
     ///

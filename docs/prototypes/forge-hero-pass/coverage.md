@@ -19,10 +19,10 @@ Each feature has one standing:
 | -------- | ----------- | ----- | ------- | ------------ | ----- |
 | Platform | 1           | 8     | 3       | 1            | 13    |
 | Sharp    | 1           | 3     | 4       | 0            | 8     |
-| ctl      | 2           | 5     | 1       | 2            | 10    |
+| ctl      | 3           | 4     | 1       | 2            | 10    |
 | FastEnv  | 0           | 1     | 2       | 0            | 3     |
 | Melt     | 0           | 1     | 2       | 0            | 3     |
-| All      | 4           | 18    | 12      | 3            | 37    |
+| All      | 5           | 17    | 12      | 3            | 37    |
 
 ### Platform
 
@@ -63,7 +63,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | -------------------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `ctl-hosted-plan-adapter`                    | Implemented  | `ctl/crates/hosted-plan`: `StoreService`, the program `forgectl-hosted-plan`. `ctl/crates/core/src/hosted_plan.rs`. `ctl/crates/ci/src/hosted_plan_adapter.rs`: `answer`, `serve` | Implemented, compile only, untested. Opens, edits, lists, reads and closes tickets over loopback HTTP. Closing is `force-close --merged` only. Queue writes refuse. Nothing starts the program         |
 | `ctl-shared-batch-and-queue-records`         | Implemented  | `ctl/crates/core/src/plan/shared.rs`, `Database::share_records`                                                                                                                   | Implemented, compile only, untested. The records are plan files under the plan store's compare-and-swap. The move is opt-in: `forgectl-hosted-plan --share-records`. Any other plan keeps `local.json` |
-| `ctl-serial-queue-for-hosted-plan`           | Mixed        | `ctl/crates/core/src/hosted_plan.rs`: `next_candidate`, `HostedQueueEntry`                                                                                                        | The serial head of a supplied line is implemented. Batching refuses. No queue is read                                                                                                                  |
+| `ctl-serial-queue-for-hosted-plan`           | Implemented  | `ctl/crates/workflow/src/hosted_queue.rs`: `CandidateComposer`, `PlainGit`, `compose`, `adopt_tip_verdict`                                                                        | Implemented, compile only, untested. Enter, leave, park, answer, compose and admit. Only flowd's run ledger makes a candidate green. Needs a plan with shared records                                  |
 | `flowd-protected-install-on-hosted-platform` | No code seam | Breadcrumb in `ctl/crates/sandbox/src/protected_runner.rs`                                                                                                                        | Omitted as code. It is an operator step on a dedicated host. The one feature of this list that is in the live plan                                                                                     |
 | `flowd-workflow-registration-by-call`        | Mixed        | `ctl/crates/flowd-protocol/src/forge_host.rs`: `check_registration`, `register_workflow`                                                                                          | The check of a registration against its file is implemented. Registering refuses                                                                                                                       |
 | `flowd-fastenv-sandbox-parity`               | No code seam | Breadcrumb in `ctl/crates/sandbox/src/backend.rs`                                                                                                                                 | Omitted as code. A backend already exists. The missing part is a parity proof, which needs runs                                                                                                        |

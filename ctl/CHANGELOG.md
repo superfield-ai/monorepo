@@ -25,6 +25,10 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   (`ctl-shared-batch-and-queue-records`). It is opt-in, one way and untested.
   A `forgectl` older than this ignores the moved records. Any other plan stays
   as it was.
+- A hosted plan has a serial queue (`ctl-serial-queue-for-hosted-plan`):
+  enter, leave, park, answer, compose a candidate and admit it. The candidate
+  is the batch `queue-<ticket>`, so `run-ci --batch` tests it. Only a pass in
+  flowd's run ledger admits it. It needs a plan with shared records. Untested.
 
 ## 0.25.0
 

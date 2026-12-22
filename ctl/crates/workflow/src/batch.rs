@@ -697,6 +697,8 @@ pub fn complete_batch(db: &mut Database, name: &str, new_trunk: &str) -> Vec<(St
             f.status = FeatureStatus::Merged;
             forge_core::release_claim(f);
         }
+        // A member of a hosted queue's candidate is in the line until it lands (`crate::hosted_queue`).
+        db.queue_remove(&member.id);
         landed.push((member.id.clone(), member.branch.clone()));
     }
     record.landed = Some(AdmissionRecord {

@@ -15,6 +15,8 @@ forge-core = { path = "../core" }
 forge-git = { path = "../git" }
 # The route and the listener (`forge_ci::hosted_plan_adapter`).
 forge-ci = { path = "../ci" }
+# The queue's rules and its composer (`forge_workflow::hosted_queue`).
+forge-workflow = { path = "../workflow" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 

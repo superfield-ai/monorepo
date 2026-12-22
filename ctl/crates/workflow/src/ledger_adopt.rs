@@ -82,6 +82,11 @@ fn line_command(source: Option<&str>) -> Option<&str> {
     source[at + COMMAND_MARK.len()..].split_whitespace().next()
 }
 
+/// Whether a ledger line covers one part of a run: a light profile, or one command of a scoped run.
+pub(crate) fn line_is_partial(source: Option<&str>) -> bool {
+    line_profile(source).is_some() || line_command(source).is_some()
+}
+
 /// The profile label of an adopted line that carries no mark.
 const UNKNOWN_PROFILE: &str = "unknown";
 

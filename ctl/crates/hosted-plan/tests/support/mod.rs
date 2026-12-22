@@ -131,6 +131,30 @@ impl World {
         self
     }
 
+    /// The line flowd's own ledger holds after a run on `sha` ended with `exit_code`.
+    pub fn ledger_line(&self, sha: &str, exit_code: i32) {
+        let line = forge_flowd::ledger::RunLedgerLine {
+            ts: forge_flowd::ledger::now_ts(),
+            run_id: format!("test-run-{}", unique()),
+            // SAFETY: getuid cannot fail and touches no memory.
+            uid: unsafe { libc::getuid() },
+            project: "proj".into(),
+            sha: sha.into(),
+            workflow_hash: forge_core::config::ci_cost_workflow_hash_of(None).unwrap(),
+            step_id: "ci".into(),
+            exit_code: Some(exit_code),
+            duration_ms: 1,
+            secrets: vec![],
+            network: false,
+            profile: Default::default(),
+            execution_profile: forge_flowd::profile_limits::DEFAULT_PROFILE_NAME.into(),
+            workflow_source: None,
+            group: None,
+            stopped_by: None,
+        };
+        forge_flowd::ledger::append(&self.root.join("flowd/log"), &line).unwrap();
+    }
+
     /// The store as any forgectl on this node reads it.
     pub fn database(&self) -> Database {
         Database::load_with_config(&self.store, Config::default()).unwrap()
@@ -159,11 +183,17 @@ impl World {
         command
     }
 
+    /// The program on a plan whose queue and batch records are shared.
     pub fn start(&self) -> Adapter {
+        self.start_with(&["--share-records"])
+    }
+
+    pub fn start_with(&self, extra: &[&str]) -> Adapter {
         let log = self.root.join(format!("adapter-{}.log", unique()));
         let file = std::fs::File::create(&log).unwrap();
         let mut child = self
             .program("127.0.0.1:0")
+            .args(extra)
             .stdout(file.try_clone().unwrap())
             .stderr(file)
             .spawn()
