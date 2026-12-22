@@ -1,8 +1,8 @@
 //! Forge jobs in Melt's words, so that Platform reaches FastEnv through Melt and names no fastenv type.
 //!
-//! Hero Pass scaffold (`docs/prototypes/forge-hero-pass/README.md`). It plans nothing a provider runs: no
-//! `Runtime`, `LocalProvider`, `JobHost` or `melt deploy` path calls it, and [`plan`] starts no job. It only
-//! asks `fastenv::forge_ci` whether each piece is proven and returns every refusal by name.
+//! Hero Pass code (`docs/prototypes/forge-hero-pass/README.md`): compile only, untested. No `Runtime`,
+//! `LocalProvider` or `melt deploy` path calls it. [`plan`] starts no job and asks only whether each piece is
+//! proven. [`ForgeJobs`] plans a job against a live server and submits it, and every refusal has a name.
 //!
 //! `scripts/product-deps.toml` lets Platform link Melt and not FastEnv, so this module is the one way from
 //! the forge to the runtime, as `native_job::JobHost` is for tasks.
@@ -11,14 +11,24 @@ use fastenv::forge_ci;
 
 use crate::native_job::SourceMount;
 
+mod reads;
+mod run;
+
+pub use reads::{StepReadRecord, StepReadRecords, StepReads};
+pub use run::{
+    cache_restore, CacheRestore, ForgeJobRequest, ForgeJobs, ForgeStanding, ForgeVolume,
+    ForgeVolumes, PlannedForgeJob, VolumeBudget,
+};
+
 // Plan: melt-runtime-forge-jobs (forge plan §4.2, §4.7; decision 4)
 // Intent: Platform names a job's role and its volumes, and Melt answers with the mounts and with what the
 //         runtime has not proven.
 // Approach: a forge job is a `native_job::JobSpec` with two more mounts. The store is read-only for every
-//           role but the trunk warm build (plan §4.7, item 4: only trunk writes it). A real plan would be
-//           started through `native_job::JobHost`.
-// Status: refuses. `plan` always returns at least one refusal, because CI
-//         parity is not proven. `JobSpec` has no field for a second pair of mounts yet.
+//           role but the trunk warm build (plan §4.7, item 4: only trunk writes it). `ForgeJobs` starts it through
+//           `native_job::NativeJobs`, with the two mounts beside the ones `JobSpec` names.
+// Status: implemented, compile only, untested. `plan` still always refuses, because CI parity is not proven.
+//         `ForgeJobs::plan` accepts a job only as advisory. The live server must have proven the job's profile, and
+//         no server proves `native-worker` today. No job has been submitted.
 /// What a forge job is for. The role decides who may write the compile store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForgeJobRole {
@@ -112,17 +122,24 @@ pub fn plan(
 }
 
 /// The files one step of a job read, for CI memory of a check that is not a Rust test. `Ok` only with a
-/// complete record. Always refused today.
+/// complete record. Always refused: the runtime keeps no record. [`StepReadRecords::complete`] reads the kept ones.
 pub fn complete_step_reads(
     incarnation: &str,
     step_id: &str,
 ) -> Result<Vec<String>, ForgeJobRefusal> {
     let reads = forge_ci::step_reads(incarnation, step_id)
         .map_err(|e| refusal("step-reads-not-recorded", e))?;
-    if !reads.complete {
+    complete_paths(reads)
+}
+
+fn complete_paths(reads: forge_ci::StepReadSet) -> Result<Vec<String>, ForgeJobRefusal> {
+    if !reads.complete || !reads.gaps.is_empty() {
         return Err(ForgeJobRefusal {
             code: "step-reads-incomplete",
-            message: format!("the read record of step {step_id} is partial, so it proves nothing"),
+            message: format!(
+                "the read record of step {} is partial, so it proves nothing: {:?}",
+                reads.step_id, reads.gaps
+            ),
         });
     }
     Ok(reads.paths)
