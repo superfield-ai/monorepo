@@ -239,7 +239,7 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "tickets::PlanStore::open",
         None,
         Some("forge.ticket.open"),
-        "Open a ticket for a pushed branch. Needs an Idempotency-Key header.",
+        "Open a ticket for a pushed branch. The answer names the open tickets that write the same paths. Needs an Idempotency-Key header.",
     ),
     command(
         "tickets.edit",
@@ -319,7 +319,7 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "/v1/projects/:id/queue/candidates/:ticket",
         "queue::MergeQueue::candidate",
         None,
-        "The candidate the queue holds for a ticket.",
+        "The candidate the queue holds for a ticket. An agent also reads the full ids and the runs that queue.land takes.",
     ),
     read(
         "queue.questions",

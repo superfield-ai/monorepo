@@ -868,11 +868,29 @@ impl Forge {
                     .and_then(|plan| plan.candidate(project, ticket))
                     .map_err(refusal)?;
                 // ctl's verdict is what ctl recorded. It is not a green: only a protected receipt makes one.
-                json!({ "candidate": found.map(|c| json!({
-                    "name": c.name, "trunk": short(&c.trunk_oid), "candidate": short(&c.candidate_oid),
-                    "tickets": c.tickets, "ctl_recorded_verdict": c.verdict, "landed": c.landed,
-                    "green_by_receipt": false,
-                })) })
+                match found {
+                    None => json!({ "candidate": null }),
+                    Some(c) => {
+                        let runs = self.candidate_runs(project, &c.candidate_oid)?;
+                        let stored = runs.iter().any(|r| r["receipt_stored"] == true);
+                        let mut doc = json!({
+                            "name": c.name, "trunk": short(&c.trunk_oid), "candidate": short(&c.candidate_oid),
+                            "tickets": c.tickets, "ctl_recorded_verdict": c.verdict, "landed": c.landed,
+                            // A stored receipt for this very commit and workflow. `queue.land` verifies it again.
+                            "green_by_receipt": stored,
+                        });
+                        // Plan: platform-forge-serial-queue (review of 1ecbaf46f, finding 2)
+                        // Intent: an agent lands from this one read: `queue.land` takes `candidate_oid` and a run's
+                        //         `request_id` as they stand here. A browser keeps the short ids and gets no run id.
+                        // Status: implemented, compile only, untested.
+                        if who.agent.is_some() {
+                            doc["candidate_oid"] = c.candidate_oid.as_str().into();
+                            doc["trunk_oid"] = c.trunk_oid.as_str().into();
+                            doc["runs"] = runs.into();
+                        }
+                        json!({ "candidate": doc })
+                    }
+                }
             }
             "queue.questions" => {
                 let list = self.questions(project, after).map_err(refusal)?;
@@ -1222,6 +1240,34 @@ impl Forge {
         .map_err(refusal)
     }
 
+    /// The CI runs of this project on one commit, newest first, at most twenty. `receipt_stored` is true when Platform
+    /// verified and stored a receipt for this very commit and the run's own workflow digest.
+    fn candidate_runs(&self, project: &ProjectRef, oid: &str) -> Result<Vec<Value>, Answer> {
+        let r = self
+            .connection()?
+            .query(
+                "select r.request_id::text, r.status, c.receipt_digest
+                 from service_requests r
+                 left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
+                     and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
+                 where r.tenant_id = $1::uuid and r.project_id = $2::uuid and r.kind = 'ci' and r.commit_sha = $3
+                 order by r.created_at desc, r.request_id desc limit 20",
+                &[
+                    Some(&project.tenant.to_string()),
+                    Some(&project.project.to_string()),
+                    Some(oid),
+                ],
+            )
+            .map_err(dave::pg)?;
+        Ok(r.rows
+            .iter()
+            .map(|row| {
+                let stored = row[1].as_deref() == Some("succeeded") && row[2].is_some();
+                json!({ "request_id": row[0], "status": row[1], "receipt_stored": stored })
+            })
+            .collect())
+    }
+
     /// What Platform stored for a run of this project and this repository that it ended as green.
     fn green_row(
         &self,
@@ -1474,7 +1520,18 @@ impl Forge {
                     fields: b.fields,
                 };
                 let opened = plan.open(&by, &open).map_err(refusal)?;
-                (201, json!({ "ticket": ticket_json(&opened) }))
+                // Plan: platform-forge-tickets (forge plan §4.9 step 2; review of 1ecbaf46f, finding 3)
+                // Intent: the agent that opens a ticket hears at once which open tickets write the same paths.
+                // Status: implemented, compile only, untested. The ticket is open by now, so a comparison that
+                //         fails is told and never read as "no overlap".
+                let overlaps = match self.overlaps(project, &opened.id) {
+                    Ok(found) => json!({ "available": true, "found": found }),
+                    Err((_, why)) => json!({ "available": false, "why": why }),
+                };
+                (
+                    201,
+                    json!({ "ticket": ticket_json(&opened), "overlaps": overlaps }),
+                )
             }
             "tickets.edit" => {
                 let b: EditBody = body(input)?;
