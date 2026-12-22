@@ -76,6 +76,42 @@ impl std::fmt::Debug for TlsConfig {
     }
 }
 
+/// Lets a test act on the thread that checks a socket, immediately before the `peek`. The hook gets the read timeout
+/// the socket has at that moment.
+#[cfg(test)]
+pub(crate) mod peek_hook {
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    type Hook = Box<dyn Fn(Option<Duration>)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Clears the hook when dropped.
+    pub(crate) struct Installed;
+
+    pub(crate) fn install(hook: impl Fn(Option<Duration>) + 'static) -> Installed {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        Installed
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            HOOK.with(|h| h.borrow_mut().take());
+        }
+    }
+
+    pub(super) fn call(read_timeout: Option<Duration>) {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook(read_timeout);
+            }
+        });
+    }
+}
+
 /// The socket a `Connection` talks over, plain or wrapped in TLS.
 pub(crate) enum Stream {
     Plain(TcpStream),
@@ -100,18 +136,16 @@ impl Stream {
 
     pub(crate) fn peer_closed(&self) -> bool {
         let socket = self.tcp();
-        let Ok(old_timeout) = socket.read_timeout() else {
-            return true;
-        };
-        if socket
-            .set_read_timeout(Some(Duration::from_millis(1)))
-            .is_err()
-        {
+        // Look at what has arrived, without waiting for more. The socket is in blocking mode, and is again on return.
+        // Its read timeout is not touched.
+        if socket.set_nonblocking(true).is_err() {
             return true;
         }
         let mut byte = [0u8; 1];
+        #[cfg(test)]
+        peek_hook::call(socket.read_timeout().ok().flatten());
         let result = socket.peek(&mut byte);
-        if socket.set_read_timeout(old_timeout).is_err() {
+        if socket.set_nonblocking(false).is_err() {
             return true;
         }
         match result {
@@ -121,14 +155,7 @@ impl Stream {
             // pg_terminate_backend: it sends FATAL first and closes afterwards, so the socket
             // can look open for a while. Notices and parameter status changes are harmless.
             Ok(_) => byte[0] == b'E',
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                false
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
             Err(_) => true,
         }
     }
@@ -167,6 +194,64 @@ impl Write for Stream {
         match self {
             Stream::Plain(s) => s.flush(),
             Stream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+
+    /// A plain stream over a socket pair, built as `dial` in conn.rs builds the local socket, and the peer's end.
+    fn pair() -> (Stream, UnixStream) {
+        let (ours, peer) = UnixStream::pair().unwrap();
+        (Stream::Plain(TcpStream::from(OwnedFd::from(ours))), peer)
+    }
+
+    #[test]
+    fn peer_closed_sets_no_timeout_and_returns_on_a_silent_socket() {
+        let (stream, _peer) = pair();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let record = seen.clone();
+        let _hook = peek_hook::install(move |t| record.borrow_mut().push(t));
+        // With no read timeout, a blocking peek could never return here.
+        stream.set_read_timeout(None).unwrap();
+        let closed = stream.peer_closed();
+        assert_eq!(
+            *seen.borrow(),
+            [None],
+            "a read timeout was set for the peek"
+        );
+        assert!(!closed);
+        assert_eq!(stream.read_timeout().unwrap(), None);
+
+        let five = Some(Duration::from_secs(5));
+        stream.set_read_timeout(five).unwrap();
+        assert!(!stream.peer_closed());
+        assert_eq!(*seen.borrow(), [None, five]);
+        assert_eq!(stream.read_timeout().unwrap(), five);
+    }
+
+    #[test]
+    fn peer_closed_keeps_its_answers() {
+        let (stream, peer) = pair();
+        drop(peer);
+        assert!(stream.peer_closed(), "end of file");
+
+        // A peer that closes with a byte unread gives ECONNRESET on Linux.
+        let (mut stream, peer) = pair();
+        stream.write_all(b"x").unwrap();
+        drop(peer);
+        assert!(stream.peer_closed(), "connection reset");
+
+        for (byte, closed) in [(b'E', true), (b'N', false), (b'S', false)] {
+            let (stream, mut peer) = pair();
+            peer.write_all(&[byte]).unwrap();
+            assert_eq!(stream.peer_closed(), closed, "waiting {}", byte as char);
         }
     }
 }

@@ -57,6 +57,23 @@ fn pool_reuses_limits_and_drops_broken_connections() {
 }
 
 #[test]
+fn a_reused_connection_still_waits_for_a_slow_answer() {
+    let pg = shared().scope();
+    let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
+    let wait = Duration::from_secs(5);
+    let pid = |c: &mut melt_pg::Pooled| {
+        c.query("select pg_backend_pid()::text", &[]).unwrap().rows[0][0].clone()
+    };
+    let mut first = pool.get(wait).unwrap();
+    let opened = pid(&mut first);
+    drop(first);
+    let mut again = pool.get(wait).unwrap();
+    // The server cannot answer before 300 ms, so a socket left nonblocking fails here.
+    again.query("select pg_sleep(0.3)", &[]).unwrap();
+    assert_eq!(pid(&mut again), opened, "the same connection");
+}
+
+#[test]
 fn waiting_checkout_wakes_when_a_connection_returns() {
     let pg = shared().scope();
     let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
