@@ -5,7 +5,7 @@ use crate::depinfo;
 use crate::key;
 use crate::paths::{self, Rewrites};
 use crate::store::{self, Meta, Store, OUT_MARK};
-use crate::uses;
+use crate::{uses, warm};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -275,6 +275,14 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
     if std::fs::create_dir_all(&store_dir).is_err() {
         return passthrough(rustc, args);
     }
+    // `rustc-cache-warm-from-landed-candidate`: no build writes a trunk-only
+    // store, whatever its environment says. Nothing is logged in it either.
+    if warm::is_trunk_only(&store_dir) {
+        if let Some(events) = std::env::var_os("FORGE_RUSTC_CACHE_EVENTS") {
+            record_event(Path::new(&events), "pass\tstore-is-trunk-only\t-");
+        }
+        return passthrough(rustc, args);
+    }
     // `rustc-cache-free-by-reference`: the commit whose build this is.
     let commit = uses::commit_from_env().filter(|c| uses::mark_commit(&store_dir, c).is_ok());
     let parsed = match args::parse(args) {
@@ -324,13 +332,14 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         .filter(|d| *d != store_dir)
         .map(|d| Store::new(&d));
     let found = store.lookup(&key).map(|f| (f, false)).or_else(|| {
-        let found = read_only.as_ref()?.lookup(&key)?;
+        let shared = read_only.as_ref()?;
+        let found = shared.lookup(&key)?;
         // This side cannot write the read-only store, so the use waits in
-        // its own store for whoever reads both.
-        if commit.is_some() {
-            let _ = uses::record_borrowed(&store_dir, &key);
-        }
-        Some((found, true))
+        // its own store until the build is closed. An entry of a
+        // trunk-only store is not used at all when the use cannot be
+        // named: the store is freed by reference.
+        let named = commit.is_some() && uses::record_borrowed(&store_dir, &key).is_ok();
+        (named || !warm::is_trunk_only(shared.root())).then_some((found, true))
     });
     if let Some(((meta, entry), from_read_only)) = found {
         let _ = std::fs::create_dir_all(&out_dir);

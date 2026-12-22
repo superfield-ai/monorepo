@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
-use crate::{evict, uses};
+use crate::{evict, uses, warm};
 
 /// Why nothing was freed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +27,10 @@ pub enum LiveRefsRefused {
     /// These live commits have no recorded build here. What they use is
     /// unknown, so no entry can be called dead.
     UnrecordedCommits(Vec<String>),
+    /// These builds of live commits have not reported what they used.
+    UnsettledBuilds(Vec<String>),
+    /// The store's build records cannot be read.
+    Unreadable(String),
 }
 
 impl fmt::Display for LiveRefsRefused {
@@ -46,6 +50,14 @@ impl fmt::Display for LiveRefsRefused {
                 c.join(", "),
                 uses::COMMIT_ENV
             ),
+            LiveRefsRefused::UnsettledBuilds(b) => write!(
+                f,
+                "these builds of live commits are not closed, so what they used is unknown: {}",
+                b.join(", ")
+            ),
+            LiveRefsRefused::Unreadable(why) => {
+                write!(f, "the build records are unreadable: {why}")
+            }
         }
     }
 }
@@ -80,6 +92,15 @@ impl LiveCommits {
         let all = self.all();
         if let Some(bad) = all.iter().find(|c| !uses::is_commit(c)) {
             return Err(LiveRefsRefused::NotACommit(bad.to_string()));
+        }
+        let unsettled = warm::unsettled_builds(store)
+            .map_err(LiveRefsRefused::Unreadable)?
+            .into_iter()
+            .filter(|(_, commit)| all.contains(commit))
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        if !unsettled.is_empty() {
+            return Err(LiveRefsRefused::UnsettledBuilds(unsettled));
         }
         let unrecorded: Vec<String> = all
             .iter()

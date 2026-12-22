@@ -1,7 +1,11 @@
 //! The subcommands a job runner or a hosted forge calls on a store. They run
-//! outside every job (docs/technical/rustc-cache.md, "Freed by reference").
+//! outside every job (`warm`, and docs/technical/rustc-cache.md, "Freed by reference").
 //!
 //! ```text
+//! forge-rustc-cache make-trunk-only --store S --repository R --trunk refs/heads/main
+//! forge-rustc-cache open-build  --store S --id ID --checkout DIR --job-store DIR
+//! forge-rustc-cache close-build --store S --id ID --outcome passed|failed
+//! forge-rustc-cache warm        --store S --id ID
 //! forge-rustc-cache record-uses --store S --job-store DIR --commit COMMIT
 //! forge-rustc-cache free        --store S --trunk COMMIT [--ticket C]... [--candidate C]... [--never-built C]...
 //! ```
@@ -16,8 +20,16 @@ use serde_json::json;
 
 use crate::live_refs::{free_by_reference, LiveCommits};
 use crate::uses;
+use crate::warm::{self, Outcome};
 
-const COMMANDS: [&str; 2] = ["record-uses", "free"];
+const COMMANDS: [&str; 6] = [
+    "make-trunk-only",
+    "open-build",
+    "close-build",
+    "warm",
+    "record-uses",
+    "free",
+];
 
 struct Flags(Vec<(String, OsString)>);
 
@@ -87,14 +99,60 @@ fn refused(e: impl std::fmt::Display) -> Failure {
 
 fn dispatch(command: &str, args: &[OsString]) -> Result<serde_json::Value, Failure> {
     match command {
-        "record-uses" => {
-            let f = Flags::parse(args, &["--store", "--job-store", "--commit"])?;
-            let n = uses::record_job(
+        "make-trunk-only" => {
+            let f = Flags::parse(args, &["--store", "--repository", "--trunk"])?;
+            warm::make_trunk_only(
                 &f.path("--store")?,
-                &f.path("--job-store")?,
-                &f.text("--commit")?,
+                &f.path("--repository")?,
+                &f.text("--trunk")?,
             )
             .map_err(refused)?;
+            Ok(json!({ "trunk_only": true }))
+        }
+        "open-build" => {
+            let f = Flags::parse(args, &["--store", "--id", "--checkout", "--job-store"])?;
+            let commit = warm::open_build(
+                &f.path("--store")?,
+                &f.text("--id")?,
+                &f.path("--checkout")?,
+                &f.path("--job-store")?,
+            )
+            .map_err(refused)?;
+            Ok(json!({ "commit": commit }))
+        }
+        "close-build" => {
+            let f = Flags::parse(args, &["--store", "--id", "--outcome"])?;
+            let outcome = match f.text("--outcome")?.as_str() {
+                "passed" => Outcome::Passed,
+                "failed" => Outcome::Failed,
+                other => {
+                    return Err(Failure::Usage(format!(
+                        "--outcome is passed or failed, not {other:?}"
+                    )))
+                }
+            };
+            let b = warm::close_build(&f.path("--store")?, &f.text("--id")?, outcome)
+                .map_err(refused)?;
+            Ok(json!({ "commit": b.commit, "outcome": b.outcome }))
+        }
+        "warm" => {
+            let f = Flags::parse(args, &["--store", "--id"])?;
+            let w = warm::warm(&f.path("--store")?, &f.text("--id")?).map_err(refused)?;
+            Ok(json!({
+                "added": w.added, "added_bytes": w.added_bytes,
+                "present": w.present, "refused": w.refused,
+            }))
+        }
+        "record-uses" => {
+            let f = Flags::parse(args, &["--store", "--job-store", "--commit"])?;
+            let store = f.path("--store")?;
+            if warm::is_trunk_only(&store) {
+                return Err(Failure::Refused(
+                    "a trunk-only store records a job's uses with close-build".to_string(),
+                ));
+            }
+            let n = uses::record_job(&store, &f.path("--job-store")?, &f.text("--commit")?)
+                .map_err(refused)?;
             Ok(json!({ "recorded": n }))
         }
         _ => {
