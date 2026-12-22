@@ -23,7 +23,9 @@ use forge_workflow::hosted_queue::{self as queue, CandidateComposer, PlainGit};
 use forgectl::{now_secs, Commands};
 
 mod flowd_calls;
+mod remote;
 pub use flowd_calls::FlowdCalls;
+pub use remote::Remote;
 
 /// The trailer that names a hosted call on the plan commit it made.
 pub const CALL_TRAILER: &str = "Hosted-Call";
@@ -48,6 +50,8 @@ pub struct StoreService {
     composer: Box<dyn CandidateComposer>,
     /// The flowd that holds the project's workflows. `None` refuses those calls.
     flowd: Option<FlowdCalls>,
+    /// Where agents push and candidates are published. `None` works on the checkout as it is.
+    remote: Option<Remote>,
     /// One write at a time in this process, so a repeat that arrives while the first is still running waits for it
     /// and then finds its record. Writers in other processes are the store's to arbitrate.
     writing: Mutex<()>,
@@ -80,6 +84,7 @@ impl StoreService {
             store,
             composer: Box::new(PlainGit),
             flowd: None,
+            remote: None,
             writing: Mutex::new(()),
         };
         if share_records {
@@ -119,6 +124,12 @@ impl StoreService {
     /// Pass the workflow calls on to `flowd`.
     pub fn with_flowd(mut self, flowd: FlowdCalls) -> StoreService {
         self.flowd = Some(flowd);
+        self
+    }
+
+    /// Read pushed branches from `remote`, and publish candidates there.
+    pub fn with_remote(mut self, remote: Remote) -> StoreService {
+        self.remote = Some(remote);
         self
     }
 
@@ -170,6 +181,9 @@ impl StoreService {
                     ))
                 });
         }
+        if let Some(remote) = &self.remote {
+            remote.before(&self.load()?, &request.call)?;
+        }
         // An admission moves trunk before its save. A save that is refused after that must not answer "nothing
         // changed", so the call goes on from what is there: it finds its candidate on trunk and records it.
         let landing = matches!(request.call, HostedPlanCall::AdmitCandidate { .. });
@@ -188,7 +202,12 @@ impl StoreService {
                 ],
             });
             match db.save(&self.store) {
-                Ok(()) => return Ok(done.reply),
+                Ok(()) => {
+                    if let Some(remote) = &self.remote {
+                        remote.after(&db, &request.call)?;
+                    }
+                    return Ok(done.reply);
+                }
                 Err(_) if landing && db.last_save_outcome() == SaveOutcome::Refused => {}
                 Err(why) if db.last_save_outcome() == SaveOutcome::Refused => {
                     return Err(HostedPlanError::LostWrite(why))

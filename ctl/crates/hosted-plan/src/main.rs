@@ -1,6 +1,6 @@
 //! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
 //!
-//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--share-records] [--sharp <program>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>]]`
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>]]`
 //!
 //! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
 //! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
@@ -11,6 +11,10 @@
 //! `--sharp` names the `sharp` program that merges the tickets of a candidate. Without it plain Git merges them, and
 //! every text conflict is a question.
 //!
+//! `--remote` names a Git remote of the checkout: the hosted service's, where agents push. The queue then reads their
+//! branches from it and pushes each candidate's branch to it. The remote's credential is the checkout's own. Without it
+//! nothing is fetched or pushed.
+//!
 //! `--flowd` names the flowd v2 listener that registers this project's workflows. The three flags beside it are then
 //! required: its installation id, the certificate it is trusted by, and the credential of the session its policy
 //! names. The project has the same id in flowd. Without `--flowd` the workflow calls are refused. It is not read from
@@ -20,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use forge_ci::hosted_plan_adapter::{parse_listen, serve};
-use forge_hosted_plan::{FlowdCalls, StoreService};
+use forge_hosted_plan::{FlowdCalls, Remote, StoreService};
 use forge_workflow::hosted_queue::SharpProgram;
 
 fn main() {
@@ -34,7 +38,7 @@ fn run() -> Result<(), String> {
     let (mut listen, mut project, mut repo, mut db, mut sharp) = (None, None, None, None, None);
     let (mut flowd, mut installation, mut trust, mut credential, mut tls_domain) =
         (None, None, None, None, None);
-    let mut share_records = false;
+    let (mut remote, mut share_records) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--share-records" {
@@ -47,6 +51,7 @@ fn run() -> Result<(), String> {
             "--repo" => &mut repo,
             "--db" => &mut db,
             "--sharp" => &mut sharp,
+            "--remote" => &mut remote,
             "--flowd" => &mut flowd,
             "--flowd-installation" => &mut installation,
             "--flowd-trust" => &mut trust,
@@ -78,10 +83,16 @@ fn run() -> Result<(), String> {
                     .into(),
             ),
         };
+    let remote = remote
+        .map(|name: String| Remote::new(&repo, &name))
+        .transpose()?;
     std::env::set_current_dir(&repo).map_err(|e| format!("--repo {}: {e}", repo.display()))?;
     let mut service = StoreService::open(&project, db, share_records)?;
     if let Some(program) = sharp {
         service = service.with_composer(Box::new(SharpProgram { program }));
+    }
+    if let Some(remote) = remote {
+        service = service.with_remote(remote);
     }
     if let Some(flowd) = flowd {
         service = service.with_flowd(flowd);
