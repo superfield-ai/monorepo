@@ -177,6 +177,14 @@ fn refused(waits_on: &'static str, e: sharp_forge::ForgeUnsupported) -> ForgeErr
         .into()
 }
 
+/// A refusal Sharp names stays a refusal. Anything else is a failure.
+fn sharp_error(waits_on: &'static str, e: sharp_forge::ForgeError) -> ForgeError {
+    match e {
+        sharp_forge::ForgeError::Unsupported(u) => refused(waits_on, u),
+        e => failed(e),
+    }
+}
+
 fn failed(e: sharp_forge::ForgeError) -> ForgeError {
     ForgeError::failed("forge_sharp_read_failed", e)
 }
@@ -264,8 +272,8 @@ impl MergeEngine for SharpEngine {
         members: &[QueueEntry],
     ) -> Result<Candidate, ForgeError> {
         let request = self.request(repo, trunk, members)?;
-        sharp_forge::require_plain_push_merge()
-            .map_err(|e| refused("sharp-forge-plain-push-merge", e))?;
+        sharp_forge::require_plain_push_merge(&request.repo)
+            .map_err(|e| sharp_error("sharp-forge-plain-push-merge", e))?;
         let report = sharp_forge::compose_candidate(&request)
             .map_err(|e| refused("sharp-forge-compose-candidate", e))?;
         let mut candidate = Candidate {

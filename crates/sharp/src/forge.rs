@@ -27,8 +27,10 @@ use crate::symbol_graph::SymbolSelection;
 pub enum ForgeUnsupported {
     #[error("sharp composes no queue candidate: it merges one branch over one target")]
     NoBatchCompose,
-    #[error("sharp's operation log and undo assume sharp moved every ref, which a plain git push does not")]
-    PlainPushWritesNoOperationLog,
+    #[error("a push to this repository can write refs/sharp or refs/notes/sharp, which sharp trusts: prepare_plain_push was not run, or could not close it")]
+    PushMayWriteSharpRefs,
+    #[error("{0} was here before pushes to sharp's own refs were closed, so nobody can say who wrote it")]
+    SharpRefsBeforeGuard(String),
     #[error("sharp resolutions are local notes: they do not travel over push or fetch, and no server keeps them")]
     ResolutionsAreLocal,
     #[error("equivalence by meaning covers rust only")]
@@ -81,15 +83,53 @@ fn commit(repo: &Repo, oid: &str) -> Result<gitlib::Commit, ForgeError> {
     Ok(gitlib::read_commit(repo, id)?)
 }
 
-// Plan: sharp-forge-plain-push-merge (forge plan section 5 Sharp; decision 9; section 4.9 step 3)
-// Intent: agents push with plain Git and never install Sharp, so every merge verb must work on refs Sharp did
-//         not move. The write set of a pushed branch is the first such read.
-// Approach: `write_set` diffs the merge base against the head, so work trunk gained since is not counted, and
-//           names both paths of a rename. It repeats `changeset::changed_paths` over `gitlib`, because
-//           `changeset` is behind the feature. The operation log then gains an entry kind for "a ref another
-//           writer moved", or `undo` is scoped to the landings Sharp made.
-// Status: `write_set` is implemented, untested, and called only by Platform's isolated library.
-//         `require_plain_push_merge` refuses: `land`, `undo` and the operation log are unchanged.
+// Plan: sharp-forge-plain-push-merge (forge plan §5 Sharp; decision 9; §4.9 step 3)
+// Intent: agents push with plain Git and never install Sharp, so every merge verb works on refs Sharp did not
+//         move.
+// Approach: the verbs read commits and trees. A missing trailer, note or operation is normal. What Sharp does
+//           trust is its own refs, so a push must not write them: `prepare_plain_push` has git refuse it, and
+//           `require_plain_push_merge` checks that before a consumer merges. The operation log names only what
+//           Sharp moved. `ops::undo_landing` takes back one landing, and refuses once a push moved the ref.
+// Status: implemented, compile only, untested.
+/// The refs Sharp alone writes. It trusts what it finds there: a note can say that a tree passed the gate.
+pub const SHARP_REFS: [&str; 2] = ["refs/sharp", "refs/notes/sharp"];
+
+/// Whether `name` is under [`SHARP_REFS`]. A server that checks pushes in a hook of its own refuses these.
+pub fn is_sharp_ref(name: &str) -> bool {
+    SHARP_REFS.iter().any(|p| {
+        name.strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// Ready a bare repository for plain pushes: git refuses every push to [`SHARP_REFS`] from now on. Call it when
+/// the repository is made, before the server takes its first push. A repository that already holds such a ref and
+/// never had the guard is refused, because nobody can say who wrote the ref.
+pub fn prepare_plain_push(repo: &Path) -> Result<(), ForgeError> {
+    let repo = open_repo(repo)?;
+    if gitlib::push_refuses(&repo, &SHARP_REFS)? {
+        return Ok(());
+    }
+    for prefix in SHARP_REFS {
+        if let Some((name, _)) = gitlib::list_refs(&repo, &format!("{prefix}/"))?.first() {
+            return Err(ForgeUnsupported::SharpRefsBeforeGuard(name.clone()).into());
+        }
+    }
+    gitlib::refuse_push(&repo, &SHARP_REFS)?;
+    if !gitlib::push_refuses(&repo, &SHARP_REFS)? {
+        return Err(ForgeUnsupported::PushMayWriteSharpRefs.into());
+    }
+    Ok(())
+}
+
+/// Whether the merge verbs may run on this bare repository, whose branches plain pushes move.
+pub fn require_plain_push_merge(repo: &Path) -> Result<(), ForgeError> {
+    if gitlib::push_refuses(&open_repo(repo)?, &SHARP_REFS)? {
+        return Ok(());
+    }
+    Err(ForgeUnsupported::PushMayWriteSharpRefs.into())
+}
+
 /// Every path `head_oid` changes since it left `base_oid`, sorted. Path level only. Both are full commit ids.
 /// Two commits with no common ancestor are a refusal, never a whole-tree write set.
 pub fn write_set(repo: &Path, base_oid: &str, head_oid: &str) -> Result<Vec<String>, ForgeError> {
@@ -100,21 +140,9 @@ pub fn write_set(repo: &Path, base_oid: &str, head_oid: &str) -> Result<Vec<Stri
         ForgeError::Request(format!("{base_oid} and {head_oid} share no ancestor"))
     })?;
     let fork_tree = gitlib::read_commit(&repo, fork)?.tree;
-    let mut paths = Vec::new();
-    for change in gitlib::diff_trees(&repo, fork_tree, head.tree)? {
-        if let ChangeKind::Renamed { from } = change.kind {
-            paths.push(from);
-        }
-        paths.push(change.path);
-    }
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
-}
-
-/// Whether the merge verbs may run on a bare repository whose refs plain Git pushes moved. Always refused.
-pub fn require_plain_push_merge() -> Result<(), ForgeUnsupported> {
-    Err(ForgeUnsupported::PlainPushWritesNoOperationLog)
+    Ok(crate::changeset::changed_paths(
+        &repo, fork_tree, head.tree,
+    )?)
 }
 
 /// One file that differs between two commits, with both texts where they can be read.

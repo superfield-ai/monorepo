@@ -1893,6 +1893,45 @@ fn write_remote_config(repo: &Repo, name: &str, url: &str) -> Result<(), SharpEr
     Ok(())
 }
 
+/// Whether git refuses a push to every one of `prefixes` here, by `receive.hideRefs` in the repository's own
+/// configuration. A value that shows a ref again (`!`) makes the answer no, whatever it names.
+pub fn push_refuses(repo: &Repo, prefixes: &[&str]) -> Result<bool, SharpError> {
+    let path = repo.git_dir().join("config");
+    let cfg =
+        gix::config::File::from_path_no_includes(path, gix::config::Source::Local).map_err(g)?;
+    let values = |key: &str| cfg.raw_values(key).unwrap_or_default();
+    let hidden = values("receive.hideRefs");
+    let shown_again = hidden
+        .iter()
+        .chain(values("transfer.hideRefs").iter())
+        .any(|v| v.starts_with(b"!"));
+    Ok(!shown_again && prefixes.iter().all(|p| hidden.iter().any(|v| v == *p)))
+}
+
+/// Make git refuse a push to every one of `prefixes`. The file is replaced in one rename, so a concurrent `git`
+/// reads the old configuration or the new one.
+pub fn refuse_push(repo: &Repo, prefixes: &[&str]) -> Result<(), SharpError> {
+    let path = repo.git_dir().join("config");
+    let mut cfg =
+        gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)
+            .map_err(g)?;
+    let have = cfg.raw_values("receive.hideRefs").unwrap_or_default();
+    let mut section = cfg
+        .section_mut_or_create_new("receive", None::<&BStr>)
+        .map_err(g)?;
+    for p in prefixes {
+        if !have.iter().any(|v| v == *p) {
+            section.push("hideRefs", Some(BStr::new(p))).map_err(g)?;
+        }
+    }
+    let tmp = repo
+        .git_dir()
+        .join(format!("config.sharp.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, cfg.to_bstring())?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 /// How moving `name` from `before` to `after` classifies, for refs Sharp
 /// owns on this side (remote-tracking refs and tags).
 fn tracking_mode(
