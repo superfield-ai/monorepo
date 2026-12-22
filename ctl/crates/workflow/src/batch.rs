@@ -170,6 +170,7 @@ pub fn compose_batch(
         evidence: None,
         composed_at: now,
         landed: None,
+        composer: None,
     })
 }
 

@@ -87,6 +87,7 @@ fn batch(name: &str, at: u64) -> BatchRecord {
         evidence: None,
         composed_at: at,
         landed: None,
+        composer: None,
     }
 }
 

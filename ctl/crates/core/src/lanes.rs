@@ -384,7 +384,8 @@ pub struct SplitOutcome {
 // Plan: ctl-failed-batch-split-wired (docs/prototypes/forge-prototype-plan.md §4.5 "Gap: splitting", §5 ctl)
 // Intent: a hosted queue splits a failed batch itself, within a per-project budget.
 // Approach: `forge_workflow::hosted_queue::split_failed` calls this for a red candidate, each subset as a fresh flowd
-//           run. `forgectl queue-split` starts it. No project stores a budget yet, so the caller names it.
+//           run. `forgectl queue-split` starts it, with the composer that made the candidate. The budget is the
+//           project's `queue_split_budget`, or the caller names it.
 // Status: implemented, compile only, untested.
 /// Split a failed batch before admission. `members` are in dependency-valid order.
 /// `run` validates `trunk + subset` privately and must be a fresh, complete run.

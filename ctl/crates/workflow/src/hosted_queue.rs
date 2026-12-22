@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use forge_core::batches::FLOWD_SOURCE;
 use forge_core::batches::{batch_branch, BatchEvidence, BatchMember, BatchRecord, BatchState};
+use forge_core::batches::{FLOWD_SOURCE, PLAIN_GIT};
 use forge_core::hosted_plan::{HostedPlanError, HostedState};
 use forge_core::lanes::{split_failed_batch, Fault, SplitOutcome, Verdict};
 use forge_core::{hosted_plan, Database, ParkedTicket, QueueEntry, TermAnswer};
@@ -84,6 +84,10 @@ pub struct CandidateReport {
 
 /// Merges tickets onto trunk. It writes objects and moves no ref. An unsettled conflict is an outcome, not an error.
 pub trait CandidateComposer: Send + Sync {
+    /// Its stable name. Each composer names a conflict in its own way, so an answer to one is unknown to another. The
+    /// batch record keeps this name for whoever has to compose the same tickets again.
+    fn name(&self) -> &'static str;
+
     fn compose(&self, request: &CandidateRequest) -> Result<CandidateReport, String>;
 }
 
@@ -189,6 +193,10 @@ fn settle(repo: &Path, tree: &str, settled: &[(String, String, String)]) -> Resu
 }
 
 impl CandidateComposer for PlainGit {
+    fn name(&self) -> &'static str {
+        PLAIN_GIT
+    }
+
     fn compose(&self, request: &CandidateRequest) -> Result<CandidateReport, String> {
         let repo = &request.repo;
         let mut tip = request.trunk_oid.clone();
@@ -206,7 +214,7 @@ impl CandidateComposer for PlainGit {
             let mut terms = Vec::new();
             let mut settled = Vec::new();
             for (path, stages) in &conflicts {
-                let mut key = vec!["plain-git".to_string(), path.clone()];
+                let mut key = vec![PLAIN_GIT.to_string(), path.clone()];
                 key.extend(stages.iter().cloned());
                 let term = forge_core::evidence_reuse::digest_lines(key);
                 match request.answers.get(&term) {
@@ -599,7 +607,8 @@ pub fn compose(
         let Some(candidate) = report.candidate_oid else {
             return Ok(done);
         };
-        let record = record_of(db, &name, &request, &taken, &candidate, dir, now)?;
+        let maker = composer.name();
+        let record = record_of(db, &name, &request, &taken, &candidate, maker, dir, now)?;
         db.put_batch(record);
         done.name = Some(name);
         return Ok(done);
@@ -635,12 +644,14 @@ fn request_for(
 }
 
 /// The batch record of a candidate, with `integration/<name>` moved to it. It holds no evidence.
+#[allow(clippy::too_many_arguments)]
 fn record_of(
     db: &Database,
     name: &str,
     request: &CandidateRequest,
     taken: &[QueueEntry],
     candidate: &str,
+    composer: &str,
     dir: &Path,
     now: u64,
 ) -> Outcome<BatchRecord> {
@@ -689,6 +700,7 @@ fn record_of(
         evidence: None,
         composed_at: now,
         landed: None,
+        composer: (composer != PLAIN_GIT).then(|| composer.to_string()),
     })
 }
 
@@ -793,6 +805,9 @@ pub fn still_in_line(db: &Database, record: &BatchRecord) -> bool {
 /// the candidate of its last ticket and is stored as that, so what passed can be admitted with no other run. A ticket
 /// the split finds at fault leaves the line. One it could not judge stays. Nothing lands here.
 ///
+/// `composer` has to be the one that made the candidate. Another one merges the same tickets into another tree, and it
+/// does not know the answers the line holds, so its runs would say nothing about this failure.
+///
 /// The caller saves `db` once. The runs are long, so another writer may be first to a record, and that save is
 /// refused by name.
 pub fn split_failed(
@@ -820,6 +835,16 @@ pub fn split_failed(
         return refused(
             "candidate_not_red",
             format!("flowd recorded no failed run of {name}; there is nothing to split"),
+        );
+    }
+    if failed.composer() != composer.name() {
+        return refused(
+            "candidate_composer_differs",
+            format!(
+                "{} composed {name}, and this split would compose with {}; split with the same composer",
+                failed.composer(),
+                composer.name()
+            ),
         );
     }
     if !still_in_line(db, &failed) {
@@ -890,8 +915,9 @@ fn run_subset(
         return Err(format!("{id} does not merge in this subset"));
     }
     let candidate = report.candidate_oid.ok_or("nothing merged")?;
-    let record =
-        record_of(db, &name, &request, &taken, &candidate, dir, now).map_err(|e| e.to_string())?;
+    let maker = composer.name();
+    let record = record_of(db, &name, &request, &taken, &candidate, maker, dir, now)
+        .map_err(|e| e.to_string())?;
     db.put_batch(record);
     let ran = crate::batch::run_ci_batch(db, &name, options);
     let evidence = db.batch(&name).and_then(|b| b.evidence.clone());

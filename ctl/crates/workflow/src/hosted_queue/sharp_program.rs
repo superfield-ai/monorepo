@@ -4,8 +4,9 @@
 // Intent: the hosted queue settles by meaning what Git cannot settle by text, and forgectl still owns the queue.
 // Approach: ctl may not link Sharp (`scripts/product-deps.toml`), so the request and the report are JSON over
 //           stdin and stdout. The report is checked like any composer's (`check_report`).
-// Status: implemented, compile only, untested. `forgectl-hosted-plan --sharp <program>` turns it on. Without the
-//         flag the composer is plain Git. The caller waits for Sharp's gate, which has a time
+// Status: implemented, compile only, untested. `forgectl-hosted-plan --sharp <program>` turns it on, and
+//         `forgectl queue-split --sharp <program>` splits what it composed. Without the flag the composer is plain
+//         Git. The caller waits for Sharp's gate, which has a time
 //         limit of its own.
 use std::io::Write;
 use std::path::PathBuf;
@@ -22,6 +23,10 @@ pub struct SharpProgram {
 }
 
 impl CandidateComposer for SharpProgram {
+    fn name(&self) -> &'static str {
+        "sharp"
+    }
+
     fn compose(&self, request: &CandidateRequest) -> Result<CandidateReport, String> {
         let members: Vec<Value> = request
             .members
