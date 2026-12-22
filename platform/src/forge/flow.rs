@@ -19,8 +19,11 @@ use super::ci_memory::{self, ChangeRange, Check, CheckPlan};
 use super::code::{self, CodeReader, GitCodeReader, RefMover, Trunk};
 use super::members::{self, BrowserRole, Command, Member};
 use super::pages::{self, PageRows};
-use super::queue::{self, MergeEngine, MergeQueue, Question, QueueEntry};
-use super::tickets::{self, OpenTicket, PlanStore, Template, Ticket, TicketState, WriteSet};
+use super::queue::{
+    self, Candidate, Composed, Landed, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy,
+    QueuedCandidate,
+};
+use super::tickets::{self, Criterion, OpenTicket, PlanStore, Template, Ticket, TicketState, WriteSet};
 use super::workflows::{self, RegisteredWorkflow, WorkflowDigest, WorkflowRegistry};
 use super::{ForgeError, ProjectRef, RepoRef, ReposRoot};
 use melt_runtime::forge_jobs::ForgeJobRole;
@@ -96,6 +99,47 @@ impl PlanStore for Unbuilt {
     fn read(&self, _: &ProjectRef, _: &str) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
     }
+    fn criteria(&self, _: &ProjectRef, _: &str) -> Result<Vec<Criterion>, ForgeError> {
+        Err(tickets::unbuilt())
+    }
+    fn complete_criterion(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &Ticket,
+        _: &Criterion,
+        _: &str,
+    ) -> Result<Ticket, ForgeError> {
+        Err(tickets::unbuilt())
+    }
+    fn reopen_criterion(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &Ticket,
+        _: &Criterion,
+    ) -> Result<Ticket, ForgeError> {
+        Err(tickets::unbuilt())
+    }
+    fn set_criterion_evidence(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &Ticket,
+        _: &Criterion,
+        _: &str,
+    ) -> Result<Ticket, ForgeError> {
+        Err(tickets::unbuilt())
+    }
+    fn request_withdrawal(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &Ticket,
+        _: &str,
+    ) -> Result<Ticket, ForgeError> {
+        Err(tickets::unbuilt())
+    }
     fn open_tickets(&self, _: &ProjectRef) -> Result<Vec<Ticket>, ForgeError> {
         Err(tickets::unbuilt())
     }
@@ -115,6 +159,37 @@ impl MergeQueue for Unbuilt {
         Err(queue::unbuilt())
     }
     fn answer(&self, _: &Command, _: &ProjectRef, _: &Question, _: &str) -> Result<(), ForgeError> {
+        Err(queue::unbuilt())
+    }
+    fn question(&self, _: &ProjectRef, _: &str) -> Result<Option<Question>, ForgeError> {
+        Err(queue::unbuilt())
+    }
+    fn compose(&self, _: &ProjectRef, _: &str) -> Result<Composed, ForgeError> {
+        Err(queue::unbuilt())
+    }
+    fn candidate(&self, _: &ProjectRef, _: &str) -> Result<Option<QueuedCandidate>, ForgeError> {
+        Err(queue::unbuilt())
+    }
+    fn admit(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &str,
+        _: &str,
+        green: ProtectedGreen,
+    ) -> Result<Landed, ForgeError> {
+        match green {}
+    }
+    fn policy(&self, _: &ProjectRef) -> Result<QueuePolicy, ForgeError> {
+        Err(queue::unbuilt())
+    }
+    fn set_policy(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: QueuePolicy,
+        _: bool,
+    ) -> Result<QueuePolicy, ForgeError> {
         Err(queue::unbuilt())
     }
 }
@@ -446,6 +521,7 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                 title: problem.lines().next().unwrap_or("").to_string(),
                 state: TicketState::Proposed,
                 revision: String::new(),
+                withdrawal: None,
             };
             let what = format!("ticket {} is open", ticket.id);
             (ticket, what)
@@ -624,13 +700,61 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                     )
                 },
             );
-            let candidate = t.ask(
+            // ctl's queue composes, because it owns the order. Platform's own engine is asked when that queue refuses.
+            let queued = t.ask(
                 Step::Candidate,
-                "queue::MergeEngine::compose",
-                line.assumed,
-                seams.engine.compose(&input.repo, &trunk.value, members),
-                |c| format!("{} merged, {} questions", c.merged.len(), c.questions.len()),
+                "queue::MergeQueue::compose",
+                ticket.assumed || line.assumed,
+                seams.queue.compose(&input.project, &ticket.value.id),
+                |c| {
+                    format!(
+                        "candidate {}, {} parked, {} moved",
+                        c.candidate.as_ref().map_or("none", |c| &c.name),
+                        c.parked.len(),
+                        c.moved.len()
+                    )
+                },
             );
+            let by_ctl = queued.is_some();
+            let candidate = match queued {
+                Some(composed) => {
+                    // ctl parked these itself, so the walk only reads what they are asked.
+                    let mut questions = Vec::new();
+                    for parked in &composed.parked {
+                        let question = t.ask(
+                            Step::Question,
+                            "queue::MergeQueue::question",
+                            line.assumed,
+                            seams.queue.question(&input.project, parked),
+                            |q| match q {
+                                Some(q) => format!("ticket {parked} is asked about {}", q.path),
+                                None => format!("ticket {parked} has no open question"),
+                            },
+                        );
+                        questions.extend(question.flatten());
+                    }
+                    Some(Candidate {
+                        trunk_oid: composed
+                            .candidate
+                            .as_ref()
+                            .map_or_else(|| trunk.value.oid.clone(), |c| c.trunk_oid.clone()),
+                        candidate_oid: composed.candidate.as_ref().map(|c| c.candidate_oid.clone()),
+                        merged: composed.candidate.map(|c| c.tickets).unwrap_or_default(),
+                        questions,
+                        moved: composed.moved,
+                        // ctl does not tell a branch with no shared history apart.
+                        unrelated: Vec::new(),
+                        gated: false,
+                    })
+                }
+                None => t.ask(
+                    Step::Candidate,
+                    "queue::MergeEngine::compose",
+                    line.assumed,
+                    seams.engine.compose(&input.repo, &trunk.value, members),
+                    |c| format!("{} merged, {} questions", c.merged.len(), c.questions.len()),
+                ),
+            };
             // 7. A conflict Sharp cannot settle becomes a named question. The tickets behind it continue.
             match &candidate {
                 None => t.put(
@@ -642,7 +766,7 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                 ),
                 Some(candidate) => {
                     rows.questions = Some(Ok(candidate.questions.clone()));
-                    for question in &candidate.questions {
+                    for question in candidate.questions.iter().filter(|_| !by_ctl) {
                         t.ask(
                             Step::Question,
                             "queue::MergeQueue::park",
@@ -698,7 +822,20 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                     None
                 }
             };
-            // 8. A green candidate lands by compare-and-swap. Only a protected receipt makes it green.
+            // 8. A green candidate lands by compare-and-swap. Only a protected receipt makes it green, and ctl's
+            //    admission asks flowd's ledger again. The verdict ctl shows is for a reader and lands nothing.
+            if by_ctl {
+                t.ask(
+                    Step::Land,
+                    "queue::MergeQueue::candidate",
+                    line.assumed,
+                    seams.queue.candidate(&input.project, &ticket.value.id),
+                    |c| match c {
+                        Some(c) => format!("ctl shows {} as {}", c.name, c.verdict),
+                        None => "ctl holds no candidate".to_string(),
+                    },
+                );
+            }
             match (candidate, candidate_oid, run) {
                 (Some(candidate), Some(oid), Some(run)) => {
                     let green = t.ask(
@@ -708,7 +845,19 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                         seams.runs.protected_green(&run, &oid),
                         |_| "a protected receipt is stored".to_string(),
                     );
-                    if let Some(green) = green {
+                    if let Some(green) = green.filter(|_| by_ctl) {
+                        let admitted = command("land").and_then(|by| {
+                            let id = &ticket.value.id;
+                            seams.queue.admit(&by, &input.project, id, &oid, green)
+                        });
+                        t.ask(
+                            Step::Land,
+                            "queue::MergeQueue::admit",
+                            line.assumed,
+                            admitted,
+                            |landed| format!("trunk moved to {}", landed.trunk_oid),
+                        );
+                    } else if let Some(green) = green {
                         t.ask(
                             Step::Land,
                             "queue::MergeEngine::land",

@@ -42,6 +42,19 @@ The plugin resolves `$FORGECTL_BIN`, then `forgectl` on `PATH`. It never resolve
 - A missing workspace `Cargo.lock` is refused by name and fails the build. It means a wrong path, which an empty fingerprint would hide.
 - Not covered: the root manifest's `[profile]` tables, `.cargo/config.toml`, the Rust toolchain and the features other packages in one cargo command turn on are in no fingerprint. Neither the stamp nor the fingerprint is taken again for an uncommitted edit alone. A binary built that way can carry the clean tree's fingerprint, so release builds come from a clean tree (`AGENTS.md`, "The release cycle").
 
+## The hosted plan adapter
+
+`ctl-hosted-plan-adapter`, 22 December 2026. Platform owns the hosted forge, where agents act and humans read (Owner decision, 22 December 2026, recorded in [docs/prototypes/forge-prototype-plan.md](../../docs/prototypes/forge-prototype-plan.md) section 3). Everything below is an engineering choice.
+
+`forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>]` serves one project's plan to Platform. It is package `forge-hosted-plan` (`crates/hosted-plan`), built on the `forgectl` library: a ticket is a feature, and a write is `forgectl::execute_command` followed by `Database::save`, so the plan has no second format and no second set of rules. The wire shapes are `forge_core::hosted_plan`, and the route and the listener are `forge_ci::hosted_plan_adapter`.
+
+- **One route.** `POST /plan/calls`, a JSON body with `schema`, `call_id`, `project` and `call`. `200` carries the reply. Every `4xx` and `501` changed nothing. A `5xx` means the outcome is unknown. Each error body has `error` (a stable name), `detail` and `retryable`.
+- **Trust boundary.** The listener refuses to start on any address but loopback, and Platform sends no credential. Every process on the host that can open the port can therefore write the plan, as every process that can write the store's files already can. `member` and `entered_by` are names Platform authenticated. ctl records them and cannot check them. A request with an `Origin` header is refused, so a page in a browser on the host cannot write.
+- **Attribution.** Each write is one plan commit whose body ends in the trailers `Hosted-Call`, `Hosted-Digest`, `Hosted-Member` and `Hosted-Result`.
+- **A repeat is the same call.** The commit trailers are the ledger, so the record of a call and its effect land in one compare-and-swap, and a plan sync carries both. A repeat with the same `call_id` and the same body answers what the first one answered and changes nothing. The same `call_id` with another body is `409 call_id_reused`.
+- **Several writers.** A write names the `revision` it read. It is a digest of what the contract can show or change, so a sync or a claim does not make it stale. A stale one is `409 stale_revision`. A save another writer overtook is `409 lost_write`, `retryable: true`, with nothing written.
+- **Closing.** `close-ticket` is `force-close --merged` and nothing else. It needs the branch tip on trunk, asks flowd's gate and marks the close unattested. Any other ticket is refused `403 close_needs_owner`: dropping work is `--wontfix`, which only the owner runs (`docs/engineering-strategy.md` section 4).
+
 ## Motivation
 
 **Why forgectl instead of `gh`?** Coordinating work through `gh` — issues, PRs, labels, status checks — means every read and write goes through GitHub's API, and in an agent loop it often means an LLM call just to answer something mechanical: is this ready to merge, what's next in the queue. That's slow, and it spends inference on questions that have a deterministic answer. What agent-driven development actually needs from a forge, at this point, is narrower than what `gh` provides: **worker lanes** (what can run in parallel right now), **a ledger** of what's planned and what's done, and **CI gates**. All three are computable locally and deterministically from git and a small dependency DAG — no server round trip, no model call to find out what's ready. forgectl is that minimum coordination layer, running against a local file instead of a hosted API.
@@ -1141,6 +1154,7 @@ One row per ctl package in the root `Cargo.toml` workspace members list, and one
 | `forge-ci` | `forge-uds`, `forge-core`, `forge-flow`, `forge-git`, `forge-rustc-cache`, `forge-sandbox`, `forge-flowd-protocol`, `forge-flowd-client` |
 | `forge-workflow` | `forge-core`, `forge-git`, `forge-ci`, `forge-flow`, `forge-sandbox`, `forge-flowd-protocol` |
 | `forgectl` | `forge-uds`, `forge-core`, `forge-git`, `forge-ci`, `forge-sandbox`, `forge-rustc-cache`, `forge-workflow`, `forge-flow`, `forge-flowd-protocol`, `forge-flowd-client`, `ctl-compat` |
+| `forge-hosted-plan` | `forgectl`, `forge-core`, `forge-git`, `forge-ci` |
 | `workctl` | `forge-uds`, `forge-core`, `forge-flow`, `forge-ci`, `forge-agent`, `contextctl`, `forge-eval`, `forge-sandbox` |
 
 ### External crates

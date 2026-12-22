@@ -593,6 +593,8 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // below is on the other side of the return.
     if change.is_empty() {
         state.completed = completed;
+        // Nothing to commit, so every record on its way into the plan is in it.
+        state.sidecars.moving = false;
         sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
         state.bound.clear();
         return Ok(());
@@ -605,7 +607,10 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // A bound entity this save did not change is still part of the set that
     // lands together: an audit edited meanwhile refuses the save too.
     before.recheck_bound(store, &state.baseline, &state.bound);
-    if before.contests_any(&state.bound) {
+    // A noted commit names one caller's whole change, so half of it must not land under that name.
+    // Nor half of a move out of `local.json`, which is cleared after this.
+    let whole = state.note.is_some() || state.sidecars.moving;
+    if (whole && !before.contested.is_empty()) || before.contests_any(&state.bound) {
         // Before any file and any sidecar: what depends on a bound entity, an
         // archive move or a cached merge commit, must not land without it.
         // The binding stays, so a retry of this same in-memory change is
@@ -632,7 +637,10 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // stops half way through is entitled to undo *this* and nothing else —
     // the file it never got to is not its to put back, however sure it is
     // about what used to be in it. See [`reconcile`].
-    let mut published = Published::default();
+    let mut published = Published {
+        note: state.note.clone(),
+        ..Published::default()
+    };
     if !state.bound.is_empty() {
         // What the held-back sidecar write will need if it dies after the plan
         // commit: the next load restores it from this record.
@@ -647,11 +655,26 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
         ));
     }
 
+    // Said once: the next save of this database is another change.
+    state.note = None;
+
     // Pin what this save filed things under, so that the *next* save of this
     // same database resolves the same dates rather than re-running a ladder
     // whose lower rungs have moved underneath it. Committing here changes the
     // plan repository's own HEAD date, which is one of those rungs.
     state.completed = completed;
+
+    // The node-local copies of the records this commit took into the plan.
+    // A write that fails leaves them beside the shared ones, and the next
+    // load finds that they are already in.
+    if std::mem::take(&mut state.sidecars.moving) && state.bound.is_empty() {
+        let cleared =
+            injected_sidecar_fault().and_then(|()| sidecar::write(store, db, &mut state.sidecars));
+        if let Err(message) = cleared {
+            eprintln!("forgectl: {message}. The plan commit landed; the next save clears the node-local queue and batch records.");
+            state.sidecars.moving = true;
+        }
+    }
 
     // The sidecars [`write_and_commit`] held back for a bound set. No undo
     // from here: the commit has landed.
@@ -785,6 +808,8 @@ pub(super) struct Published {
     pub(super) writes: Vec<(PathBuf, String)>,
     /// Store-relative paths this save removed from the checkout.
     pub(super) deletes: Vec<PathBuf>,
+    /// What the caller asked this commit to say about itself.
+    pub(super) note: Option<super::note::CommitNote>,
 }
 
 impl Published {

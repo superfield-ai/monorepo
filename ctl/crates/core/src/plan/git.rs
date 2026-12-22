@@ -735,8 +735,13 @@ fn record_one_commit(
         return Ok(Recorded::Nothing);
     }
 
-    let subject = commit_subject();
-    let body = commit_body();
+    let (subject, body) = match &published.note {
+        None => (commit_subject(), commit_body()),
+        Some(note) => (
+            note.subject.chars().take(SUBJECT_LIMIT).collect(),
+            commit_body() + &note.lines(),
+        ),
+    };
     // `-c gpg.format=ssh -c user.signingkey=<node key>` and `-S`, or nothing
     // at all when this node has no key. §7's third job for the node key: a
     // plan commit — and a CI result, which reaches the store as one — carries

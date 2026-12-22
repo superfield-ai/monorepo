@@ -2459,6 +2459,21 @@ name = "forge-git"
 version = "0.25.0"
 
 [[package]]
+name = "forge-hosted-plan"
+version = "0.25.0"
+dependencies = [
+ "forge-ci",
+ "forge-core",
+ "forge-flowd",
+ "forge-git",
+ "forge-workflow",
+ "forgectl",
+ "libc",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "forge-oci"
 version = "0.25.0"
 dependencies = [

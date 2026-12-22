@@ -166,6 +166,14 @@ In summary:
 ## 5. Out of scope
 
 - A web UI, a hosted forge, or GitHub integration.
+  *Amended 22 December 2026* (Owner decision, 22 December 2026, recorded in
+  [docs/prototypes/forge-prototype-plan.md](../../docs/prototypes/forge-prototype-plan.md)
+  section 3). Platform owns the hosted forge and its pages. ctl still builds
+  neither. Agents act there and humans read. Platform is ctl's customer, so
+  ctl evolves to serve it. The engineering choice that follows is not the
+  owner's words: ctl owns one program, `forgectl-hosted-plan`, that serves one
+  project's plan to Platform over loopback HTTP
+  ([architecture.md](architecture.md#the-hosted-plan-adapter)).
 - Pull requests, human review gates, or "waiting on human" states.
 - Choosing the workflow. That is `sf`.
 - Teaching forgectl about prompts, vendors or models.

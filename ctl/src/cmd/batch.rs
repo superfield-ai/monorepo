@@ -31,6 +31,19 @@ pub enum BatchCommands {
         #[arg(long)]
         evidence: PathBuf,
     },
+    /// Split the failed candidate of a queued ticket on a plan with shared
+    /// records: run smaller candidates through flowd until the ticket at
+    /// fault is known. That ticket leaves the queue. Nothing lands.
+    QueueSplit {
+        ticket: String,
+        /// The most flowd runs to spend. Without it, the project's split budget
+        /// applies. A project that has none needs this flag.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        budget: Option<u32>,
+        /// Let each run go on after its first failure.
+        #[arg(long)]
+        no_fail_fast: bool,
+    },
 }
 
 pub(crate) fn execute(db: &mut Database, command: BatchCommands, now: u64) -> CommandOutcome {
@@ -100,6 +113,34 @@ pub(crate) fn execute(db: &mut Database, command: BatchCommands, now: u64) -> Co
                 );
             }
             CommandOutcome::ok()
+        }
+        BatchCommands::QueueSplit {
+            ticket,
+            budget,
+            no_fail_fast,
+        } => {
+            use forge_workflow::hosted_queue::{split_failed, PlainGit};
+            let Some(budget) = budget.or(db.queue_split_budget) else {
+                eprintln!(
+                    "queue-split: no_split_budget: this project sets no split budget. Pass --budget <N>."
+                );
+                return CommandOutcome::refused();
+            };
+            let options = forge_workflow::CiOptions { no_fail_fast };
+            let dir = rules::repo_dir(db).map_or_else(|| PathBuf::from("."), PathBuf::from);
+            match split_failed(db, &PlainGit, &ticket, budget, options, &dir, now) {
+                Ok(split) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&split).unwrap_or_default()
+                    );
+                    CommandOutcome::changed()
+                }
+                Err(why) => {
+                    eprintln!("queue-split: {}: {why}", why.code());
+                    CommandOutcome::refused()
+                }
+            }
         }
         BatchCommands::BatchRecord { name, evidence } => {
             let text = match std::fs::read_to_string(&evidence) {

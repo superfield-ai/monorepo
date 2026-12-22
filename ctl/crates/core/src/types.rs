@@ -337,6 +337,10 @@ pub struct ForceClose {
     pub reopened_at: Option<u64>,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// An entry in forgectl's speculative merge queue (`forgectl-speculative-merge-queue`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -344,6 +348,12 @@ pub struct QueueEntry {
     pub branch: String,
     pub branch_sha: String,
     pub enqueued_at: u64,
+    /// The place in the line, 1 or more. `0` in an entry written before the field existed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: u64,
+    /// Who entered it: the agent `$FORGECTL_AGENT` or the hosted member. `None` when nobody was named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative_tree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -352,6 +362,33 @@ pub struct QueueEntry {
     pub speculative_entries: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_trunk_parent: Option<String>,
+}
+
+/// A ticket out of the line until its agent answers one conflict (`ctl-serial-queue-for-hosted-plan`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedTicket {
+    pub ticket: String,
+    /// The composer's name for the conflict.
+    pub term: String,
+    pub path: String,
+    pub branch: String,
+    pub branch_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_by: Option<String>,
+    pub parked_at: u64,
+}
+
+/// The answer to one conflict, kept for every ticket that meets it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermAnswer {
+    pub term: String,
+    pub path: String,
+    /// The blob that settles `path`.
+    pub resolution_blob: String,
+    /// The ticket that asked.
+    pub ticket: String,
+    pub member: String,
+    pub answered_at: u64,
 }
 
 /// One dependency on a feature in another plan or repo.

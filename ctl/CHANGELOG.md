@@ -15,6 +15,40 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   pushed unless a pattern names it. An older forgectl refuses a
   `.forgectl.yaml` that sets the key, so install this release before a repo
   sets it.
+- `forgectl-hosted-plan` is a new program (`ctl-hosted-plan-adapter`). It serves
+  one project's plan to a hosted forge over loopback HTTP, through forgectl's
+  own commands. Its plan commits carry the trailers `Hosted-Call`,
+  `Hosted-Digest`, `Hosted-Member` and `Hosted-Result`. A member can close only
+  a ticket whose branch is on trunk. `forgectl` itself behaves as before.
+- `forgectl-hosted-plan --share-records` moves a plan's queue and batch records
+  out of `local.json` into plan files that every writer sees
+  (`ctl-shared-batch-and-queue-records`). It is opt-in, one way and untested.
+  A `forgectl` older than this ignores the moved records. Any other plan stays
+  as it was.
+- A hosted plan has a serial queue (`ctl-serial-queue-for-hosted-plan`):
+  enter, leave, park, answer, compose a candidate and admit it. The candidate
+  is the batch `queue-<ticket>`, so `run-ci --batch` tests it. Only a pass in
+  flowd's run ledger admits it. It needs a plan with shared records. Untested.
+- `forgectl queue-split <TICKET> --budget <N>` is a new command
+  (`ctl-failed-batch-split-wired`). It splits the failed candidate of a hosted
+  queue through fresh flowd runs. The ticket at fault leaves the queue, and
+  nothing lands. Untested.
+- `forgectl-hosted-plan` ticks acceptance criteria
+  (`ctl-hosted-plan-adapter`): `complete-criterion`, `reopen-criterion` and
+  `set-criterion-evidence`. They run the checklist commands of `forgectl`. The
+  hosted call needs evidence and the revision it read. `read-ticket` lists the
+  criteria. Untested.
+- `forgectl-hosted-plan` takes a withdrawal request
+  (`ctl-hosted-plan-adapter`): `request-withdrawal` takes the ticket out of the
+  queue, gives up its claim and notes the reason on its handoff. The ticket
+  stays open, and `list-tickets` shows the request. Only the owner drops work,
+  with `force-close --wontfix`. Untested.
+- A project may store a split budget (`ctl-failed-batch-split-wired`). The
+  hosted call `set-queue-policy` writes `queue_split_budget` to `plan.yaml`,
+  and `queue-split` uses it when `--budget` is left out. The key raises that
+  one file to format version 9, so an older `forgectl` still reads the plan and
+  refuses to save it. The call needs `lock_out_older_forgectl`. A plan that
+  never sets it keeps its bytes. Untested.
 
 ## 0.25.0
 

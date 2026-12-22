@@ -151,6 +151,8 @@ mod set_criteria_checklist;
 mod set_group_field_commands;
 #[path = "set_problem_command.rs"]
 mod set_problem_command;
+#[path = "shared_records.rs"]
+mod shared_records;
 #[path = "show_feature_sandbox.rs"]
 mod show_feature_sandbox;
 #[path = "show_next.rs"]
