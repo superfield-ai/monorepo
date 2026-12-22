@@ -5,7 +5,11 @@
 # The real script runs in a temp repository with a fake scripts/ci-image-hand-run.sh, a fake ci/not-run-in-ci.sh and
 # a fake `cargo metadata`. The rules:
 #   order    — the fast gate runs first, then one `cargo test --no-fail-fast` over every non-ctl package, then one
-#              over the ctl packages, each with `-- --exact` and the skip args;
+#              over the ctl packages, each with `-- --test-threads=4 --exact` and the skip args;
+#   cap      — both package runs cap libtest at 4 test threads, GATE_PACKAGES_TEST_THREADS overrides it, and a
+#              value that is not a positive integer is refused (exit 2) before anything runs, with no evidence
+#              (gate-packages-caps-test-threads);
+#   cap defeat — a copy that passes no --test-threads fails the cap case;
 #   pass     — the evidence line says pass and names the sha and tree that ran, in the caller's file;
 #   fast     — a failed fast gate stops the job before any package test, and the evidence says fail;
 #   failure  — a failed package run still runs the ctl run, and the evidence says fail;
@@ -104,14 +108,37 @@ GP="$ROOT/scripts/gate-packages.sh"
 gp "$GP" -- --evidence "$T/ev/pass.txt" alpha forgectl beta
 [ "$rc" = 0 ] || fail "pass: exit $rc: $(cat "$T/out" "$T/err")"
 want="bash scripts/ci-gates.sh fast
-cargo test --no-fail-fast -p alpha -p beta -- --exact --skip some::row
-cargo test --no-fail-fast -p forgectl -- --exact --skip some::row"
+cargo test --no-fail-fast -p alpha -p beta -- --test-threads=4 --exact --skip some::row
+cargo test --no-fail-fast -p forgectl -- --test-threads=4 --exact --skip some::row"
 [ "$(cat "$T/log")" = "$want" ] || fail "order: the hand runs were:
 $(cat "$T/log")"
 head=$(git -C "$W" rev-parse HEAD)
 tree=$(git -C "$W" rev-parse 'HEAD^{tree}')
 grep -qE "^gate-packages pass sha=$head tree=$tree packages=alpha,forgectl,beta time=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$" "$T/ev/pass.txt" ||
   fail "pass: evidence line: $(cat "$T/ev/pass.txt")"
+
+# cap: both package runs carry the thread cap, the default 4 or the variable's value.
+cap() {
+  local n value
+  for value in "" 2 12; do
+    n=${value:-4}
+    gp "$1" GATE_PACKAGES_TEST_THREADS="$value" -- alpha forgectl
+    [ "$rc" = 0 ] || return 1
+    [ "$(grep -c '^cargo test ' "$T/log")" = 2 ] || return 1
+    [ "$(grep -c "^cargo test .* -- --test-threads=$n --exact --skip some::row\$" "$T/log")" = 2 ] || return 1
+  done
+}
+cap "$GP" || fail "cap: exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+for bad in 0 -1 abc 4x 04; do
+  gp "$GP" GATE_PACKAGES_TEST_THREADS="$bad" -- --evidence "$T/ev/cap.txt" alpha
+  [ "$rc" = 2 ] && grep -q "GATE_PACKAGES_TEST_THREADS" "$T/err" && [ ! -s "$T/log" ] && [ ! -e "$T/ev/cap.txt" ] ||
+    fail "cap: value '$bad' gave exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+done
+
+# cap defeat: a copy that passes no --test-threads.
+sed 's/ --test-threads="$threads"//' "$GP" >"$T/defeat-cap.sh"
+cmp -s "$GP" "$T/defeat-cap.sh" && fail "cap defeat: the sed changed nothing"
+if cap "$T/defeat-cap.sh"; then fail "cap defeat: the cap case passed without --test-threads"; fi
 
 # fast
 gp "$GP" FAST_RC=1 -- --evidence "$T/ev/fast.txt" alpha
@@ -233,4 +260,4 @@ sed "s/elif \[ \"\$kind\" = packages \] && ! grep -q 'test result:' \"\$run_out\
 cmp -s "$GP" "$T/defeat-empty.sh" && fail "empty defeat: the sed changed nothing"
 rm -f "$T/ev/empty.txt"
 if empty_case "$T/defeat-empty.sh"; then fail "empty defeat: the empty case passed without the test result count"; fi
-echo "gate-packages-selftest: ok (order, pass, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
+echo "gate-packages-selftest: ok (order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
