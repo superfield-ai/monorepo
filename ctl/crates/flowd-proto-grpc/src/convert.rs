@@ -60,6 +60,7 @@ impl From<ExecutionSpec> for pb::ExecutionSpec {
         pb::ExecutionSpec {
             project_id: s.project_id,
             workflow_digest: s.workflow_digest,
+            workflow_version: s.workflow_version,
             source_oid: s.source_oid,
             execution_profile: s.execution_profile,
             commands: s.commands,
@@ -78,6 +79,7 @@ impl From<pb::ExecutionSpec> for ExecutionSpec {
         ExecutionSpec {
             project_id: s.project_id,
             workflow_digest: s.workflow_digest,
+            workflow_version: s.workflow_version,
             source_oid: s.source_oid,
             execution_profile: s.execution_profile,
             commands: s.commands,

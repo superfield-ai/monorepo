@@ -1,8 +1,7 @@
 //! What a hosted forge asks of flowd's protocol: registering a workflow by a call, and a receipt for a reused
 //! check. Hero Pass candidate (`docs/prototypes/forge-hero-pass/README.md`).
 //!
-//! No flowd handler, client or verifier reads this module. It registers nothing, signs nothing and accepts
-//! nothing. Each block names its feature of `docs/prototypes/forge-prototype-plan.md` section 6. Those ids are
+//! Registration is built. The reuse receipt is not: nothing signs or accepts one. Each block names its feature of `docs/prototypes/forge-prototype-plan.md` section 6. Those ids are
 //! not filed in the plan store.
 
 use serde::{Deserialize, Serialize};
@@ -12,24 +11,21 @@ use crate::{GateFlowPin, InstallProfile, OperationId, ReceiptPayload, ReceiptSte
 /// Why the protocol cannot serve a hosted forge today.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ForgeHostUnsupported {
-    #[error("an operator pins a workflow's digest in flowd's policy file, out of band: no call registers one")]
-    OperatorPinsOutOfBand,
     #[error("a workflow registration is malformed: {0}")]
     RegistrationMalformed(&'static str),
     #[error("a reuse is refused: {}", .0.join("; "))]
     ReuseRefused(Vec<&'static str>),
 }
 
-// Plan: flowd-workflow-registration-by-call (forge plan §4.2, §5 ctl; decision 5)
+// Plan: flowd-workflow-registration-by-call (forge plan §4.2, §4.3, §5 ctl; decision 5)
 // Intent: an agent registers a workflow through the hosted API, and flowd will run exactly that version.
-// Approach: the registration carries the same `GateFlowPin` a pinned policy holds, plus who registered it.
-//           flowd would admit it only from a caller its policy names, and never change a version in place.
+// Approach: the registration carries the same `GateFlowPin` a pinned policy holds, plus the session flowd admitted.
 //           Two digests are in play. `GateFlowPin::digest` names the flow file's bytes, and it is the version's
 //           name. A hosted CI run pins `ReceiptPayload::manifest_digest`, and a manifest holds its `source_oid`,
-//           so that digest is new for every commit. Someone must resolve the manifest digest of one commit under
-//           one registered version before a run is filed. No call does.
-// Status: `check_registration` is implemented and untested. It is arithmetic over the bytes it is given.
-//         `register_workflow` always refuses. flowd's policy file stays the only pin.
+//           so that digest is new for every commit. `ResolveWorkflow` answers it for one version and one commit.
+// Status: implemented, compile only, untested (Hero Pass mode). Refused unless the operator grants it. `RegisterWorkflow` and `ResolveWorkflow` in `flowd.proto`, over `forge_flowd::workflow_versions`.
+//         Off until an operator writes a `workflow_registration` entry in `policy.yaml`. The hosted service does
+//         not call it yet.
 /// One workflow version a project registers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +33,7 @@ pub struct WorkflowRegistration {
     pub project_id: String,
     /// Name, path and digest, as a pinned policy holds them.
     pub flow: GateFlowPin,
-    /// The authenticated caller, as the hosted service names it.
+    /// The session flowd admitted. The wire request has no such field.
     pub registered_by: String,
 }
 
@@ -55,12 +51,8 @@ pub fn check_registration(
     if flow.name.trim().is_empty() {
         return malformed("the workflow has no name");
     }
-    if flow.path.is_empty()
-        || flow
-            .path
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
-    {
+    let inside = |part: &str| !matches!(part, "" | "." | "..");
+    if !flow.path.split('/').all(inside) || flow.path.chars().any(char::is_control) {
         return malformed("the path is not a plain path inside the repository");
     }
     if !GateFlowPin::digest_is_sha256(&flow.digest) {
@@ -72,13 +64,26 @@ pub fn check_registration(
     Ok(())
 }
 
-/// Register one workflow version. Always refused, with the first malformed field when there is one.
-pub fn register_workflow(
-    registration: &WorkflowRegistration,
-    file: &[u8],
-) -> Result<(), ForgeHostUnsupported> {
-    check_registration(registration, file)?;
-    Err(ForgeHostUnsupported::OperatorPinsOutOfBand)
+/// One registered version, as flowd holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredWorkflow {
+    /// `flow.digest` is the version's name.
+    pub flow: GateFlowPin,
+    /// The session that registered it first.
+    pub registered_by: String,
+    pub registered_at: u64,
+    /// False when the version was there before this call.
+    pub created: bool,
+    pub step_ids: Vec<String>,
+}
+
+/// What a run of one registered version at one commit must pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedWorkflow {
+    /// The `manifest_digest` of that run's receipt.
+    pub manifest_digest: String,
+    pub required_step_ids: Vec<String>,
+    pub policy_version: String,
 }
 
 // Plan: flowd-reuse-receipt (forge plan §4.6 "Choice, from canon", §5 ctl; decision 2)

@@ -35,9 +35,10 @@ use pb::{
     BeginExecutionRequest, BeginExecutionResponse, CancelExecutionRequest, CancelExecutionResponse,
     CreateChildSessionRequest, CreateChildSessionResponse, EnrollControllerRequest,
     EnrollControllerResponse, GetExecutionRequest, GetExecutionResponse, GetServerInfoRequest,
-    GetServerInfoResponse, PerformGateRequest, PerformGateResponse, RevokeSessionRequest,
-    RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse, SubmitRunRequest,
-    SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
+    GetServerInfoResponse, PerformGateRequest, PerformGateResponse, RegisterWorkflowRequest,
+    RegisterWorkflowResponse, ResolveWorkflowRequest, ResolveWorkflowResponse,
+    RevokeSessionRequest, RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse,
+    SubmitRunRequest, SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
 };
 pub use session::{AuthorizedContext, SessionStore, StoredSession};
 pub use status::{grpc_status, grpc_status_from_durable, grpc_status_from_refusal};
@@ -1604,6 +1605,92 @@ impl Flowd for FlowdService {
                 revoked_at,
                 descendant_count,
                 error: None,
+            }))
+        })
+        .await
+    }
+
+    async fn register_workflow(
+        &self,
+        request: TonicRequest<RegisterWorkflowRequest>,
+    ) -> Result<TonicResponse<RegisterWorkflowResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let inner = request.get_ref().clone();
+            let backend = self.execution_backend_required()?.clone();
+            // The request is its own idempotency key: the same bytes give the same version.
+            let key = {
+                let digest = session::sha256_digest(&prost::Message::encode_to_vec(&inner));
+                format!("workflow.register:{}", session::hex_encode(&digest))
+            };
+            let (operation_id, recovered, registered_by) = self.session_store.admit_operation(
+                &token,
+                "workflow.register",
+                Some(&inner.project_id),
+                &key,
+                &key,
+                false,
+            )?;
+            let registration = forge_flowd_protocol::forge_host::WorkflowRegistration {
+                project_id: inner.project_id,
+                flow: forge_flowd_protocol::GateFlowPin {
+                    name: inner.name,
+                    path: inner.path,
+                    digest: inner.digest,
+                },
+                registered_by,
+            };
+            let outcome = tokio::task::spawn_blocking(move || {
+                backend.register_workflow(&registration, &inner.file)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {e}")))?;
+            if !recovered {
+                let end = match &outcome {
+                    Ok(_) => OperationStatus::Succeeded,
+                    Err(_) => OperationStatus::Refused,
+                };
+                let durable = self.session_store.durable();
+                let _ = durable.transition_operation_status(&operation_id, end);
+            }
+            let held = outcome.map_err(Self::status_from_protocol_error)?;
+            Ok(TonicResponse::new(RegisterWorkflowResponse {
+                version: held.flow.digest,
+                created: held.created,
+                registered_by: held.registered_by,
+                registered_at: held.registered_at,
+                step_ids: held.step_ids,
+            }))
+        })
+        .await
+    }
+
+    async fn resolve_workflow(
+        &self,
+        request: TonicRequest<ResolveWorkflowRequest>,
+    ) -> Result<TonicResponse<ResolveWorkflowResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let inner = request.get_ref().clone();
+            // Whoever may run the version may ask what to pin.
+            self.session_store.authenticate_and_authorize(
+                &token,
+                "run.submit",
+                Some(&inner.project_id),
+            )?;
+            let backend = self.execution_backend_required()?.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                backend.resolve_workflow(&inner.project_id, &inner.version, &inner.source_oid)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {e}")))?
+            .map_err(Self::status_from_protocol_error)?;
+            Ok(TonicResponse::new(ResolveWorkflowResponse {
+                manifest_digest: resolved.manifest_digest,
+                required_step_ids: resolved.required_step_ids,
+                policy_version: resolved.policy_version,
             }))
         })
         .await

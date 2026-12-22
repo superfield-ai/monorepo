@@ -485,7 +485,7 @@ pub struct PushConfig {
 
 /// `/etc/flowd/policy.yaml` (`flowd-gate-authority`, §5.2) — the only source
 /// of gate authority; nothing in the caller's environment is consulted for it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
     pub gate: Vec<PolicyEntry>,
@@ -496,6 +496,10 @@ pub struct PolicyConfig {
     /// execution at all.
     #[serde(default)]
     pub projects: Vec<RegisteredProjectYaml>,
+    /// The sessions that may register a workflow by a call, per project
+    /// ([`crate::workflow_versions`]). Absent, no call registers one.
+    #[serde(default)]
+    pub workflow_registration: Vec<crate::workflow_versions::RegistrationGrant>,
 }
 
 /// One `projects:` entry in policy.yaml — deserialized shape of
@@ -743,6 +747,8 @@ pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
     let config: PolicyConfig = serde_saphyr::from_str(&text)
         .map_err(|e| format!("{}: YAML parse error: {e}", path.display()))?;
     crate::execution::validate_registered_projects(&config.projects)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::workflow_versions::validate_grants(&config.workflow_registration, &config.projects)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(config)
 }

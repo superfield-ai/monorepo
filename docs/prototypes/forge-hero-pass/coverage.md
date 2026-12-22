@@ -19,10 +19,10 @@ Each feature has one standing:
 | -------- | ----------- | ----- | ------- | ------------ | ----- |
 | Platform | 1           | 8     | 3       | 1            | 13    |
 | Sharp    | 1           | 3     | 4       | 0            | 8     |
-| ctl      | 2           | 4     | 2       | 2            | 10    |
+| ctl      | 3           | 3     | 2       | 2            | 10    |
 | FastEnv  | 0           | 1     | 2       | 0            | 3     |
 | Melt     | 0           | 1     | 2       | 0            | 3     |
-| All      | 4           | 17    | 13      | 3            | 37    |
+| All      | 5           | 16    | 13      | 3            | 37    |
 
 ### Platform
 
@@ -65,7 +65,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | `ctl-shared-batch-and-queue-records`         | Refuses      | `ctl/crates/core/src/hosted_plan.rs`: `require_shared_records`                                                                                             | Records stay node-local                                                                                                                                   |
 | `ctl-serial-queue-for-hosted-plan`           | Mixed        | `ctl/crates/core/src/hosted_plan.rs`: `next_candidate`, `HostedQueueEntry`                                                                                 | The serial head of a supplied line is implemented. Batching refuses. No queue is read                                                                     |
 | `flowd-protected-install-on-hosted-platform` | No code seam | Breadcrumb in `ctl/crates/sandbox/src/protected_runner.rs`                                                                                                 | Omitted as code. It is an operator step on a dedicated host. The one feature of this list that is in the live plan                                        |
-| `flowd-workflow-registration-by-call`        | Mixed        | `ctl/crates/flowd-protocol/src/forge_host.rs`: `check_registration`, `register_workflow`                                                                   | The check of a registration against its file is implemented. Registering refuses                                                                          |
+| `flowd-workflow-registration-by-call`        | Implemented  | `ctl/crates/flowd/src/workflow_versions.rs`. The calls `RegisterWorkflow` and `ResolveWorkflow`. `workflow_version` in the Platform adapter                | Implemented, compile only, untested. Off until the operator's policy names a session. Platform does not call it yet                                       |
 | `flowd-fastenv-sandbox-parity`               | No code seam | Breadcrumb in `ctl/crates/sandbox/src/backend.rs`                                                                                                          | Omitted as code. A backend already exists. The missing part is a parity proof, which needs runs                                                           |
 | `rustc-cache-warm-from-landed-candidate`     | Implemented  | `ctl/crates/rustc-cache/src/warm.rs`: `make_trunk_only`, `open_build`, `close_build`, `warm`. The same four names as `forge-rustc-cache` commands          | Implemented, compile only, untested. The host's own store keeps its warm build. The read-only attach in a job is FastEnv's. Platform does not call it yet |
 | `rustc-cache-free-by-reference`              | Implemented  | `ctl/crates/rustc-cache/src/live_refs.rs`: `free_by_reference`. `ctl/crates/rustc-cache/src/uses.rs`. `forge-rustc-cache free` and `record-uses`           | Implemented, compile only, untested. Off unless a caller runs `free` by name. Platform does not call it yet                                               |

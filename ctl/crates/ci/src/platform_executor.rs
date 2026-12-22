@@ -72,6 +72,9 @@ pub struct Pin {
     pub project_id: String,
     pub commit_sha: String,
     pub workflow_digest: String,
+    /// The registered workflow version to run (`params.workflow_version`). Empty runs the pinned gate flow.
+    #[serde(default)]
+    pub workflow_version: String,
     pub tool_version: String,
     pub policy_version: String,
     pub manifest_digest: String,
@@ -249,6 +252,7 @@ impl Adapter {
         let spec = ExecutionSpec {
             project_id: pin.project_id.clone(),
             source_oid: pin.commit_sha.clone(),
+            workflow_version: pin.workflow_version.clone(),
             // The expected digest is checked here against the manifest flowd resolved, not sent: the
             // authority refuses any `spec.workflow_digest` until it registers a resolved digest for the project.
             ..ExecutionSpec::default()
@@ -511,6 +515,11 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
         .filter(|s| s.starts_with("sha256:"))
         .map(str::to_string)
         .ok_or("missing_workflow_digest")?;
+    let workflow_version = match &params["workflow_version"] {
+        Value::Null => String::new(),
+        Value::String(v) if forge_flowd_protocol::GateFlowPin::digest_is_sha256(v) => v.clone(),
+        _ => return Err("invalid_workflow_version"),
+    };
     if params["sandbox"].as_str() != Some("docker") {
         return Err("unsupported_sandbox");
     }
@@ -519,6 +528,7 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
         project_id,
         commit_sha,
         workflow_digest,
+        workflow_version,
         tool_version: text("tool_version").ok_or("missing_tool_version")?,
         policy_version: text("policy_version").ok_or("missing_policy_version")?,
         manifest_digest: text("manifest_digest").ok_or("missing_manifest_digest")?,

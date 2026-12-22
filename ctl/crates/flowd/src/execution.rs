@@ -212,6 +212,10 @@ pub struct AttemptEngine {
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
     install_profile: forge_flowd_protocol::InstallProfile,
+    /// The operator's `workflow_registration` entries, and the versions calls registered under them
+    /// (`crate::workflow_versions`).
+    pub(crate) registration_grants: Vec<crate::workflow_versions::RegistrationGrant>,
+    pub(crate) versions: crate::workflow_versions::VersionStore,
     /// The configured execution profiles (`crate::profile_limits`); a
     /// project's `execution_profile` must name one of these at admission.
     profiles: ExecutionProfiles,
@@ -255,7 +259,12 @@ impl AttemptEngine {
             crate::watchdog::LocalAttemptWatchdog::in_dir(durable.storage_dir())
                 .expect("local watchdog registry"),
         );
+        let versions = crate::workflow_versions::VersionStore::new(
+            durable.storage_dir().join("workflow-versions"),
+        );
         AttemptEngine {
+            registration_grants: Vec::new(),
+            versions,
             projects: Arc::new(projects),
             durable,
             repos_root,
@@ -344,6 +353,12 @@ impl AttemptEngine {
         self
     }
 
+    /// Take the operator's `workflow_registration` entries. Without one, no call registers a workflow.
+    pub fn with_policy(mut self, policy: &crate::config::PolicyConfig) -> Self {
+        self.registration_grants = policy.workflow_registration.clone();
+        self
+    }
+
     /// The durable store this engine journals through.
     pub fn durable(&self) -> &Arc<DurableStore> {
         &self.durable
@@ -409,7 +424,7 @@ impl AttemptEngine {
         &self.watchdog_manager
     }
 
-    fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
+    pub(crate) fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
         self.projects.get(project_id).ok_or_else(|| {
             ProtocolError::PolicyDenied(format!("project not registered: {}", project_id))
         })
@@ -807,7 +822,7 @@ impl AttemptEngine {
     /// gate flow file read from the expected trunk object (never from the
     /// candidate), then compare the caller's expectations against it.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_manifest(
+    pub(crate) fn resolve_manifest(
         &self,
         project: &RegisteredProject,
         spec: &ExecutionSpec,
@@ -817,12 +832,17 @@ impl AttemptEngine {
         source_oid: &str,
         object_format: &str,
     ) -> Result<ExecutionManifest, ProtocolError> {
-        let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
-        let flow = crate::flow_pin::resolve(
-            &self.clone_path(&project.project_id),
-            trunk_oid.as_deref(),
-            &project.gate_flow,
-        )?;
+        let (pin, flow) = if spec.workflow_version.is_empty() {
+            let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
+            let flow = crate::flow_pin::resolve(
+                &self.clone_path(&project.project_id),
+                trunk_oid.as_deref(),
+                &project.gate_flow,
+            )?;
+            (project.gate_flow.clone(), flow)
+        } else {
+            self.registered_flow(&project.project_id, &spec.workflow_version)?
+        };
         let steps = flow.steps;
         let required_step_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
 
@@ -831,7 +851,7 @@ impl AttemptEngine {
             repository: project.repository.clone(),
             source_oid: source_oid.to_string(),
             object_format: object_format.to_string(),
-            workflow: project.gate_flow.name.clone(),
+            workflow: pin.name,
             gate_eligible,
             required_step_ids,
             steps,
@@ -873,7 +893,8 @@ impl AttemptEngine {
                 .as_ref()
                 .map(|a| a.application.clone())
                 .unwrap_or_default(),
-            flow_path: project.gate_flow.path.clone(),
+            flow_path: pin.path,
+            workflow_version: spec.workflow_version.clone(),
             flow_digest: flow.digest,
             ..ExecutionManifest::default()
         };
@@ -1254,6 +1275,23 @@ fn manifest_network(network_rules: &[String]) -> String {
 include!("execution_dockerfile.rs");
 
 impl ExecutionBackend for AttemptEngine {
+    fn register_workflow(
+        &self,
+        registration: &forge_flowd_protocol::forge_host::WorkflowRegistration,
+        file: &[u8],
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflow, ProtocolError> {
+        self.register_version(registration, file)
+    }
+
+    fn resolve_workflow(
+        &self,
+        project_id: &str,
+        version: &str,
+        source_oid: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ResolvedWorkflow, ProtocolError> {
+        self.resolve_version(project_id, version, source_oid)
+    }
+
     fn begin(
         &self,
         intent: &BeginExecutionIntent,
@@ -1264,6 +1302,9 @@ impl ExecutionBackend for AttemptEngine {
         let project = self.project(&spec.project_id)?;
         if let Some(app) = &project.application {
             admit_application_begin(project, app, intent)?;
+        }
+        if !spec.workflow_version.is_empty() {
+            self.admit_registered_begin(intent)?;
         }
         // Admission: the registered profile must exist and this runtime
         // must be able to enforce its hard limits — refused by name,
@@ -1706,7 +1747,10 @@ impl AttemptEngine {
         // verified — the workspace is the caller's own, and the label is
         // what keeps it out of gate evidence.
         // An application graph attempt is never gate eligible either.
-        let gate_eligible = intent.workspace.is_none() && project.application.is_none();
+        // Neither is a run of a registered version: only the operator's pin is this project's gate.
+        let gate_eligible = intent.workspace.is_none()
+            && project.application.is_none()
+            && spec.workflow_version.is_empty();
         let (workspace, object_format) = match &intent.workspace {
             Some(path) => {
                 let p = Path::new(path);

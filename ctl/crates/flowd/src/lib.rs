@@ -71,6 +71,7 @@ pub mod step_custody;
 mod test_containers;
 pub mod triggers;
 pub mod watchdog;
+pub mod workflow_versions;
 
 pub use forge_flowd_proto_grpc as proto_grpc;
 pub use tonic;
