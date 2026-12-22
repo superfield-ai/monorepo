@@ -76,7 +76,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 
 | Feature                         | Standing | Seam                                                                      | What it does today                                 |
 | ------------------------------- | -------- | ------------------------------------------------------------------------- | -------------------------------------------------- |
-| `fastenv-ci-parity-with-docker` | Refuses  | `crates/fastenv/src/forge_ci.rs`: `require_ci_parity`                     | A proof, not a function                            |
+| `fastenv-ci-parity-with-docker` | Mixed | `crates/fastenv/src/forge_ci/parity.rs`: `KNOWN_GAPS`, `gaps_for`. `forge_ci.rs`: `require_ci_parity` | The gap list is implemented, compile only, untested. Each gap keeps a named refusal. No gap is closed. Parity refuses: it is a recorded run, not a function |
 | `fastenv-build-cache-volumes`   | Implemented | `crates/fastenv/src/forge_ci.rs`: `build_cache_mounts`, `warm_build_mounts`, `require_reflink`. `forge_ci/reflink.rs`: `probe` | Implemented, compile only, untested. The mounts are shaped, and one real clone on the host answers yes, no or unknown. No job has run with them |
 | `fastenv-step-read-record`      | Mixed | `crates/fastenv/src/forge_ci/step_reads.rs`: `StepReadRecorder`, `ReadGap`. `forge_ci.rs`: `StepReadSet`, `step_reads` | Implemented, compile only, untested. inotify records opens under the source folder. Every record names its gaps and is incomplete, so every check runs again. `step_reads` refuses |
 

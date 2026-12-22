@@ -11,9 +11,11 @@ use thiserror::Error;
 
 use crate::backend::VolumeMount;
 
+pub mod parity;
 pub mod reflink;
 pub mod step_reads;
 
+pub use parity::{gaps_for, CiGap, CiJobNeeds, KnownGap, KNOWN_GAPS};
 pub use reflink::Reflink;
 pub use step_reads::{ReadGap, StepEnd, StepReadRecorder};
 
@@ -39,7 +41,8 @@ pub enum ForgeCiUnsupported {
 // Approach: the parity proof is a recorded grant-tier run of the CI job contract
 //           (`docs/ci-job-manifest-schema.md`) against both sandboxes. The standing below is read from that
 //           record once it exists.
-// Status: refuses. No record exists, so `require_ci_parity` always refuses.
+// Status: the gap list is implemented, compile only, untested. `parity::gaps_for` names the gaps one job meets on one
+//         live server. No gap is closed by it. No run is recorded, so `require_ci_parity` always refuses.
 //         ctl's `forge_sandbox::backend::backend_available` is the host probe, and is unchanged.
 /// Whether a CI job on FastEnv is proven at parity with Docker. Always refused.
 pub fn require_ci_parity() -> Result<(), ForgeCiUnsupported> {
