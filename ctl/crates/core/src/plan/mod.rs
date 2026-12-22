@@ -152,6 +152,7 @@ pub mod paths;
 pub(crate) mod repair;
 pub mod results;
 pub mod schema;
+pub mod shared;
 pub mod sidecar;
 pub mod yaml;
 

@@ -396,7 +396,7 @@ pub struct HostedQueueEntry {
     pub ticket: String,
     pub branch: String,
     pub branch_sha: String,
-    /// `None` for an entry today's queue verbs made: they record no agent. A queue run needs one, so a hosted
+    /// `None` for an entry `forgectl queue-add` made: it records no agent. A queue run needs one, so a hosted
     /// service must refuse to file for such an entry.
     pub entered_by: Option<String>,
 }
@@ -567,7 +567,7 @@ pub fn find<'a>(
 }
 
 /// Answer a read from a plan already in memory. A write is not a read, and is refused as one: it needs the
-/// store's lock and its compare-and-swap. The queue it reports is this node's own, so a second node may hold another one
+/// store's lock and its compare-and-swap. The queue is this node's own unless the plan is shared
 /// ([`require_shared_records`]).
 pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, HostedPlanError> {
     match call {
@@ -595,7 +595,7 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
                     ticket: e.feature_id.clone(),
                     branch: e.branch.clone(),
                     branch_sha: e.branch_sha.clone(),
-                    entered_by: None,
+                    entered_by: e.entered_by.clone(),
                 })
                 .collect(),
         }),
@@ -605,12 +605,17 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
 
 // Plan: ctl-shared-batch-and-queue-records (forge plan §4.4 "Gap: many writers", §5 ctl)
 // Intent: two writers of one project's plan see the same queue order and the same batch records.
-// Approach: the records move out of the node-local sidecar into the plan store's own compare-and-swap. An entry
-//           gains the agent that entered it, which `types::QueueEntry` does not hold today.
-// Status: refuses. `require_shared_records` always refuses.
-/// Whether batch and queue records are visible to every writer. Always refused.
-pub fn require_shared_records() -> Result<(), HostedPlanUnsupported> {
-    Err(HostedPlanUnsupported::RecordsAreNodeLocal)
+// Approach: `plan::shared` makes the records plan files, under the plan store's own compare-and-swap. The move is
+//           made once per plan, by `Database::share_records`, when an operator starts `forgectl-hosted-plan` with
+//           `--share-records`. It never happens by itself.
+// Status: implemented, compile only, untested.
+/// Refuse a plan whose batch and queue records are still one node's own.
+pub fn require_shared_records(db: &Database) -> Result<(), HostedPlanUnsupported> {
+    if db.records_shared {
+        Ok(())
+    } else {
+        Err(HostedPlanUnsupported::RecordsAreNodeLocal)
+    }
 }
 
 // Plan: ctl-serial-queue-for-hosted-plan (forge plan §4.5, §5 ctl; working default 2)

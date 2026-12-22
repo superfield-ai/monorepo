@@ -65,6 +65,9 @@ pub fn compose_batch(
             "{name}: not a usable batch name ({branch} is not a valid branch)"
         ));
     }
+    if db.records_shared {
+        forge_core::plan::schema::validate_entity_id("batch", name)?;
+    }
     if db.features.contains_key(name) {
         return Err(format!(
             "{name}: is a feature id; a batch needs a name of its own"

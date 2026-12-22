@@ -1329,7 +1329,7 @@ struct VersionProbe {
 /// older file, a newer file, a newer file we cannot read — is a value, because
 /// a load that returns `Err` refuses the whole store, and a load that returns
 /// a *partial* store is how a subsequent save deletes the rest of the plan.
-fn read_versioned<V1, V0>(text: &str) -> Result<FileRead<V1>, String>
+pub(super) fn read_versioned<V1, V0>(text: &str) -> Result<FileRead<V1>, String>
 where
     V1: DeserializeOwned,
     V0: DeserializeOwned + Into<V1>,
@@ -1543,6 +1543,7 @@ pub fn render(
         let file = FlakeAuditFile::from_audit(audit);
         out.insert(file.path(), yaml::emit(&file)?);
     }
+    crate::plan::shared::render(db, &mut out)?;
     Ok(out)
 }
 

@@ -978,7 +978,12 @@ pub(super) fn execute(
                 );
                 return CommandOutcome::refused();
             }
+            let shared = db.records_shared;
+            let known = db.queue_position(&id).is_some();
             let pos = db.queue_add(&id, &branch, &sha, now);
+            if let Some(entry) = db.queue_entry_mut(&id).filter(|_| shared && !known) {
+                entry.entered_by = agent.map(str::to_string);
+            }
             println!("{}: queue position: {}", id, pos);
             CommandOutcome::changed()
         }

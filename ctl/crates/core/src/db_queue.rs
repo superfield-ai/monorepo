@@ -54,11 +54,19 @@ impl Database {
             entry.expected_trunk_parent = None;
             return pos + 1;
         }
+        // `local.json` keeps the bytes it always had: only a shared plan numbers its line.
+        let seq = if self.records_shared {
+            self.merge_queue.iter().map(|e| e.seq).max().unwrap_or(0) + 1
+        } else {
+            0
+        };
         self.merge_queue.push(crate::types::QueueEntry {
             feature_id: feature_id.to_string(),
             branch: branch.to_string(),
             branch_sha: branch_sha.to_string(),
             enqueued_at: now,
+            seq,
+            entered_by: None,
             speculative_tree: None,
             speculative_commit: None,
             speculative_entries: Vec::new(),

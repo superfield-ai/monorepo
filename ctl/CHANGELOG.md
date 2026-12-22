@@ -20,6 +20,11 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   own commands. Its plan commits carry the trailers `Hosted-Call`,
   `Hosted-Digest`, `Hosted-Member` and `Hosted-Result`. A member can close only
   a ticket whose branch is on trunk. `forgectl` itself behaves as before.
+- `forgectl-hosted-plan --share-records` moves a plan's queue and batch records
+  out of `local.json` into plan files that every writer sees
+  (`ctl-shared-batch-and-queue-records`). It is opt-in, one way and untested.
+  A `forgectl` older than this ignores the moved records. Any other plan stays
+  as it was.
 
 ## 0.25.0
 

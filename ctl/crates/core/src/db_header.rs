@@ -99,9 +99,13 @@ pub struct Database {
     #[serde(default)]
     pub composition_conflicts: HashMap<String, Vec<String>>,
     /// Composed batches, keyed by name (`forgectl-merge-feature-lands-batch-local`).
-    /// Node-local beside the queue, in `local.json`, so a batch write rewrites no feature file.
+    /// Beside the queue, in `local.json` unless `records_shared`, so a batch write rewrites no feature file.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub batches: HashMap<String, crate::batches::BatchRecord>,
+    /// Whether `merge_queue`, `composition_conflicts` and `batches` are plan files every writer sees, instead of
+    /// this node's own (`ctl-shared-batch-and-queue-records`, [`crate::plan::shared`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub records_shared: bool,
 
     /// What the plan store looked like when this database was loaded.
     ///

@@ -461,6 +461,11 @@ fn read_local(path: &Path) -> Result<Option<LocalState>, String> {
 pub struct Baseline {
     pub derived: DerivedState,
     pub local: LocalState,
+    /// Node-local queue and batch records are on their way into the plan, and the commit that holds them has not
+    /// landed. Until it has, [`write`] leaves the node-local copy as it is. See [`super::shared`].
+    pub moving: bool,
+    /// Node-local batches that could not join a shared plan. They stay in `local.json`.
+    pub kept: BTreeMap<String, crate::batches::BatchRecord>,
 }
 
 /// What the two sidecars hold on disk right now, hydrating nothing into a
@@ -486,6 +491,7 @@ pub fn baseline_of(store: &Path) -> Result<Baseline, String> {
     Ok(Baseline {
         derived: read_json(&derived_path(store)).unwrap_or_default(),
         local: read_local(&local_path(store))?.unwrap_or_default(),
+        ..Baseline::default()
     })
 }
 
@@ -502,6 +508,7 @@ pub fn hydrate(store: &Path, db: &mut Database) -> Result<Baseline, String> {
     let baseline = Baseline {
         derived: on_disk,
         local: local.clone(),
+        ..Baseline::default()
     };
     derived.apply(db);
     local.apply(db);
@@ -592,7 +599,19 @@ pub fn write(store: &Path, db: &Database, baseline: &mut Baseline) -> Result<(),
     // bug, one save later.
     baseline.derived = mine;
 
-    let mine = LocalState::from_database(db);
+    let mut mine = LocalState::from_database(db);
+    if db.records_shared {
+        let held = &baseline.local;
+        (mine.merge_queue, mine.composition_conflicts, mine.batches) = if baseline.moving {
+            (
+                held.merge_queue.clone(),
+                held.composition_conflicts.clone(),
+                held.batches.clone(),
+            )
+        } else {
+            (Vec::new(), BTreeMap::new(), baseline.kept.clone())
+        };
+    }
     publish(
         &local_at,
         &baseline.local,
@@ -1342,6 +1361,7 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
     }
 
     state.sidecars = self::hydrate(store, &mut db)?;
+    super::shared::load(store, &mut db, &mut state)?;
 
     let now = now_secs();
     for feature in db.features.values_mut() {
@@ -1467,12 +1487,14 @@ pub fn adopt_baseline(store: &Path, state: &mut StoreState) -> Result<(), String
     // to write, so a baseline that omits it reads the file this very save
     // put there as somebody else's concurrent creation.
     read_into_baseline(store, Path::new(".gitattributes"), state)?;
-    for kind in [
+    read_into_baseline(store, Path::new(super::shared::MARKER), state)?;
+    let kinds = [
         "features",
         "groups",
         "barriers",
         crate::flake_audit::STORE_KIND,
-    ] {
+    ];
+    for kind in kinds.into_iter().chain(super::shared::KINDS) {
         for slot in index(store, kind)? {
             read_into_baseline(store, &slot.relative, state)?;
         }
@@ -1518,7 +1540,7 @@ pub(super) fn index(store: &Path, kind: &str) -> Result<Vec<Slot>, String> {
 }
 
 /// Every `<kind>/*.yaml` in the active set, sorted by id.
-fn index_active(store: &Path, kind: &str) -> Result<Vec<Slot>, String> {
+pub(super) fn index_active(store: &Path, kind: &str) -> Result<Vec<Slot>, String> {
     let mut slots = Vec::new();
     collect(store, &PathBuf::from(kind), &mut slots)?;
     Ok(slots)
@@ -1643,7 +1665,7 @@ fn dir_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
 
 /// Read one file into the baseline and hand back its text, or `None` when the
 /// file is not there.
-fn read_into_baseline(
+pub(super) fn read_into_baseline(
     store: &Path,
     relative: &Path,
     state: &mut StoreState,
@@ -1844,7 +1866,7 @@ fn illegible_archive(kind: &str, id: &str, relative: &Path) -> String {
 /// a file at a newer format version is read by the newest reader this build
 /// has, unknown keys ignored, and what it loses is not its contents but the
 /// right to be rewritten.
-fn accept<T>(read: FileRead<T>, relative: &Path, state: &mut StoreState) -> Option<T> {
+pub(super) fn accept<T>(read: FileRead<T>, relative: &Path, state: &mut StoreState) -> Option<T> {
     match read {
         FileRead::Current(file) => Some(file),
         FileRead::Upgraded(file) => {
@@ -1884,7 +1906,7 @@ fn accept<T>(read: FileRead<T>, relative: &Path, state: &mut StoreState) -> Opti
 /// The parser's own diagnostic goes underneath, verbatim, caret diagram and
 /// all. Collapsing it into a one-line summary throws away the line, the column
 /// and the offending text — everything a human needs to fix the file.
-fn corruption(relative: &Path, diagnostic: String) -> String {
+pub(super) fn corruption(relative: &Path, diagnostic: String) -> String {
     format!(
         "{} is not a readable plan file, and it declares a format version this \
          forgectl writes, so it is damaged rather than merely new. Refusing to load \

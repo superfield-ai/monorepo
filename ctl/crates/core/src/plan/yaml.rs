@@ -593,6 +593,8 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // below is on the other side of the return.
     if change.is_empty() {
         state.completed = completed;
+        // Nothing to commit, so every record on its way into the plan is in it.
+        state.sidecars.moving = false;
         sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
         state.bound.clear();
         return Ok(());
@@ -606,8 +608,9 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // lands together: an audit edited meanwhile refuses the save too.
     before.recheck_bound(store, &state.baseline, &state.bound);
     // A noted commit names one caller's whole change, so half of it must not land under that name.
-    let noted = state.note.is_some() && !before.contested.is_empty();
-    if noted || before.contests_any(&state.bound) {
+    // Nor half of a move out of `local.json`, which is cleared after this.
+    let whole = state.note.is_some() || state.sidecars.moving;
+    if (whole && !before.contested.is_empty()) || before.contests_any(&state.bound) {
         // Before any file and any sidecar: what depends on a bound entity, an
         // archive move or a cached merge commit, must not land without it.
         // The binding stays, so a retry of this same in-memory change is
@@ -660,6 +663,18 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // whose lower rungs have moved underneath it. Committing here changes the
     // plan repository's own HEAD date, which is one of those rungs.
     state.completed = completed;
+
+    // The node-local copies of the records this commit took into the plan.
+    // A write that fails leaves them beside the shared ones, and the next
+    // load finds that they are already in.
+    if std::mem::take(&mut state.sidecars.moving) && state.bound.is_empty() {
+        let cleared =
+            injected_sidecar_fault().and_then(|()| sidecar::write(store, db, &mut state.sidecars));
+        if let Err(message) = cleared {
+            eprintln!("forgectl: {message}. The plan commit landed; the next save clears the node-local queue and batch records.");
+            state.sidecars.moving = true;
+        }
+    }
 
     // The sidecars [`write_and_commit`] held back for a bound set. No undo
     // from here: the commit has landed.

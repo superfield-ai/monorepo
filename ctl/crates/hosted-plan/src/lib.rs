@@ -29,6 +29,9 @@ pub const MEMBER_TRAILER: &str = "Hosted-Member";
 /// The trailer that holds the reply, for a caller that lost it.
 pub const RESULT_TRAILER: &str = "Hosted-Result";
 
+/// How often the one move at the start gives way to another writer.
+const SHARE_ATTEMPTS: usize = 20;
+
 type Answer = Result<HostedPlanReply, HostedPlanError>;
 
 /// One project's plan store.
@@ -44,7 +47,14 @@ pub struct StoreService {
 impl StoreService {
     /// Open the plan of the checkout this process stands in, or the one `db` names. A store that is not there is
     /// refused: a service that made one would answer for a plan nobody wrote.
-    pub fn open(project: &str, db: Option<PathBuf>) -> Result<StoreService, String> {
+    ///
+    /// `share_records` moves the plan's queue and batch records out of `local.json` for good. Without it a plan that
+    /// was not shared before stays as it is, and its queue calls are refused.
+    pub fn open(
+        project: &str,
+        db: Option<PathBuf>,
+        share_records: bool,
+    ) -> Result<StoreService, String> {
         forge_core::plan::schema::validate_entity_id("project", project)?;
         let flags = Overrides {
             trunk: None,
@@ -61,8 +71,32 @@ impl StoreService {
             store,
             writing: Mutex::new(()),
         };
+        if share_records {
+            service.share_records()?;
+        }
         service.load().map_err(|e| e.to_string())?;
         Ok(service)
+    }
+
+    /// Make the queue and batch records plan files, once per plan (`ctl-shared-batch-and-queue-records`). Another writer may be saving, or making the same move, meanwhile.
+    fn share_records(&self) -> Result<(), String> {
+        for _ in 0..SHARE_ATTEMPTS {
+            let mut db = self.load().map_err(|e| e.to_string())?;
+            if db.records_shared {
+                return Ok(());
+            }
+            db.share_records();
+            db.note_next_commit(CommitNote {
+                subject: "share the queue and batch records".into(),
+                trailers: Vec::new(),
+            });
+            match db.save(&self.store) {
+                Ok(()) => return Ok(()),
+                Err(_) if db.last_save_outcome() == SaveOutcome::Refused => {}
+                Err(why) => return Err(why),
+            }
+        }
+        Err("the queue and batch records could not be shared: other writers kept saving".into())
     }
 
     pub fn store(&self) -> &Path {

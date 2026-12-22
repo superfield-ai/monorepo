@@ -337,6 +337,10 @@ pub struct ForceClose {
     pub reopened_at: Option<u64>,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// An entry in forgectl's speculative merge queue (`forgectl-speculative-merge-queue`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -344,6 +348,12 @@ pub struct QueueEntry {
     pub branch: String,
     pub branch_sha: String,
     pub enqueued_at: u64,
+    /// The place in the line, 1 or more. `0` in an entry written before the field existed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: u64,
+    /// Who entered it: the agent `$FORGECTL_AGENT` or the hosted member. `None` when nobody was named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative_tree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

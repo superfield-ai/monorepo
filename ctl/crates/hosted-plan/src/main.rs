@@ -1,9 +1,12 @@
 //! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
 //!
-//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>]`
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--share-records]`
 //!
 //! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
 //! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
+//!
+//! `--share-records` moves the plan's queue and batch records into the plan, for every writer. It is one way, and it
+//! needs every `forgectl` on the plan to be new enough. The queue calls are refused until it was given once.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,8 +23,13 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let (mut listen, mut project, mut repo, mut db) = (None, None, None, None);
+    let mut share_records = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if a == "--share-records" {
+            share_records = true;
+            continue;
+        }
         let slot = match a.as_str() {
             "--listen" => &mut listen,
             "--project" => &mut project,
@@ -40,7 +48,7 @@ fn run() -> Result<(), String> {
         .map(|db| std::path::absolute(&db).map_err(|e| format!("--db {db}: {e}")))
         .transpose()?;
     std::env::set_current_dir(&repo).map_err(|e| format!("--repo {}: {e}", repo.display()))?;
-    let service = StoreService::open(&project, db)?;
+    let service = StoreService::open(&project, db, share_records)?;
     let store = service.store().display().to_string();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
