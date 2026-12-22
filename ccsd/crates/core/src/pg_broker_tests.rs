@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnix;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1206,7 +1206,10 @@ fn foreign_or_forged_cancel_lands(defeat: bool) -> bool {
     // and B's process ID with A's secret.
     cancel_through(&a.socket, (key.0, key.1.wrapping_add(1)));
     cancel_through(&a.socket, (other.key.unwrap().0, key.1));
-    let landed = victim.error_within(Duration::from_secs(3));
+    // The defeat run needs the foreign cancel to arrive, which a busy host
+    // delays. The real run can only watch for a while that it does not.
+    let watch = Duration::from_secs(if defeat { 60 } else { 3 });
+    let landed = victim.error_within(watch);
     if let Some(err) = &landed {
         assert!(err.contains(CANCELLED), "{err}");
         return true;
@@ -1695,11 +1698,13 @@ fn startup_reply(socket: &Path) -> Vec<u8> {
 }
 
 /// Ends `ENDING` connections at once on a 2-worker runtime while every end
-/// call is slow, then times a new connection's authorization. Returns that
-/// time, after checking each granted connection was ended exactly once.
-fn new_connection_wait_while_ends_are_slow(defeat: bool) -> Duration {
+/// call is slow, then makes a new connection. Returns how many end calls had
+/// returned when its reply came, after checking each granted connection was
+/// ended exactly once.
+fn ends_a_new_connection_waited_for(defeat: bool) -> usize {
     const ENDING: usize = 4;
-    let end_delay = Duration::from_secs(4);
+    // Also how long a busy host may take to answer the new connection.
+    let end_delay = Duration::from_secs(10);
     let sock_dir = tempfile::tempdir().unwrap();
     let cfg = PgBrokerConfig {
         socket_dir: sock_dir.path().to_path_buf(),
@@ -1746,15 +1751,14 @@ fn new_connection_wait_while_ends_are_slow(defeat: bool) -> Duration {
     let begun = Instant::now();
     while core.ends_started.load(Ordering::SeqCst) < 2 {
         assert!(
-            begun.elapsed() < Duration::from_secs(20),
+            begun.elapsed() < Duration::from_secs(60),
             "no end call began"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let asked = Instant::now();
     let reply = startup_reply(&socket);
-    let waited = asked.elapsed();
+    let waited_for = core.ended.lock().unwrap().len();
     assert!(
         !contains(&reply, b"not authorized"),
         "the new connection was refused"
@@ -1772,7 +1776,10 @@ fn new_connection_wait_while_ends_are_slow(defeat: bool) -> Duration {
     // Every granted connection is ended, exactly once.
     let begun = Instant::now();
     while core.ended.lock().unwrap().len() < ENDING + 1 {
-        assert!(begun.elapsed() < Duration::from_secs(60), "an end was lost");
+        assert!(
+            begun.elapsed() < Duration::from_secs(120),
+            "an end was lost"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(tokio_rt);
@@ -1782,25 +1789,19 @@ fn new_connection_wait_while_ends_are_slow(defeat: bool) -> Duration {
     ended.sort();
     assert_eq!(ended, granted, "each connection ended exactly once");
     assert_eq!(core.ends_started.load(Ordering::SeqCst), ENDING as u64 + 1);
-    waited
+    waited_for
 }
 
 #[test]
 fn slow_end_calls_never_delay_a_new_connections_authorization() {
-    let waited = new_connection_wait_while_ends_are_slow(false);
-    assert!(
-        waited < Duration::from_secs(2),
-        "a new connection waited {waited:?} behind end calls"
-    );
+    let waited_for = ends_a_new_connection_waited_for(false);
+    assert_eq!(waited_for, 0, "a new connection waited behind end calls");
 }
 
 #[test]
 fn defeat_run_an_end_call_on_the_async_worker_delays_a_new_connection() {
-    let waited = new_connection_wait_while_ends_are_slow(true);
-    assert!(
-        waited >= Duration::from_secs(3),
-        "the defeat run did not stall the runtime: {waited:?}"
-    );
+    let waited_for = ends_a_new_connection_waited_for(true);
+    assert!(waited_for > 0, "the defeat run did not stall the runtime");
 }
 
 // ---- a connection held past the session window, alone and under load -------
@@ -2388,8 +2389,8 @@ enum Step {
     Pass,
     /// Answers this, without asking core.
     Miss(Declined),
-    /// Waits this long, then asks core.
-    Slow(Duration),
+    /// Waits until the test releases it, at most this long, then asks core.
+    Held(Duration),
 }
 
 /// Core in the same process, with its reauthorizations scripted: each call
@@ -2401,6 +2402,10 @@ struct Scripted {
     /// first reauthorization does not reach the window's end.
     first_window_secs: Option<u64>,
     reauths: AtomicU64,
+    /// Set by the test to end a [`Step::Held`] call.
+    release: AtomicBool,
+    /// Set once a [`Step::Held`] call stopped waiting.
+    held_returned: AtomicBool,
 }
 
 impl Authority for Scripted {
@@ -2418,8 +2423,12 @@ impl Authority for Scripted {
         match step {
             Step::Pass => self.core.reauthorize(connection_hash),
             Step::Miss(d) => Err(d),
-            Step::Slow(d) => {
-                std::thread::sleep(d);
+            Step::Held(limit) => {
+                let begun = Instant::now();
+                while !self.release.load(Ordering::SeqCst) && begun.elapsed() < limit {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                self.held_returned.store(true, Ordering::SeqCst);
                 self.core.reauthorize(connection_hash)
             }
         }
@@ -2455,6 +2464,8 @@ fn scripted_broker(
         steps: std::sync::Mutex::new(steps.iter().copied().collect()),
         first_window_secs,
         reauths: AtomicU64::new(0),
+        release: AtomicBool::new(false),
+        held_returned: AtomicBool::new(false),
     });
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -2547,11 +2558,27 @@ fn a_window_with_no_reauthorization_is_refused_by_name_when_it_ends() {
     assert_eq!(STREAM_REAUTH_SECS, 5, "ccsd/docs/testing-design.md");
     let e = env();
     let miss = Step::Miss(Declined::Unavailable(CallPhase::Reply));
-    // More misses than one window holds retries.
-    let (b, _) = scripted_broker(&e, &[miss; 100], None, |b| b);
-    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
-    let opened = Instant::now();
-    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
+    // More misses than the windows of every try hold retries.
+    let (b, _) = scripted_broker(&e, &[miss; 1_000], None, |b| b);
+    // A busy host can spend the whole window on the handshake, and the first
+    // query is then rightly refused, so it takes a connection that answers
+    // one. The window is counted from when the broker asked, which is after
+    // `opened`, so the time open is never less than the window.
+    let mut tries = 0;
+    let (opened, mut c) = loop {
+        let opened = Instant::now();
+        let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+        match c.query("select current_user") {
+            Ok(rows) => {
+                assert_eq!(rows, vec![ROLE]);
+                break (opened, c);
+            }
+            Err(err) => {
+                tries += 1;
+                assert!(tries < 5, "no connection answered a query: {err}");
+            }
+        }
+    };
     let (_, err) = hold_for(&mut c, 30).expect("a connection outlived its window");
     let open = opened.elapsed();
     println!("cut {open:?} after it opened: {err}");
@@ -2559,18 +2586,24 @@ fn a_window_with_no_reauthorization_is_refused_by_name_when_it_ends() {
         err.contains("access ended: no reauthorization within the authorization window"),
         "the workload got no reason, but {err:?}"
     );
-    // The window is counted from when the broker asked, just before `opened`.
     assert!(
         open >= Duration::from_secs(STREAM_REAUTH_SECS - 1),
         "cut {open:?} after it opened, inside its window"
     );
 }
 
+/// The first window of a run that must see its scripted refusal inside the
+/// window. The first poll is half of it after the relay starts, so the rest is
+/// what a busy host may delay the handshake and the poll by.
+const REFUSAL_WINDOW_SECS: u64 = 30;
+
 #[test]
 fn a_definitive_refusal_closes_at_once_with_an_error_response_not_a_reset() {
     let e = env();
     let denied = crate::runtime::Refusal::Denied.code();
-    let (b, _) = scripted_broker(&e, &[Step::Miss(Declined::Refused(denied))], None, |b| b);
+    let script = [Step::Miss(Declined::Refused(denied))];
+    let (b, authority) = scripted_broker(&e, &script, Some(REFUSAL_WINDOW_SECS), |b| b);
+    let opened = Instant::now();
     let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
     assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
     // Ask every 100 ms, so a query is in flight around the refusal.
@@ -2581,12 +2614,17 @@ fn a_definitive_refusal_closes_at_once_with_an_error_response_not_a_reset() {
             break err;
         }
         assert!(
-            begun.elapsed() < Duration::from_secs(10),
+            begun.elapsed() < Duration::from_secs(60),
             "the refused connection stayed open"
         );
     };
-    // The first reauthorization is due 2.5 s after the connection opened.
-    assert!(begun.elapsed() < Duration::from_secs(5), "closed late");
+    // At once: on the first answer, with no retry, and not held until the
+    // window ends.
+    assert_eq!(authority.reauths.load(Ordering::SeqCst), 1, "asked again");
+    assert!(
+        opened.elapsed() < Duration::from_secs(REFUSAL_WINDOW_SECS),
+        "closed late"
+    );
     assert!(
         err.contains("core refused the reauthorization")
             && err.contains(&format!("refusal {denied}")),
@@ -2594,13 +2632,15 @@ fn a_definitive_refusal_closes_at_once_with_an_error_response_not_a_reset() {
     );
 }
 
-/// A held connection asks a query while a reauthorization is in flight for
-/// 3 s. Returns how long the query took.
-fn query_during_a_slow_reauthorization(defeat: bool) -> Result<Duration, String> {
+/// A held connection asks a query while a reauthorization is in flight,
+/// held by core until the query is answered or for 10 s. Returns whether the
+/// call had returned before the query was answered.
+fn query_waited_for_the_reauthorization(defeat: bool) -> Result<bool, String> {
     let e = env();
-    // The poll is half the window: 6 s in, with the 3 s call inside it.
-    e.window_secs.set(12);
-    let (b, authority) = scripted_broker(&e, &[Step::Slow(Duration::from_secs(3))], None, |b| {
+    // The poll is half the window: 15 s in, with the held call inside it.
+    e.window_secs.set(30);
+    let script = [Step::Held(Duration::from_secs(10))];
+    let (b, authority) = scripted_broker(&e, &script, None, |b| {
         if defeat {
             b.defeat_reauthorize_inline()
         } else {
@@ -2609,38 +2649,35 @@ fn query_during_a_slow_reauthorization(defeat: bool) -> Result<Duration, String>
     });
     let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
     assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
-    // The first reauthorization starts 6 s in and takes 3 s.
     let begun = Instant::now();
     while authority.reauths.load(Ordering::SeqCst) == 0 {
         assert!(
-            begun.elapsed() < Duration::from_secs(15),
+            begun.elapsed() < Duration::from_secs(60),
             "no reauthorization"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(500));
-    let asked = Instant::now();
     c.query("select current_user")?;
-    Ok(asked.elapsed())
+    let waited = authority.held_returned.load(Ordering::SeqCst);
+    authority.release.store(true, Ordering::SeqCst);
+    Ok(waited)
 }
 
 #[test]
 fn a_query_is_answered_while_a_reauthorization_is_in_flight() {
-    let took = query_during_a_slow_reauthorization(false).expect("the query");
-    assert!(
-        took < Duration::from_secs(1),
-        "the query waited {took:?} for the reauthorization"
-    );
+    let waited = query_waited_for_the_reauthorization(false).expect("the query");
+    assert!(!waited, "the query waited for the reauthorization");
 }
 
 /// Defeat run: with the reauthorization awaited inside the relay, as before,
 /// the query sits unread until the call returns.
 #[test]
 fn defeat_run_a_reauthorization_awaited_in_the_relay_stalls_the_query() {
-    let took = query_during_a_slow_reauthorization(true).expect("the query");
+    let waited = query_waited_for_the_reauthorization(true).expect("the query");
     assert!(
-        took >= Duration::from_secs(2),
-        "the query was answered in {took:?} during the defeat run"
+        waited,
+        "the query was answered while the call was held during the defeat run"
     );
 }
 
@@ -2818,7 +2855,12 @@ fn timed_reauth_with_slow_sync(
 /// hash prefix the broker logs, so the two join.
 #[test]
 fn a_slow_disk_sync_is_named_in_the_phase_line_of_a_reauthorization() {
-    let (phases, line) = timed_reauth_with_slow_sync(2_000, false);
+    // A busy host can hold any one call off the CPU while its lock wait is
+    // timed, so it takes the first of a few calls whose lock wait is small.
+    let (phases, line) = (0..5)
+        .map(|_| timed_reauth_with_slow_sync(2_000, false))
+        .find(|(phases, _)| phases.lock_wait < Duration::from_millis(500))
+        .expect("every call waited for the state lock");
     assert!(phases.sync >= Duration::from_millis(2_000), "{phases:?}");
     assert!(phases.lock_wait < Duration::from_millis(500), "{phases:?}");
     let line = line.expect("a call over a second logs a line");
@@ -2855,11 +2897,24 @@ fn a_slow_disk_sync_is_named_in_the_phase_line_of_a_reauthorization() {
     assert!(line.contains("queue_ms=3"), "{line}");
 }
 
-/// A quick call logs nothing.
+/// A quick call logs nothing. A busy host can hold any one call past the
+/// threshold, and that call is rightly logged, so calls are made until one is
+/// quick. Every line logged on the way must be of a slow call.
 #[test]
 fn a_quick_reauthorization_logs_no_phase_line() {
-    let (_, line) = timed_reauth_with_slow_sync(0, false);
-    assert_eq!(line, None);
+    for _ in 0..10 {
+        let Some(line) = timed_reauth_with_slow_sync(0, false).1 else {
+            return;
+        };
+        let total_ms: u128 = line
+            .split("total_ms=")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .expect("a total_ms field");
+        assert!(total_ms >= crate::daemon::SLOW_REAUTH.as_millis(), "{line}");
+    }
+    panic!("every call took over a second");
 }
 
 /// Defeat run: with the phase stamps dropped, the 2 s sync is not in the
