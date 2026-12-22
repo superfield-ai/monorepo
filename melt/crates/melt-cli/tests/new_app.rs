@@ -538,7 +538,7 @@ fn scaffolded_dev_spec_plans_with_no_refusal() {
 #[test]
 fn the_default_host_dir_is_under_home() {
     // A short name: the host dir under it must fit the socket limit.
-    let dir = std::env::temp_dir().join(format!("mh-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("h{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let home = dir.join("home");

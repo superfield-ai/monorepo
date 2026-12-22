@@ -330,12 +330,23 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// The longest socket path the scaffold puts under the host dir: the admin broker `melt init-host` uses on
-/// `superfield_analytics` (`docs/deploy.md`, step 6).
-const LONGEST_SOCKET: &str = "ccsd/pg/init-superfield_analytics/.s.PGSQL.5432";
+/// The longest socket path the scaffold puts under the host dir, read from the guide: the longest
+/// `--admin-broker <database>=<endpoint>:<socket>` of `melt init-host` (`docs/deploy.md`, step 6).
+fn longest_socket() -> String {
+    include_str!("../templates/deploy-guide.md")
+        .lines()
+        .filter_map(|line| line.split_once("=__HOST_DIR__/"))
+        .filter_map(|(_, rest)| {
+            let (endpoint, socket) = rest.split_whitespace().next()?.split_once(':')?;
+            Some(format!("{endpoint}/.s.PGSQL.{socket}"))
+        })
+        .max_by_key(String::len)
+        .expect("the guide names an admin broker")
+}
 
 /// The directory every host path of the scaffold starts with (`docs/design/new.md`, "The host dir"): `--host-dir`, or
-/// `$HOME/.local/state/melt/<name>`. It is refused when a generated socket path would not fit a Unix socket address.
+/// `$HOME/.local/state/melt/<name>`. It is refused when it is `/`, when it holds a character the specs or the guide's
+/// shell commands would read as syntax, or when a generated socket path would not fit a Unix socket address.
 pub fn host_dir(flag: Option<&str>, home: Option<&str>, name: &str) -> Result<String, String> {
     let dir = match (flag, home) {
         (Some(dir), _) if dir.starts_with('/') => dir.trim_end_matches('/').to_string(),
@@ -345,7 +356,19 @@ pub fn host_dir(flag: Option<&str>, home: Option<&str>, name: &str) -> Result<St
         }
         (None, _) => return Err("HOME must be an absolute path; pass --host-dir".into()),
     };
-    let socket = format!("{dir}/{LONGEST_SOCKET}");
+    // The dir goes unquoted into YAML and into shell commands, and `--admin-broker` splits its value at `:`.
+    if dir.is_empty() {
+        return Err("--host-dir must name a directory below /".into());
+    }
+    if !dir
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/._-+@".contains(c))
+    {
+        return Err(format!(
+            "the host dir {dir:?} may hold only letters, digits and / . _ - + @; pass another --host-dir"
+        ));
+    }
+    let socket = format!("{dir}/{}", longest_socket());
     if socket.len() > crate::deploy::MAX_SOCKET_PATH {
         return Err(format!(
             "the socket path {socket} is {} bytes, and a Unix socket path holds at most {}; pass a shorter --host-dir",
@@ -2190,15 +2213,31 @@ mod tests {
         let app = scratch.join("demo");
         fs::create_dir(&app).unwrap();
         let long = format!("/{}", "d".repeat(89));
-        let socket = format!("{long}/ccsd/pg/init-superfield_analytics/.s.PGSQL.5432");
+        let socket = format!("{long}/ccsd/pg/init-superfield_analytics/.s.PGSQL.");
         let relative = host_dir(Some("rel/dir"), Some("/home/op"), "demo").unwrap_err();
         assert_eq!(relative, "--host-dir must be an absolute path");
         let too_long = host_dir(Some(&long), Some("/home/op"), "demo").unwrap_err();
         assert!(
-            too_long.contains(&socket) && too_long.contains("107"),
+            too_long.contains(&socket)
+                && too_long.contains(&format!("is {} bytes", long.len() + 48))
+                && too_long.contains("107"),
             "{too_long}"
         );
-        for dir in ["rel/dir", long.as_str()] {
+        for root in ["/", "//"] {
+            assert_eq!(
+                host_dir(Some(root), None, "demo").unwrap_err(),
+                "--host-dir must name a directory below /"
+            );
+        }
+        for bad in [
+            " ", ":", "#", "'", "\"", "$", "`", ";", "&", "|", "*", "{", "}", ",", "\n", "\\",
+        ] {
+            let dir = format!("/h/a{bad}b");
+            let error = host_dir(Some(&dir), None, "demo").unwrap_err();
+            assert!(error.contains("may hold only"), "{dir:?}: {error}");
+        }
+        assert!(host_dir(None, Some("/home/a b"), "demo").is_err());
+        for dir in ["rel/dir", long.as_str(), "/", "/h/a b"] {
             let fresh = format!("demo-refused-{}", std::process::id());
             for args in [
                 words(&["--adopt", app.to_str().unwrap(), "--host-dir", dir]),

@@ -58,7 +58,7 @@ Feature `melt-new-spec-system-paths`. Superfield needs no admin setup (`docs/eng
 - `--host-dir <dir>` names it. Without it the host dir is `$HOME/.local/state/melt/<app>`, resolved when `melt new` runs. A host whose serving account has another home passes `--host-dir` when it scaffolds.
 - A relative `--host-dir` exits 2. So does a `HOME` that is unset or relative when there is no `--host-dir`.
 - A Unix socket path holds at most 107 bytes. The longest socket the scaffold names is `<host dir>/ccsd/pg/init-superfield_analytics/.s.PGSQL.5432`, 48 bytes longer than the host dir. So the host dir holds at most 59 bytes, and `melt new` exits 2 naming that path before it writes any file. With the default, a long home leaves less room for the app name.
-- The path is written into the specs, the guide and the runbook as it is, with no quoting. Name one with no space and no character that YAML or the shell reads.
+- The path is written into the specs, the guide and the runbook as it is, with no quoting. So it may hold only letters, digits and `/ . _ - + @`. `melt new` exits 2 on any other character, and on `/` itself, before it writes any file. The default from `HOME` is held to the same rule.
 
 | Under the host dir | Holds |
 | --- | --- |
