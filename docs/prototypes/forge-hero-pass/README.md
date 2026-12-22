@@ -17,7 +17,7 @@ This is a compile-only architecture proposal for [the forge prototype plan](../f
 | Sharp    | `crates/sharp/src/forge.rs`                   | Write sets, a text preview of a candidate, equality by meaning, changed sources. Refusals for the merge verbs               |
 | FastEnv  | `crates/fastenv/src/forge_ci.rs`              | CI parity, build cache mounts, reflink, step reads                                                                          |
 | Melt     | `melt/crates/melt-runtime/src/forge_jobs.rs`  | Forge jobs in Melt's words, so Platform names no FastEnv type                                                               |
-| Melt     | `melt/crates/melt-flow/src/run_port.rs`       | A run port for command steps. No host installs it                                                                               |
+| Melt     | `melt/crates/melt-flow/src/run_port.rs`       | A run port for command steps. No host installs it                                                                           |
 | Melt     | `melt/crates/melt-ui/src/read_only_page.rs`   | The read-only page model, its Chord spec and its text form                                                                  |
 | ctl      | `ctl/crates/core/src/hosted_plan.rs`          | The hosted plan contract, ticket reads, the serial head                                                                     |
 | ctl      | `ctl/crates/ci/src/hosted_plan_adapter.rs`    | The HTTP answer of the adapter as a pure function. No listener                                                              |
@@ -106,8 +106,8 @@ Text outside this pass is now stale on that point: `crates/sharp/README.md`, a c
 | No program serves the plan. Batch and queue records are node-local. The failed-batch split has no caller                     | ctl          |
 | No call registers a workflow or resolves a manifest digest. No reuse receipt is signed or verified                           | ctl          |
 | `flowd-protected-install-on-hosted-platform` waits on a dedicated CI host                                                    | ctl, owner   |
-| No CI parity proof, no reflink observed inside a job, no complete step read record                                               | FastEnv      |
-| No caller supplies a job host to a Melt flow. No route serves the drawn page                                               | Melt         |
+| No CI parity proof, no reflink observed inside a job, no complete step read record                                           | FastEnv      |
+| No caller supplies a job host to a Melt flow. No route serves the drawn page                                                 | Melt         |
 | melt-flow has no named consumer (`melt/crates/melt-flow/Cargo.toml`)                                                         | owner        |
 | The hook, the queue's billing, the browser's project role, the routes, the catalog rows and a storage price                  | Platform     |
 | The canon edits of the plan's section 7                                                                                      | each feature |
@@ -124,7 +124,7 @@ Throwaway:
 
 - `flow::walk`, its records and the example.
 - `api::OPERATIONS`. Its rows move into `api_catalog.rs` with their routes. Every proposed path is a guess.
-- The volume names in `build_cache::job_mounts`.
+- The volume names in `build_cache::cache_volumes`. `JobCache` starts advisory jobs only, and nothing calls it.
 - Each `require_*` function, once the thing it refuses exists.
 
 ## Validation

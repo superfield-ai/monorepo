@@ -2,8 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use melt_runtime::forge_jobs::{self, ForgeJobPlan, ForgeJobRole, ForgeJobVolumes};
-use melt_runtime::native_job::SourceMount;
+use melt_runtime::forge_jobs::{
+    self, CacheRestore, ForgeJobPlan, ForgeJobRequest, ForgeJobRole, ForgeJobVolumes, ForgeJobs,
+    ForgeStanding, ForgeVolumes, PlannedForgeJob, VolumeBudget,
+};
+use melt_runtime::native_job::{JobSpec, JobStart, NativeJobs, SourceMount};
 use uuid::Uuid;
 
 use super::code::Trunk;
@@ -23,25 +26,16 @@ pub const BUILD_PATH: &str = "/work/target";
 // Approach: one store volume per tenant, registered shared read-only, plus one build volume per job. Melt plans the
 //           mounts (`melt_runtime::forge_jobs::plan`), so Platform names no fastenv type. The wrapper is ctl's
 //           `forge-rustc-cache`, run as a program inside the job and never linked.
-// Status: refuses. CI on FastEnv is not at parity with Docker. The volume names are a proposal: a real id needs one
-//         of the principal's recorded prefixes. No volume is registered and no job is started.
+// Status: `job_mounts` refuses, because it asks for Docker parity and none is recorded. `JobCache` is the advisory
+//         path: implemented, compile only, untested. Nothing calls it, and it refuses until a live server lists the
+//         job's profile as proven. A job started by it never makes a check green.
 /// The mounts of one forge job for `tenant`.
 pub fn job_mounts(
     tenant: Uuid,
     role: ForgeJobRole,
     job_id: &str,
 ) -> Result<ForgeJobPlan, Vec<ForgeError>> {
-    let volumes = ForgeJobVolumes {
-        store: SourceMount {
-            volume: format!("rustc-store-{tenant}"),
-            path: STORE_PATH.to_string(),
-        },
-        build: SourceMount {
-            volume: format!("build-{job_id}"),
-            path: BUILD_PATH.to_string(),
-        },
-        organizations_on_host: 1,
-    };
+    let volumes = cache_volumes("", tenant, job_id);
     forge_jobs::plan(role, &volumes).map_err(|refusals| {
         refusals
             .into_iter()
@@ -56,6 +50,120 @@ pub fn job_mounts(
             })
             .collect()
     })
+}
+
+/// The names of a tenant's store and of one job's build folder. `prefix` is one the operator recorded for
+/// Platform's principal. The server refuses any other name.
+fn cache_volumes(prefix: &str, tenant: Uuid, job_id: &str) -> ForgeJobVolumes {
+    ForgeJobVolumes {
+        store: SourceMount {
+            volume: format!("{prefix}rustc-store-{tenant}"),
+            path: STORE_PATH.to_string(),
+        },
+        build: SourceMount {
+            volume: format!("{prefix}build-{job_id}"),
+            path: BUILD_PATH.to_string(),
+        },
+        organizations_on_host: 1,
+    }
+}
+
+/// The one job id that may write `tenant`'s store. The server binds the store's writer to it.
+pub fn warm_job_id(tenant: Uuid) -> String {
+    format!("rustc-warm-{tenant}")
+}
+
+/// The size limits of the two volumes. The operator's own ceiling still applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBudgets {
+    pub store: VolumeBudget,
+    pub build: VolumeBudget,
+}
+
+/// The registered cache of one forge job. The order is `register`, grant the job's token, `plan`, `start`, and
+/// `release` once the job ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobCache {
+    role: ForgeJobRole,
+    job_id: String,
+    volumes: ForgeJobVolumes,
+    /// Whether a cache hit costs no space on this host.
+    pub restore: CacheRestore,
+}
+
+impl JobCache {
+    /// Register the tenant's store and this job's build folder. The warm build must use [`warm_job_id`], and no
+    /// other role may, or ticket code would run under the store's writer.
+    pub fn register(
+        host: &ForgeVolumes<'_>,
+        prefix: &str,
+        tenant: Uuid,
+        role: ForgeJobRole,
+        job_id: &str,
+        budgets: CacheBudgets,
+    ) -> Result<JobCache, ForgeError> {
+        let warm = warm_job_id(tenant);
+        if role.writes_store() != (job_id == warm) {
+            return Err(ForgeError::failed(
+                "forge_store_writer_mismatch",
+                format!("only the trunk warm build runs as {warm}, and it runs as nothing else"),
+            ));
+        }
+        let volumes = cache_volumes(prefix, tenant, job_id);
+        let refused = |e| ForgeError::failed("forge_cache_volume_refused", e);
+        let store = host
+            .register_store(&volumes.store, &warm, budgets.store)
+            .map_err(refused)?;
+        let build = host
+            .register_build(&volumes.build, job_id, budgets.build)
+            .map_err(refused)?;
+        Ok(JobCache {
+            role,
+            job_id: job_id.to_string(),
+            volumes,
+            restore: forge_jobs::cache_restore(&store, &build),
+        })
+    }
+
+    /// Check `job` against the live server, as advisory. `Err` lists every reason.
+    pub fn plan(
+        &self,
+        jobs: &NativeJobs,
+        job: JobSpec,
+    ) -> Result<PlannedForgeJob, Vec<ForgeError>> {
+        if job.id != self.job_id {
+            return Err(vec![ForgeError::failed(
+                "forge_cache_of_another_job",
+                format!("the cache is registered for {}, not {}", self.job_id, job.id),
+            )]);
+        }
+        ForgeJobs::new(jobs)
+            .plan(&ForgeJobRequest {
+                role: self.role,
+                standing: ForgeStanding::Advisory,
+                job,
+                volumes: self.volumes.clone(),
+            })
+            .map_err(|refusals| {
+                refusals
+                    .into_iter()
+                    .map(|r| ForgeError::failed(r.code, r.message))
+                    .collect()
+            })
+    }
+
+    /// Delete the build folder of the ended job. The server refuses while the job still holds it.
+    pub fn release(self, host: &ForgeVolumes<'_>) -> Result<(), ForgeError> {
+        host.release_build(&self.volumes.build)
+            .map_err(|e| ForgeError::failed("forge_build_volume_kept", e))
+    }
+}
+
+/// Start a planned forge job. The run is advisory: only a protected receipt makes a check green.
+pub fn start(jobs: &NativeJobs, planned: &PlannedForgeJob) -> Result<JobStart, ForgeError> {
+    ForgeJobs::new(jobs)
+        .submit(planned)
+        .map_err(|e| ForgeError::failed("forge_job_not_started", e))
 }
 
 // Plan: platform-forge-build-store (forge plan §4.7 items 7 and 9; §4.10 Cache); it waits on
