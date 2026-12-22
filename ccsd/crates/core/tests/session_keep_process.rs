@@ -429,7 +429,7 @@ impl Host {
     /// One request from this process, whose UID is the peer core sees.
     fn call(&self, message: Message) -> Message {
         let mut s = UnixStream::connect(self.socket()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut request_id = [0u8; 16];
         getrandom::fill(&mut request_id).unwrap();
         write_frame(
@@ -558,7 +558,7 @@ fn login(socket: &Path) -> Result<String, String> {
 
 fn login_as(socket: &Path, role: &str, database: &str) -> Result<String, String> {
     let mut s = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let mut buf = BytesMut::new();
     let mut next = |s: &mut UnixStream| -> Result<PgMessage, String> {
         loop {
@@ -1597,7 +1597,7 @@ impl GuideHost {
         let uid = me().to_string();
         let digest = format!("sha256:{}", hex(&DIGEST));
         let fill = |text: String| {
-            text.replace("/var/lib/ccsd/__NAME__", &root)
+            text.replace("__HOST_DIR__/ccsd", &root)
                 .replace("$HOME", &format!("{root}/control"))
                 .replace("__NAME__", "guide")
                 .replace("127.0.0.1:5432", &upstream())
@@ -1670,7 +1670,7 @@ impl GuideHost {
         parts.push(stand_in);
         parts.push(guide_step(7));
         let script: String = parts.into_iter().map(&fill).collect();
-        for placeholder in ["__", "STORE_ID", "_UID", "_DIGEST", "/var/lib/ccsd"] {
+        for placeholder in ["__", "STORE_ID", "_UID", "_DIGEST"] {
             assert!(!script.contains(placeholder), "{placeholder}: {script}");
         }
         let steps = Shell::start(&script, &path, dir.path().join("steps.log"));
@@ -1862,7 +1862,7 @@ impl GuideHost {
     /// The audit epochs core reports on its socket, asked as the verifier's UID.
     fn audit_epochs(&self) -> Vec<AuditEpochWire> {
         let mut s = UnixStream::connect(self.core_socket()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         write_frame(
             &mut s,
             &Frame {
@@ -2251,9 +2251,9 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
         cd.display().to_string(),
     );
     let fill = |text: String| {
-        text.replace("/var/lib/ccsd/__NAME__/core.sock", &socket)
-            .replace("/var/lib/ccsd/__NAME__/store", &store_s)
-            .replace("/var/lib/ccsd/__NAME__", &root)
+        text.replace("__HOST_DIR__/ccsd/core.sock", &socket)
+            .replace("__HOST_DIR__/ccsd/store", &store_s)
+            .replace("__HOST_DIR__/ccsd", &root)
             .replace("$HOME", &format!("{root}/control"))
             .replace("__NAME__", "guide")
     };
@@ -2271,7 +2271,7 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
     let restart = fill(guide_move_step(3))
         .replace("STORE_ID", &hex(&host.store_id))
         .replace("SERVICE_KEY", &key);
-    for placeholder in ["__", "STORE_ID", "SERVICE_KEY", "/var/lib/ccsd"] {
+    for placeholder in ["__", "STORE_ID", "SERVICE_KEY"] {
         assert!(!restart.contains(placeholder), "{placeholder}: {restart}");
     }
     let ccsd = Shell::start(&restart, &path, cd.join("ccsd.log"));

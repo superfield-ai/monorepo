@@ -1684,3 +1684,49 @@ fn a_declared_secret_echoed_to_stderr_is_redacted_in_the_failed_tail() {
         );
     }
 }
+
+/// Parallel steps share one `events.jsonl`, each with its own sink. A line must never be cut by another writer's.
+#[test]
+fn file_sinks_on_one_path_write_whole_lines() {
+    const THREADS: usize = 8;
+    const EVENTS: usize = 50;
+    let lab = Lab::new("whole-lines");
+    let path = lab.dir.join("events.jsonl");
+    let start = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|s| {
+        for thread in 0..THREADS {
+            let (path, start) = (path.clone(), &start);
+            s.spawn(move || {
+                let mut sink = FileSink(path);
+                let pad = "x".repeat(8 * 1024);
+                start.wait();
+                for n in 0..EVENTS {
+                    sink.emit(&serde_json::json!({"thread": thread, "n": n, "pad": pad}))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let log = fs::read_to_string(&path).unwrap();
+    assert_eq!(log.lines().count(), THREADS * EVENTS);
+    let seen: std::collections::BTreeSet<(u64, u64)> = log
+        .lines()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).expect("a whole JSON line");
+            (
+                event["thread"].as_u64().unwrap(),
+                event["n"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(seen.len(), THREADS * EVENTS, "each event appears once");
+}
+
+#[test]
+fn file_sink_reports_a_path_it_cannot_open() {
+    let lab = Lab::new("unopenable-log");
+    let mut sink = FileSink(lab.dir.join("no-such-dir/events.jsonl"));
+    assert!(sink
+        .emit(&serde_json::json!({"event": "step:start"}))
+        .is_err());
+}

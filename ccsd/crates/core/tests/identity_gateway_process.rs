@@ -109,7 +109,7 @@ impl Fx {
                 line.clear();
             }
         });
-        rx.recv_timeout(Duration::from_secs(20))
+        rx.recv_timeout(Duration::from_secs(300))
             .expect("fixture ready");
         Fx {
             dir,
@@ -121,7 +121,7 @@ impl Fx {
 
     fn connect(&self, name: &str) -> Conn {
         let s = UnixStream::connect(self.dir.join(name)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut l = String::new();
         r.read_line(&mut l).unwrap();

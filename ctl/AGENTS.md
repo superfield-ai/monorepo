@@ -286,7 +286,10 @@ the plan installs before any of them uses the new behaviour.
 
 ## Gates
 
-A change is done when its acceptance criteria are actually met, real tests
+A docs-only change follows the root [AGENTS.md](../AGENTS.md), which defines it.
+None of the gates in this section apply to it.
+
+A code change is done when its acceptance criteria are actually met, real tests
 cover the behaviour, and all three of these are clean:
 
 ```sh
@@ -305,12 +308,11 @@ cargo fmt --all -- --check
   `per-${{ checkout }}`, `ci-stable-workspace-path`): a feature worktree's
   first recorded run is a cold build, and that is deliberate — a shared
   build directory let cargo reuse another checkout's artifacts for this one.
-- A branch that changes only documents runs the monorepo's `docs` CI profile
-  (`ci.profiles` in the root's `.forgectl.yaml`), and one that changes only
-  `ctl/**` runs the `ctl` profile. The result records the profile, and
-  `show-feature`/`check-merge-ready` say so. Put a forgectl test in
-  `tests/docs_tests.rs` when it reads `docs/`. The three host gates above are
-  unchanged by this.
+- A branch that changes only `ctl/**` runs the `ctl` profile
+  (`ci.profiles` in the root's `.forgectl.yaml`). The result records the
+  profile, and `show-feature`/`check-merge-ready` say so. Put a forgectl test in
+  `tests/docs_tests.rs` when it reads `docs/`. For a docs-only change, follow
+  the root [AGENTS.md](../AGENTS.md).
 - Tests must cover the behaviour, not just compile alongside it.
 - `cargo test --workspace` includes the **sandboxed end-to-end gate**
   (`workctl/tests/e2e_sandbox_run.rs`): `workctl run` through a real agent

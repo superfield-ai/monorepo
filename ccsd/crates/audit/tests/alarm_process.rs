@@ -155,8 +155,32 @@ impl Rig {
             .collect()
     }
 
+    /// Waits until the verifier has frozen `old` at height 2 on disk. Its
+    /// first scan takes longer than any fixed pause on a loaded host, and a
+    /// record appended before that scan is frozen with the rest.
+    fn wait_frozen(&self, old: &Chain) {
+        let want = format!("{} 1 1 2\n", hex(&old.stream.store_id));
+        let file = self.dir.join("v/state/frozen-heights");
+        wait_for_file(&file, &want);
+    }
+
     fn stderr(&self) -> String {
         std::fs::read_to_string(self.dir.join("v/stderr")).unwrap_or_default()
+    }
+}
+
+fn wait_for_file(file: &Path, want: &str) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .contains(want)
+    {
+        assert!(
+            Instant::now() < end,
+            "{} never held {want:?}",
+            file.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -175,7 +199,12 @@ fn advance_old(rig: &mut Rig, skip: bool) -> Chain {
     rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
     rig.pin(&new);
     rig.start_with(skip, &["--init-frozen-heights", "1"]);
-    pause();
+    // A verifier that never scans freezes nothing to wait for.
+    if skip {
+        pause();
+    } else {
+        rig.wait_frozen(&old);
+    }
     assert!(rig.alarms().is_empty(), "alarm before any advance");
     old.push();
     rig.sink.append(old.stream, 3, &old.object(3)).unwrap();
@@ -240,7 +269,7 @@ fn restart_after_gap(rig: &mut Rig, extra: &[&str]) -> Chain {
     rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
     rig.pin(&new);
     rig.start_with(false, &["--init-frozen-heights", "1"]);
-    pause();
+    rig.wait_frozen(&old);
     rig.verifier = None;
     for s in 3..=4 {
         old.push();
@@ -294,7 +323,8 @@ fn a_damaged_or_missing_heights_file_refuses_receipts_and_names_the_file() {
     rig.sink.append(new.stream, 1, &new.object(1)).unwrap();
     rig.pin(&new);
     rig.start_with(false, &["--init-frozen-heights", "1"]);
-    pause();
+    // The damage below edits the old stream's height, so it must be on disk.
+    rig.wait_frozen(&old);
     let remote = ccsd_audit::verifier_server::RemoteVerifier::new(&rig.dir.join("v.sock"));
     let ask = || remote.request(new.stream, 1, [0; 32]).unwrap_err();
     let file = rig.dir.join("v/state/frozen-heights");

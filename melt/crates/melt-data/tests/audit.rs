@@ -737,3 +737,199 @@ fn a_keyless_stager_refuses_a_justification_and_stages_nothing() {
     result.unwrap();
     assert_eq!(outbox_count(&env), "0");
 }
+
+/// Every column of the read entries that does not differ from one write to the next, with the resource id.
+fn read_entries(env: &Env) -> Vec<Vec<Option<String>>> {
+    Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap()
+    .query(
+        "select resource_id, action, actor_id, actor_kind, on_behalf_of, resource_type, result, detail::text, outbox_key::text, justification, xmin::text
+         from audit_log where action = 'read' order by id",
+        &[],
+    )
+    .unwrap()
+    .rows
+}
+
+/// A registry with a KMS, a sensitive type `person` and a plain type `note`.
+fn two_types(env: &Env) -> Registry {
+    let reg = env
+        .registry(env.audit.clone())
+        .with_kms(Arc::new(Kms::new(vec![(1, [5u8; 32])]).unwrap()));
+    let system = Accessor::system("schema-test");
+    reg.register_type(
+        &system,
+        "person",
+        &json!({"type":"object"}),
+        &["ssn"],
+        Some("key-person"),
+    )
+    .unwrap();
+    reg.register_type(&system, "note", &json!({"type":"object"}), &[], None)
+        .unwrap();
+    reg
+}
+
+const GHOST: &str = "00000000-0000-0000-0000-000000000001";
+
+#[test]
+fn many_reads_match_single_reads_in_results_and_in_audit_rows() {
+    let env = Env::new();
+    let reg = two_types(&env);
+    let tenant = uuid::Uuid::new_v4().to_string();
+    let person = reg
+        .create(
+            &analyst(),
+            "person",
+            &json!({"ssn":"123", "name":"a"}),
+            Some(&tenant),
+        )
+        .unwrap();
+    let note = reg
+        .create(&analyst(), "note", &json!({"t":"plain"}), None)
+        .unwrap();
+    let who = Accessor::worker("ingest", "person-1", Some("scheduled ingest"));
+    let ids = [note.as_str(), GHOST, person.as_str(), note.as_str()];
+
+    let single: Vec<_> = ids.iter().map(|id| reg.get(&who, id).unwrap()).collect();
+    let many: Vec<_> = reg
+        .get_many(&who, &ids)
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(many, single);
+    assert!(many[1].is_none());
+    assert_eq!(many[0], many[3]);
+    assert_eq!(many[2].as_ref().unwrap().properties["ssn"], "123");
+
+    let rows = read_entries(&env);
+    assert_eq!(rows.len(), 8, "one row for each position of each form");
+    let (by_get, by_many) = rows.split_at(4);
+    for (a, b) in by_get.iter().zip(by_many) {
+        // Every field but the sealed justification and the transaction id is what `get` writes.
+        assert_eq!(a[..9], b[..9]);
+    }
+    let kinds: Vec<_> = by_many
+        .iter()
+        .map(|r| (r[5].as_deref().unwrap(), r[6].as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("note", "allowed"),
+            ("unknown", "denied"),
+            ("person", "allowed"),
+            ("note", "allowed")
+        ]
+    );
+
+    let mut xmins: Vec<_> = by_many.iter().map(|r| r[10].clone()).collect();
+    xmins.sort();
+    xmins.dedup();
+    assert_eq!(xmins.len(), 4, "no two entries share a transaction");
+
+    // Each justification opens under its own row's resource, and under no other resource of the call.
+    for row in by_many {
+        let sealed = row[9].as_deref().unwrap();
+        for other in by_many {
+            let opened = env.audit.open_justification(
+                sealed,
+                "read",
+                "ingest",
+                other[5].as_deref().unwrap(),
+                other[0].as_deref().unwrap(),
+            );
+            let same = (&row[5], &row[0]) == (&other[5], &other[0]);
+            assert_eq!(opened.ok().as_deref(), same.then_some("scheduled ingest"));
+        }
+    }
+}
+
+#[test]
+fn a_full_list_of_unknown_ids_is_traced_one_row_each() {
+    let env = Env::new();
+    let reg = env.registry(env.audit.clone());
+    let ids: Vec<String> = (0..melt_data::registry::MAX_READ_MANY)
+        .map(|n| format!("00000000-0000-0000-0000-{n:012}"))
+        .collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let result = reg.get_many(&analyst(), &ids).unwrap();
+    assert!(result.iter().all(|r| matches!(r, Ok(None))));
+    let rows = read_entries(&env);
+    let traced: Vec<_> = rows.iter().map(|r| r[0].as_deref().unwrap()).collect();
+    assert_eq!(traced, ids);
+    assert!(rows.iter().all(|r| r[6].as_deref() == Some("denied")));
+}
+
+#[test]
+fn a_many_read_is_audited_before_any_property_is_fetched() {
+    let env = Env::new();
+    let good = two_types(&env);
+    let id = good
+        .create(&analyst(), "note", &json!({"t":"secret"}), None)
+        .unwrap();
+    env.app_admin()
+        .batch_execute(&format!(
+            "REVOKE SELECT ON entities FROM {role};
+             GRANT SELECT (id, type, tenant_id) ON entities TO {role}",
+            role = env.pg.name("app_rw")
+        ))
+        .unwrap();
+
+    let blind = env.registry(broken_audit(&env));
+    match blind.get_many(&analyst(), &[&id]) {
+        Err(DataError::AuditUnavailable(_)) => {}
+        other => panic!("the audit must come first, got {other:?}"),
+    }
+    assert!(read_entries(&env).is_empty());
+    assert!(matches!(
+        good.get_many(&analyst(), &[&id]),
+        Err(DataError::Pg(_))
+    ));
+    assert_eq!(read_entries(&env).len(), 1);
+}
+
+#[test]
+fn a_damaged_entity_fails_at_its_own_position_only() {
+    let env = Env::new();
+    let reg = two_types(&env);
+    let make = || {
+        reg.create(&analyst(), "person", &json!({"ssn":"x"}), None)
+            .unwrap()
+    };
+    let (good, envelope, clear) = (make(), make(), make());
+    let note = reg
+        .create(&analyst(), "note", &json!({"t":"x"}), None)
+        .unwrap();
+    let mut admin = env.app_admin();
+    admin.query("update entities set properties = jsonb_set(properties, '{ssn,$enc}', '\"damaged\"') where id = $1::uuid", &[Some(&envelope)]).unwrap();
+    admin.query("update entities set properties = jsonb_set(properties, '{ssn}', '\"plain\"') where id = $1::uuid", &[Some(&clear)]).unwrap();
+
+    let result = reg
+        .get_many(&analyst(), &[&envelope, &good, &clear, &note])
+        .unwrap();
+    assert!(matches!(result[0], Err(DataError::Kms(_))), "{result:?}");
+    assert!(matches!(result[1], Ok(Some(_))), "{result:?}");
+    assert!(
+        matches!(result[2], Err(DataError::Corrupt(_))),
+        "{result:?}"
+    );
+    assert!(matches!(result[3], Ok(Some(_))), "{result:?}");
+    let rows = read_entries(&env);
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r[6].as_deref() == Some("allowed")));
+
+    let no_kms = env.registry(env.audit.clone());
+    let result = no_kms.get_many(&analyst(), &[&good, &note]).unwrap();
+    assert!(
+        matches!(result[0], Err(DataError::EncryptionRequired(_))),
+        "{result:?}"
+    );
+    assert!(matches!(result[1], Ok(Some(_))), "{result:?}");
+}

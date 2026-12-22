@@ -5268,6 +5268,7 @@ version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "glob",
+ "libc",
  "melt-auth",
  "melt-core",
  "melt-cred",

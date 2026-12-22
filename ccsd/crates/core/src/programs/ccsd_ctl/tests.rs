@@ -132,7 +132,7 @@ fn a_created_receipt_key_is_private_reads_back_and_is_never_overwritten() {
     let m = std::fs::metadata(&f).unwrap();
     assert_eq!(m.permissions().mode() & 0o777, 0o600);
     let text = std::fs::read_to_string(&f).unwrap();
-    let signer = ccsd_core::binding::ReceiptSigner::from_key_text(&text).unwrap();
+    let signer = crate::binding::ReceiptSigner::from_key_text(&text).unwrap();
     assert_eq!(signer.public_key(), public);
     assert!(matches!(receipt_key_create(&f), Err(Failure::Usage(_))));
     assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
@@ -144,7 +144,7 @@ fn a_created_receipt_key_is_private_reads_back_and_is_never_overwritten() {
 /// that seed, read as `ccsd-audit-verifier --seed-file` reads it.
 #[test]
 fn a_created_verifier_key_is_private_never_overwritten_and_pins_the_verifiers_receipts() {
-    use ccsd_core::receipt::{Receipt, ReceiptConfig, ReceiptIssuer, ReceiptTracker, RecordLog};
+    use crate::receipt::{Receipt, ReceiptConfig, ReceiptIssuer, ReceiptTracker, RecordLog};
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
     let f = d.path().join("verifier.seed");
@@ -167,7 +167,7 @@ fn a_created_verifier_key_is_private_never_overwritten_and_pins_the_verifiers_re
         serde_json::json!({"uid": 1000, "sink_socket": sink}).to_string(),
     )
     .unwrap();
-    let mut args = ccsd_core::shipper::AuditShipArgs::default();
+    let mut args = crate::shipper::AuditShipArgs::default();
     for (flag, v) in [
         ("--audit-shipper", spec.display().to_string()),
         ("--receipt-issuer-key", printed.clone()),
@@ -176,12 +176,12 @@ fn a_created_verifier_key_is_private_never_overwritten_and_pins_the_verifiers_re
         args.take(flag, &mut || Ok(v.take().unwrap())).unwrap();
     }
     let setup = args.receipt_setup().unwrap();
-    assert_eq!(setup.trust, ccsd_core::receipt::Trust::Receipts);
+    assert_eq!(setup.trust, crate::receipt::Trust::Receipts);
     assert_eq!(setup.pinned.len(), 1);
 
     // The verifier reads the seed file and signs with the key id before
     // the colon, as `ccsd-audit-verifier --seed-file F --key-id ID` does.
-    let seed_text = ccsd_core::artifacts::read_secret_file(&f).unwrap();
+    let seed_text = crate::artifacts::read_secret_file(&f).unwrap();
     let seed: [u8; 32] = ccsd_audit::sink::unhex(seed_text.trim())
         .unwrap()
         .try_into()
@@ -214,7 +214,7 @@ fn a_created_verifier_key_is_private_never_overwritten_and_pins_the_verifiers_re
             1,
             1,
             setup.pinned.clone(),
-            ccsd_core::platform::Profile::Development,
+            crate::platform::Profile::Development,
         );
         ReceiptTracker::new(cfg, 1_000).unwrap()
     };

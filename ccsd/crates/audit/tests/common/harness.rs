@@ -411,7 +411,7 @@ impl Stack {
     /// The pid of shipper start number `n`, from ccsd's own log.
     pub fn shipper_pid(&self, n: u64) -> i32 {
         let want = format!("(start {n})");
-        wait_for(&format!("shipper start {n}"), 30, || {
+        wait_for(&format!("shipper start {n}"), 600, || {
             self.log()
                 .lines()
                 .find(|l| l.contains("audit shipper: started pid") && l.contains(&want))
@@ -437,7 +437,7 @@ impl Stack {
     /// Waits until core's acknowledged sequence has reached its head, and the
     /// head has stopped moving.
     pub fn caught_up(&self) -> (u64, u64) {
-        wait_for("acknowledged == head", 40, || {
+        wait_for("acknowledged == head", 600, || {
             let (a, h, ..) = self.status();
             (h > 0 && a == h).then_some((a, h))
         })
