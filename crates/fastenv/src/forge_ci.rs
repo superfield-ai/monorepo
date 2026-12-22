@@ -1,8 +1,9 @@
 //! What a hosted forge asks of FastEnv for CI jobs. Hero Pass code
 //! (`docs/prototypes/forge-hero-pass/README.md`): compile only, untested.
 //!
-//! Nothing here is registered with the service, the journal, the wire server or any backend, and `fastenv serve`
-//! calls none of it. No job is created, no volume is registered and no mount is made. A consumer that starts jobs
+//! Nothing in this module is registered with the service, the journal, the wire server or any backend, and `fastenv
+//! serve` calls none of it. What a server itself must do for CI is in `launcher::mount_points` and `quota::projects`,
+//! behind the operator's `ci` section. No job is created, no volume is registered and no mount is made. A consumer that starts jobs
 //! calls it (`melt_runtime::forge_jobs`). Each block names its feature of
 //! `docs/prototypes/forge-prototype-plan.md` section 6. Those ids are not filed in the plan store.
 
@@ -15,7 +16,7 @@ pub mod parity;
 pub mod reflink;
 pub mod step_reads;
 
-pub use parity::{gaps_for, CiGap, CiJobNeeds, KnownGap, KNOWN_GAPS};
+pub use parity::{gaps_for, CiGap, CiJobNeeds, GapStanding, KnownGap, KNOWN_GAPS};
 pub use reflink::Reflink;
 pub use step_reads::{ReadGap, StepEnd, StepReadRecorder};
 
@@ -24,7 +25,9 @@ pub use step_reads::{ReadGap, StepEnd, StepReadRecorder};
 pub enum ForgeCiUnsupported {
     #[error("native fastenv CI is not at parity with docker, and no grant-tier run proves it")]
     CiParityNotProven,
-    #[error("no reflink between the store and the build folder, so a restore may be a full copy: {0}")]
+    #[error(
+        "no reflink between the store and the build folder, so a restore may be a full copy: {0}"
+    )]
     ReflinkNotProven(String),
     #[error("build cache mounts refused: {0}")]
     MountShape(&'static str),
@@ -42,7 +45,7 @@ pub enum ForgeCiUnsupported {
 //           (`docs/ci-job-manifest-schema.md`) against both sandboxes. The standing below is read from that
 //           record once it exists.
 // Status: the gap list is implemented, compile only, untested. `parity::gaps_for` names the gaps one job meets on one
-//         live server. No gap is closed by it. No run is recorded, so `require_ci_parity` always refuses.
+//         live server, and `parity::KnownGap::standing` says which are closed. No run is recorded, so `require_ci_parity` always refuses.
 //         ctl's `forge_sandbox::backend::backend_available` is the host probe, and is unchanged.
 /// Whether a CI job on FastEnv is proven at parity with Docker. Always refused.
 pub fn require_ci_parity() -> Result<(), ForgeCiUnsupported> {
