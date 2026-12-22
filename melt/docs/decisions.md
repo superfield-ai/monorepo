@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-22: a melt-flow batch reply names stop reasons, and a refused submission is typed text with no provider message
+
+Status: engineering choice inside the strategy, for feature `melt-flow-reply-names-stop-reason-and-batch-refusal`. It changes no direction. Source: a carbonext report of 16 December 2026. The rules are in [design/flow.md](design/flow.md).
+Choice:
+- Each succeeded and refused entry of a many-item reply has `stop_reason`, written from the typed `StopReason`.
+- A batch submission that ends `Failed` answers `BatchRefused`: the code `batch_refused: `, the step id, the error kind, the HTTP status and the client's own description. `BatchRefused::parse` reads it back.
+- A response that does not decode is not `BatchRefused`, because the provider may hold the batch and single calls would pay twice.
+- The host passes no provider error message to the app, in a refusal or in an errored item. A provider message can echo document text, prompts or credentials. Passing a bounded and sanitized diagnostic is an open owner question.
+Alternatives: a new `PortReply` variant in `forge-flow` (out of scope: the driver logs a failed step's text); passing the raw message (not done without an owner decision).
+
 ## 2026-12-15: fastenv provides the main isolation between workloads, and separate Unix accounts are an opt-in
 
 Status: owner decision of 15 December 2026, for feature `docs-fastenv-isolation-not-separate-accounts`. It changes direction. The owner's words, relayed by the carbonext session with the owner's approval: "Drop separate accounts permanently from the carbonext design, and ensure we are not actively recommending it in ~/superfield/monorepo in blueprint or in melt. I think this is overzealous. There is a case for a certain amount of user separation, but not on every named service by default. Fastenv should be providing the majority of the isolation benefits, not the Linux OS." The rules are in [design/deploy.md](design/deploy.md), "Isolation between workloads", "The one-account model" and "Separate accounts".
