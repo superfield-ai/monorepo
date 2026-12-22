@@ -389,7 +389,7 @@ pub fn enter(db: &mut Database, ticket: &str, head: &str, by: &str, now: u64) ->
                 return refused(
                     "run_failed",
                     format!(
-                        "{}. Push a commit, or take {ticket} out of the queue and enter it again to run the same commit once more",
+                        "{}. Push a commit. Taking {ticket} out and entering it again composes the same candidate, and a service that files one run per candidate answers with the same failed run",
                         failed_text(ticket, run)
                     ),
                 );

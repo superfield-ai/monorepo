@@ -247,6 +247,8 @@ pub struct AttemptEngine {
     pub(crate) workflow_secret_grants: Vec<crate::workflow_versions::WorkflowSecretGrant>,
     /// The operator's `check_reuse` entries (`crate::check_reuse`).
     pub(crate) reuse_grants: Vec<crate::check_reuse::ReuseGrant>,
+    /// The operator's `attempt_readers` entries (`crate::attempt_readers`).
+    pub(crate) attempt_readers: Vec<crate::attempt_readers::AttemptReaders>,
     /// Set only by the closed-account profile (`crate::closed_account`).
     pub(crate) protection: Option<Arc<crate::closed_account::ProtectionGuard>>,
     /// The projects whose `mode: enforce` was admitted at load (`crate::reuse_enforce`). Empty today.
@@ -303,6 +305,7 @@ impl AttemptEngine {
             registration_grants: Vec::new(),
             workflow_secret_grants: Vec::new(),
             reuse_grants: Vec::new(),
+            attempt_readers: Vec::new(),
             protection: None,
             reuse_enforced: Vec::new(),
             build_stamp: forge_core::GIT_COMMIT.to_string(),
@@ -412,12 +415,13 @@ impl AttemptEngine {
         self
     }
 
-    /// Take the operator's `workflow_registration` and `check_reuse` entries. Without one, no call registers a
-    /// workflow, and no reuse is predicted.
+    /// Take the operator's `workflow_registration`, `check_reuse` and `attempt_readers` entries. Without one, no call
+    /// registers a workflow, no reuse is predicted, and only its owner reads an attempt.
     pub fn with_policy(mut self, policy: &crate::config::PolicyConfig) -> Self {
         self.registration_grants = policy.workflow_registration.clone();
         self.workflow_secret_grants = policy.workflow_secrets.clone();
         self.reuse_grants = policy.check_reuse.clone();
+        self.attempt_readers = policy.attempt_readers.clone();
         self
     }
 
@@ -1788,6 +1792,10 @@ impl ExecutionBackend for AttemptEngine {
 
     fn get_attempt(&self, execution_id: OperationId) -> Result<AttemptRecord, ProtocolError> {
         self.load(execution_id)
+    }
+
+    fn may_read_attempts(&self, project_id: &str, session_id: &str) -> bool {
+        self.reads_attempts_of(project_id, session_id)
     }
 
     /// Request termination. Cancellation's acknowledgment is not proof of

@@ -1455,12 +1455,16 @@ impl Flowd for FlowdService {
                 .into();
             let backend = self.execution_backend_required()?.clone();
 
+            let reader = backend.clone();
             let record = tokio::task::spawn_blocking(move || backend.get_attempt(execution_id))
                 .await
                 .map_err(|e| Status::internal(format!("task join error: {}", e)))?
                 .map_err(Self::status_from_protocol_error)?;
-            self.session_store
-                .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
+            // The operator may let one more session read this project's attempts. Every other call stays the owner's.
+            if !reader.may_read_attempts(&record.project_id, &auth_ctx.session_id) {
+                self.session_store
+                    .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
+            }
             Ok(TonicResponse::new(GetExecutionResponse {
                 state: Some(execution_state_from_record(record)),
                 error: None,

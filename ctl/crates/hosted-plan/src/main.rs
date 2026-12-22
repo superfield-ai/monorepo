@@ -27,10 +27,11 @@
 //!
 //! `--landing-workflow` names the one registered workflow whose protected attempt admits a candidate, by its version. A
 //! caller may then name the attempt that tested its candidate. This program reads that attempt from flowd and verifies
-//! its receipt with the keys of `--landing-receipt-keys`, so the candidate runs once and not twice. flowd shows an
-//! attempt only to the session that began it, so `--flowd-runs-credential` names the credential of
-//! `flowd_platform_executor`'s session when that is not this program's own. A call that names no attempt is still
-//! judged by `flowd.socket`'s run ledger, and that socket's policy is asked before every landing.
+//! its receipt with the keys of `--landing-receipt-keys`, so the candidate runs once and not twice. flowd has to let this
+//! program's session read the project's attempts: an `attempt_readers` entry in its `policy.yaml`. Without that entry
+//! flowd shows an attempt only to the session that began it, so `--flowd-runs-credential` then names the credential of
+//! `flowd_platform_executor`'s session. A call that names no attempt is still judged by `flowd.socket`'s run ledger, and
+//! that socket's policy is asked before every landing.
 //!
 //! `--landing-closed-account-key` names one of those keys, by its id. An attempt of a `protected-closed-account` install
 //! then counts when that key signed it. Without it only a `protected` install counts. Platform has the same setting of its

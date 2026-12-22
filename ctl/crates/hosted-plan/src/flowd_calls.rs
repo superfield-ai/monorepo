@@ -28,10 +28,10 @@ pub struct FlowdCalls {
 // Plan: ctl-serial-queue-for-hosted-plan (forge plan §4.5, §4.9 step 7; `forge_core::attempt_proof`)
 // Intent: the attempt that made a candidate green for the hosted service is the one that admits it here.
 // Approach: the operator names, on this side, the workflow trunk needs and the receipt keys to trust. The hosted service
-//           may only say which attempt to read. flowd shows an attempt to the session that began it and to no other, so
-//           the operator also gives this program that session's credential: the one of `flowd_platform_executor`.
-// Status: implemented, compile only, untested. Off without `--landing-workflow`. A session that may read a project's
-//         attempts and begin none would be the smaller right, and flowd has no such session.
+//           may only say which attempt to read. flowd shows an attempt to the session that began it, and to a session its
+//           policy names under `attempt_readers`. That entry for this program's own session is the smaller right. Without
+//           one the operator gives this program the credential of the session that began the attempt, which can also run.
+// Status: implemented, compile only, untested. Off without `--landing-workflow`.
 struct LandingRuns {
     /// The version's name, `sha256:` and 64 hex characters.
     workflow: String,

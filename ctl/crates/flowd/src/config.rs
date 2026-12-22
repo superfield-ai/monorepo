@@ -513,6 +513,10 @@ pub struct PolicyConfig {
     /// the owner approved enforcement ([`crate::reuse_enforce`]).
     #[serde(default)]
     pub check_reuse: Vec<crate::check_reuse::ReuseGrant>,
+    /// The sessions that may read a project's attempts without having begun
+    /// them ([`crate::attempt_readers`]). Absent, only the owner reads one.
+    #[serde(default)]
+    pub attempt_readers: Vec<crate::attempt_readers::AttemptReaders>,
 }
 
 /// One `projects:` entry in policy.yaml — deserialized shape of
@@ -770,6 +774,8 @@ pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
     crate::workflow_versions::validate_secret_grants(&config.workflow_secrets, &config.projects)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::check_reuse::validate_grants(&config.check_reuse, &config.projects)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::attempt_readers::validate(&config.attempt_readers, &config.projects)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(config)
 }

@@ -10,6 +10,7 @@
 #[cfg(test)]
 forge_core::scratch_home_ctor!();
 
+pub mod attempt_readers;
 pub mod attempt_state;
 pub mod bootstrap;
 pub mod capability;
