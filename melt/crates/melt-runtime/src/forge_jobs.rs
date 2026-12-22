@@ -90,21 +90,14 @@ pub fn plan(
     if let Err(e) = forge_ci::require_single_organization(volumes.organizations_on_host) {
         refusals.push(refusal("org-vm-tier-required", e));
     }
-    let mounts = match forge_ci::build_cache_mounts(
+    if let Err(e) = forge_ci::build_cache_mounts(
         &volumes.store.volume,
         &volumes.store.path,
         &volumes.build.volume,
         &volumes.build.path,
     ) {
-        Ok(mounts) => Some(mounts),
-        Err(e) => {
-            refusals.push(refusal("build-cache-mounts", e));
-            None
-        }
-    };
-    let restore_is_reflink = mounts
-        .as_ref()
-        .is_some_and(|m| forge_ci::require_reflink(m).is_ok());
+        refusals.push(refusal("build-cache-mounts", e));
+    }
     if !refusals.is_empty() {
         return Err(refusals);
     }
@@ -113,7 +106,8 @@ pub fn plan(
         store: volumes.store.clone(),
         store_read_only: !role.writes_store(),
         build: volumes.build.clone(),
-        restore_is_reflink,
+        // Nothing was probed here.
+        restore_is_reflink: false,
     })
 }
 

@@ -1,8 +1,9 @@
-//! What a hosted forge asks of FastEnv for CI jobs. Hero Pass scaffold
-//! (`docs/prototypes/forge-hero-pass/README.md`): plain shapes and named refusals.
+//! What a hosted forge asks of FastEnv for CI jobs. Hero Pass code
+//! (`docs/prototypes/forge-hero-pass/README.md`): compile only, untested.
 //!
-//! Nothing here is registered with the service, the journal, the wire server or any backend. No job is
-//! created, no volume is registered and no mount is made. Each block names its feature of
+//! Nothing here is registered with the service, the journal, the wire server or any backend, and `fastenv serve`
+//! calls none of it. No job is created, no volume is registered and no mount is made. A consumer that starts jobs
+//! calls it (`melt_runtime::forge_jobs`). Each block names its feature of
 //! `docs/prototypes/forge-prototype-plan.md` section 6. Those ids are not filed in the plan store.
 
 use serde::{Deserialize, Serialize};
@@ -10,15 +11,17 @@ use thiserror::Error;
 
 use crate::backend::VolumeMount;
 
+pub mod reflink;
+
+pub use reflink::Reflink;
+
 /// Why FastEnv cannot serve a forge CI request today.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ForgeCiUnsupported {
     #[error("native fastenv CI is not at parity with docker, and no grant-tier run proves it")]
     CiParityNotProven,
-    #[error(
-        "no run proves a reflink between two volumes in one job, so a restore may be a full copy"
-    )]
-    ReflinkNotProven,
+    #[error("no reflink between the store and the build folder, so a restore may be a full copy: {0}")]
+    ReflinkNotProven(String),
     #[error("build cache mounts refused: {0}")]
     MountShape(&'static str),
     #[error("fastenv keeps no record of the files a step reads")]
@@ -46,13 +49,13 @@ pub fn require_ci_parity() -> Result<(), ForgeCiUnsupported> {
 //           (`service-seam.md`, "Read-only attach of a shared volume"), so another scope of the same principal
 //           attaches it read-only. The build folder is a volume and not the bounded tmpfs scratch, which
 //           would cost memory.
-// Status: `build_cache_mounts` is implemented and untested. It only shapes two mounts, and it registers and
-//         attaches nothing. Whether a restore is a reflink depends on the host filesystem, and no run
-//         proves one: `require_reflink` always refuses.
+// Status: implemented, compile only, untested. The mount functions only shape two mounts: the consumer registers the
+//         volumes and starts the job. `reflink::probe` asks the host filesystem with one real clone. No job has run
+//         with these mounts, so no restore inside a job has been observed.
 /// The two mounts of a build cache job, as the existing mount type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildCacheMounts {
-    /// The organization's compile store. Always read-only.
+    /// The organization's compile store. Read-only, except in [`warm_build_mounts`].
     pub store: VolumeMount,
     /// The job's own build folder. Writable, and gone with the job.
     pub build: VolumeMount,
@@ -103,10 +106,29 @@ pub fn build_cache_mounts(
     })
 }
 
-/// Whether a reflink from the store volume to the build volume is proven on this host. Always refused. A
-/// consumer must then count every hit as a copy at full size.
-pub fn require_reflink(_mounts: &BuildCacheMounts) -> Result<(), ForgeCiUnsupported> {
-    Err(ForgeCiUnsupported::ReflinkNotProven)
+/// The mounts of the one job that writes the store: the warm build of a clean tree at trunk's commit. The same shape
+/// rules hold. The server still decides: it grants a writable mount only to a job of the volume's own scope, and
+/// only while no other writer is attached (`service-seam.md`, "Read-only attach of a shared volume").
+pub fn warm_build_mounts(
+    store_volume: &str,
+    store_path: &str,
+    build_volume: &str,
+    build_path: &str,
+) -> Result<BuildCacheMounts, ForgeCiUnsupported> {
+    let mut mounts = build_cache_mounts(store_volume, store_path, build_volume, build_path)?;
+    mounts.store.read_only = false;
+    Ok(mounts)
+}
+
+/// Whether a cache hit costs no space. Refused unless the probe's answer is [`Reflink::Yes`]. A consumer must then
+/// count every hit as a copy at full size.
+pub fn require_reflink(answer: &Reflink) -> Result<(), ForgeCiUnsupported> {
+    match answer {
+        Reflink::Yes => Ok(()),
+        Reflink::No(why) | Reflink::Unknown(why) => {
+            Err(ForgeCiUnsupported::ReflinkNotProven(why.clone()))
+        }
+    }
 }
 
 // Plan: fastenv-step-read-record (forge plan §5 FastEnv, §4.6 "Checks that are not Rust tests")

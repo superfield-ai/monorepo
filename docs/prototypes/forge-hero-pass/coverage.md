@@ -77,7 +77,7 @@ Every symbol is in `crates/sharp/src/forge.rs` unless the row names another file
 | Feature                         | Standing | Seam                                                                      | What it does today                                 |
 | ------------------------------- | -------- | ------------------------------------------------------------------------- | -------------------------------------------------- |
 | `fastenv-ci-parity-with-docker` | Refuses  | `crates/fastenv/src/forge_ci.rs`: `require_ci_parity`                     | A proof, not a function                            |
-| `fastenv-build-cache-volumes`   | Mixed    | `crates/fastenv/src/forge_ci.rs`: `build_cache_mounts`, `require_reflink` | Two mount shapes are computed. The reflink refuses |
+| `fastenv-build-cache-volumes`   | Implemented | `crates/fastenv/src/forge_ci.rs`: `build_cache_mounts`, `warm_build_mounts`, `require_reflink`. `forge_ci/reflink.rs`: `probe` | Implemented, compile only, untested. The mounts are shaped, and one real clone on the host answers yes, no or unknown. No job has run with them |
 | `fastenv-step-read-record`      | Refuses  | `crates/fastenv/src/forge_ci.rs`: `StepReadSet`, `step_reads`             | No record exists                                   |
 
 ### Melt
