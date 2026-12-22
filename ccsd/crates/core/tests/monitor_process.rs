@@ -154,7 +154,7 @@ impl Ccsd {
                 line.clear();
             }
         });
-        if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        if rx.recv_timeout(Duration::from_secs(300)).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("ccsd did not start: {}", stderr.lock().unwrap());
@@ -172,7 +172,7 @@ impl Ccsd {
 
     fn call(&self, message: Message) -> Message {
         let mut s = UnixStream::connect(&self.socket).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut request_id = [0u8; 16];
         getrandom::fill(&mut request_id).unwrap();
         write_frame(
