@@ -68,14 +68,14 @@ The walk reaches FastEnv through Melt. It does not reach ctl in code, or `melt_f
 These have no value, so what needs them cannot run:
 
 - `ci::ProtectedGreen`. `MergeEngine::land` and `RefMover::QueueLanding` need it.
-- `ci_memory::ProtectedReuse` in Platform, and `forge_host::SignedReuse` in ctl.
+- `ci_memory::ProtectedReuse` in Platform.
 
 These refuse on every call:
 
 - **Sharp:** `compose_candidate`, `require_plain_push_merge`, `require_server_resolutions`, `select_from_commit`, `require_load_test`, and every verb but `symbol-selection` in the default build.
 - **FastEnv:** `require_ci_parity`, `require_reflink`, `step_reads`.
 - **Melt:** `forge_jobs::plan`, `forge_jobs::complete_step_reads`, `JobRunPort::run`.
-- **ctl:** the adapter's `Unbuilt`, `require_shared_records`, `require_wired_split`, `register_workflow`, `sign_reuse`, `free_by_reference`.
+- **ctl:** the adapter's `Unbuilt`, `require_shared_records`, `require_wired_split`.
 - **Platform:** every `Unbuilt` method, `SharpEngine::compose`, `job_mounts`, `set_policy`, `require_queue_run_billing`, `require_storage_price`, `pages::generated`, and `require_project_reader` for a browser.
 
 Known limits of the code that does work:

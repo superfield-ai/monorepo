@@ -59,6 +59,19 @@ pub trait FlowdClient: Send + Sync {
         )))
     }
 
+    /// Ask flowd to answer this request with an earlier run's result. No receipt means it must run.
+    async fn request_reuse(
+        &self,
+        _project_id: &str,
+        _source_oid: &str,
+        _workflow_version: &str,
+        _idempotency_key: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ReuseAnswer, ClientError> {
+        Err(ClientError::Protocol(ProtocolError::UnsupportedProtocol(
+            "this client asks for no reuse".to_string(),
+        )))
+    }
+
     /// The manifest digest a run of `version` at `source_oid` must pin.
     async fn resolve_workflow(
         &self,
@@ -813,6 +826,39 @@ impl FlowdClient for GrpcFlowdClient {
             registered_at: held.registered_at,
             created: held.created,
             step_ids: held.step_ids,
+        })
+    }
+
+    async fn request_reuse(
+        &self,
+        project_id: &str,
+        source_oid: &str,
+        workflow_version: &str,
+        idempotency_key: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ReuseAnswer, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::RequestReuseRequest {
+            project_id: project_id.to_string(),
+            source_oid: source_oid.to_string(),
+            workflow_version: workflow_version.to_string(),
+            idempotency_key: idempotency_key.to_string(),
+        };
+        let answer = self
+            .within_control_deadline(async {
+                let mut inner = self.inner.clone();
+                Ok(inner.request_reuse(self.control_request(req)).await?)
+            })
+            .await?
+            .into_inner();
+        let receipt = match answer.receipt_json.as_str() {
+            "" => None,
+            text => Some(serde_json::from_str(text).map_err(|e| {
+                ClientError::InvalidResponse(format!("unreadable reuse receipt: {e}"))
+            })?),
+        };
+        Ok(forge_flowd_protocol::forge_host::ReuseAnswer {
+            receipt,
+            manifest_digest: answer.manifest_digest,
+            rerun_because: answer.rerun_because,
         })
     }
 

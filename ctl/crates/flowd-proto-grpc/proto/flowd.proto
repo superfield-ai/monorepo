@@ -422,6 +422,24 @@ message ResolveWorkflowResponse {
   string policy_version = 3;
 }
 
+// Ask flowd to answer a request with an earlier run's result
+// (flowd-reuse-receipt). The caller names no run and no fingerprint. An empty
+// receipt means the request must run, for the reasons in `rerun_because`.
+message RequestReuseRequest {
+  string project_id = 1;
+  string source_oid = 2;
+  // A registered workflow version, or empty for the pinned gate flow.
+  string workflow_version = 3;
+  string idempotency_key = 4;
+}
+
+message RequestReuseResponse {
+  // A `flowd.reuse-receipt.v1`: `{"payload", "signature"}`.
+  string receipt_json = 1;
+  string manifest_digest = 2;
+  repeated string rerun_because = 3;
+}
+
 service FlowdAdmin {
   rpc EnrollController(EnrollControllerRequest) returns (EnrollControllerResponse);
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
@@ -440,6 +458,7 @@ service Flowd {
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
   rpc RegisterWorkflow(RegisterWorkflowRequest) returns (RegisterWorkflowResponse);
   rpc ResolveWorkflow(ResolveWorkflowRequest) returns (ResolveWorkflowResponse);
+  rpc RequestReuse(RequestReuseRequest) returns (RequestReuseResponse);
 }
 // ---------------------------------------------------------------------------
 // Context service (ctx-flowd-service, docs/contextctl/architecture.md §§2, 6, 7.1)

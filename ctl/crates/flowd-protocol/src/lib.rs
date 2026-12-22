@@ -1410,6 +1410,17 @@ pub trait ExecutionBackend: Send + Sync {
         ))
     }
 
+    /// Decide whether an earlier run's result stands for this request, and sign that. The answer is a receipt or
+    /// the reasons to run.
+    fn request_reuse(
+        &self,
+        _request: &forge_host::ReuseRequest,
+    ) -> Result<forge_host::ReuseAnswer, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend reuses no result".to_string(),
+        ))
+    }
+
     /// The manifest digest a run of `version` at `source_oid` will have. Nothing runs.
     fn resolve_workflow(
         &self,

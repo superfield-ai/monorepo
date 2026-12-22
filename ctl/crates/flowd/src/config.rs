@@ -500,6 +500,10 @@ pub struct PolicyConfig {
     /// ([`crate::workflow_versions`]). Absent, no call registers one.
     #[serde(default)]
     pub workflow_registration: Vec<crate::workflow_versions::RegistrationGrant>,
+    /// The steps whose results protected flowd may reuse, per project
+    /// ([`crate::check_reuse`]). Absent, every request runs.
+    #[serde(default)]
+    pub check_reuse: Vec<crate::check_reuse::ReuseGrant>,
 }
 
 /// One `projects:` entry in policy.yaml — deserialized shape of
@@ -749,6 +753,8 @@ pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
     crate::execution::validate_registered_projects(&config.projects)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::workflow_versions::validate_grants(&config.workflow_registration, &config.projects)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::check_reuse::validate_grants(&config.check_reuse, &config.projects)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(config)
 }

@@ -36,9 +36,10 @@ use pb::{
     CreateChildSessionRequest, CreateChildSessionResponse, EnrollControllerRequest,
     EnrollControllerResponse, GetExecutionRequest, GetExecutionResponse, GetServerInfoRequest,
     GetServerInfoResponse, PerformGateRequest, PerformGateResponse, RegisterWorkflowRequest,
-    RegisterWorkflowResponse, ResolveWorkflowRequest, ResolveWorkflowResponse,
-    RevokeSessionRequest, RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse,
-    SubmitRunRequest, SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
+    RegisterWorkflowResponse, RequestReuseRequest, RequestReuseResponse, ResolveWorkflowRequest,
+    ResolveWorkflowResponse, RevokeSessionRequest, RevokeSessionResponse, RotateCredentialRequest,
+    RotateCredentialResponse, SubmitRunRequest, SubmitRunResponse, WatchOperationRequest,
+    WatchOperationResponse,
 };
 pub use session::{AuthorizedContext, SessionStore, StoredSession};
 pub use status::{grpc_status, grpc_status_from_durable, grpc_status_from_refusal};
@@ -1666,6 +1667,80 @@ impl Flowd for FlowdService {
         .await
     }
 
+    async fn request_reuse(
+        &self,
+        request: TonicRequest<RequestReuseRequest>,
+    ) -> Result<TonicResponse<RequestReuseResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let inner = request.get_ref().clone();
+            if inner.idempotency_key.is_empty() {
+                return Err(Status::invalid_argument("missing idempotency key"));
+            }
+            let backend = self.execution_backend_required()?.clone();
+            let digest = session::hex_encode(&session::sha256_digest(
+                &prost::Message::encode_to_vec(&inner),
+            ));
+            let (execution_id, recovered, _) = self.session_store.admit_operation(
+                &token,
+                "run.submit",
+                Some(&inner.project_id),
+                &inner.idempotency_key,
+                &digest,
+                false,
+            )?;
+            let durable = self.session_store.durable_arc();
+            // A repeat gets the first answer back. A second receipt for one request could make two greens.
+            if recovered {
+                let answer = durable
+                    .get_operation(&execution_id)
+                    .map_err(grpc_status_from_durable)?
+                    .and_then(|op| op.result)
+                    .and_then(|r| serde_json::from_str(&r.stdout).ok())
+                    .ok_or_else(|| {
+                        Status::aborted("this request has no recorded answer, so it must run")
+                    })?;
+                return Ok(TonicResponse::new(reuse_response(answer)));
+            }
+            let end = |status| {
+                let _ = durable.transition_operation_status(&execution_id, status);
+            };
+            let outcome = tokio::task::spawn_blocking(move || {
+                backend.request_reuse(&forge_flowd_protocol::forge_host::ReuseRequest {
+                    execution_id,
+                    project_id: inner.project_id,
+                    source_oid: inner.source_oid,
+                    workflow_version: inner.workflow_version,
+                })
+            })
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {e}")))?;
+            let answer = match outcome {
+                Ok(answer) => answer,
+                Err(e) => {
+                    end(OperationStatus::Refused);
+                    return Err(Self::status_from_protocol_error(e));
+                }
+            };
+            // The answer is on disk before the caller sees it. An answer that cannot be kept is not given.
+            let kept = OperationResult {
+                exit_code: Some(0),
+                stdout: serde_json::to_string(&answer).unwrap_or_default(),
+                stderr: String::new(),
+                duration_ms: 0,
+            };
+            if let Err(e) = durable.set_operation_result(&execution_id, kept) {
+                end(OperationStatus::Failed);
+                return Err(grpc_status_from_durable(e));
+            }
+            end(OperationStatus::Running);
+            end(OperationStatus::Succeeded);
+            Ok(TonicResponse::new(reuse_response(answer)))
+        })
+        .await
+    }
+
     async fn resolve_workflow(
         &self,
         request: TonicRequest<ResolveWorkflowRequest>,
@@ -1694,6 +1769,17 @@ impl Flowd for FlowdService {
             }))
         })
         .await
+    }
+}
+
+fn reuse_response(answer: forge_flowd_protocol::forge_host::ReuseAnswer) -> RequestReuseResponse {
+    RequestReuseResponse {
+        receipt_json: answer
+            .receipt
+            .map(|r| serde_json::to_string(&r).unwrap_or_default())
+            .unwrap_or_default(),
+        manifest_digest: answer.manifest_digest,
+        rerun_because: answer.rerun_because,
     }
 }
 

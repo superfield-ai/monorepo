@@ -216,6 +216,10 @@ pub struct AttemptEngine {
     /// (`crate::workflow_versions`).
     pub(crate) registration_grants: Vec<crate::workflow_versions::RegistrationGrant>,
     pub(crate) versions: crate::workflow_versions::VersionStore,
+    /// The operator's `check_reuse` entries (`crate::check_reuse`).
+    pub(crate) reuse_grants: Vec<crate::check_reuse::ReuseGrant>,
+    /// The commit this daemon was built from, an input of every reuse fingerprint.
+    pub(crate) build_stamp: String,
     /// The configured execution profiles (`crate::profile_limits`); a
     /// project's `execution_profile` must name one of these at admission.
     profiles: ExecutionProfiles,
@@ -264,6 +268,8 @@ impl AttemptEngine {
         );
         AttemptEngine {
             registration_grants: Vec::new(),
+            reuse_grants: Vec::new(),
+            build_stamp: forge_core::GIT_COMMIT.to_string(),
             versions,
             projects: Arc::new(projects),
             durable,
@@ -322,7 +328,7 @@ impl AttemptEngine {
     /// The profile a record was admitted under. Admission guarantees the
     /// name resolves; a record from before profiles existed gets the
     /// built-in default rather than no limit.
-    fn profile_for(&self, name: &str) -> ExecutionProfile {
+    pub(crate) fn profile_for(&self, name: &str) -> ExecutionProfile {
         self.profiles
             .get(name)
             .cloned()
@@ -353,9 +359,21 @@ impl AttemptEngine {
         self
     }
 
-    /// Take the operator's `workflow_registration` entries. Without one, no call registers a workflow.
+    /// State the commit this daemon was built from (tests). Production keeps the build's own stamp.
+    pub fn with_build_stamp(mut self, stamp: &str) -> Self {
+        self.build_stamp = stamp.to_string();
+        self
+    }
+
+    pub(crate) fn install_profile(&self) -> forge_flowd_protocol::InstallProfile {
+        self.install_profile
+    }
+
+    /// Take the operator's `workflow_registration` and `check_reuse` entries. Without one, no call registers a
+    /// workflow, and every request runs.
     pub fn with_policy(mut self, policy: &crate::config::PolicyConfig) -> Self {
         self.registration_grants = policy.workflow_registration.clone();
+        self.reuse_grants = policy.check_reuse.clone();
         self
     }
 
@@ -444,7 +462,7 @@ impl AttemptEngine {
     /// Reserve the project's one execution slot. The reservation is
     /// in-memory; the durable record written later is what survives a
     /// restart (`reconcile`).
-    fn reserve_slot(
+    pub(crate) fn reserve_slot(
         &self,
         project_id: &str,
         execution_id: OperationId,
@@ -511,7 +529,7 @@ impl AttemptEngine {
         );
     }
 
-    fn clone_path(&self, project_id: &str) -> PathBuf {
+    pub(crate) fn clone_path(&self, project_id: &str) -> PathBuf {
         self.repos_root.join(project_id)
     }
 
@@ -604,7 +622,7 @@ impl AttemptEngine {
 
     /// Verify that the immutable source object exists in the registered
     /// repository (fetching first when needed) and return its object format.
-    fn resolve_source(
+    pub(crate) fn resolve_source(
         &self,
         project: &RegisteredProject,
         oid: &str,
@@ -1283,6 +1301,13 @@ impl ExecutionBackend for AttemptEngine {
         self.register_version(registration, file)
     }
 
+    fn request_reuse(
+        &self,
+        request: &forge_flowd_protocol::forge_host::ReuseRequest,
+    ) -> Result<forge_flowd_protocol::forge_host::ReuseAnswer, ProtocolError> {
+        self.decide_reuse(request)
+    }
+
     fn resolve_workflow(
         &self,
         project_id: &str,
@@ -1887,6 +1912,7 @@ impl AttemptEngine {
         // first step. A record with no log is stopped at reconcile.
         self.start_gate_log(&record)?;
         self.save(&record)?;
+        self.record_fingerprint(project, &record);
 
         // Preparation succeeded; the attempt accepts the first required
         // step.

@@ -529,6 +529,31 @@ pub struct ResolveWorkflowResponse {
     #[prost(string, tag = "3")]
     pub policy_version: ::prost::alloc::string::String,
 }
+/// Ask flowd to answer a request with an earlier run's result
+/// (flowd-reuse-receipt). The caller names no run and no fingerprint. An empty
+/// receipt means the request must run, for the reasons in `rerun_because`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RequestReuseRequest {
+    #[prost(string, tag = "1")]
+    pub project_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub source_oid: ::prost::alloc::string::String,
+    /// A registered workflow version, or empty for the pinned gate flow.
+    #[prost(string, tag = "3")]
+    pub workflow_version: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub idempotency_key: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RequestReuseResponse {
+    /// A `flowd.reuse-receipt.v1`: `{"payload", "signature"}`.
+    #[prost(string, tag = "1")]
+    pub receipt_json: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub manifest_digest: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "3")]
+    pub rerun_because: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ContextGuarantee {
     #[prost(string, tag = "1")]
