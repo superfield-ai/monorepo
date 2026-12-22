@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-22: IMAP is downstream of melt, so the adapter, async-imap and testmail are deleted
+
+Status: owner decision of 17 December 2026, for feature `melt-etl-delete-imap`. It changes direction. The owner's words: "imap is a concern downstream of melt". It supersedes the 2026-10-09 entry "melt-etl buys async-imap for its IMAP client" and the 2026-11-13 entry "the IMAP source moves behind an `imap` feature, and async-imap stays imported".
+Choice:
+- `melt-etl` has no IMAP adapter and no `imap` feature. Its features are `default` and `store`. A product that ingests mail implements the `Source` trait itself.
+- `melt_runtime::testmail` and its Greenmail pin are deleted. No gate, seed run or scaffolded app asks for the image.
+- The RUSTSEC-2026-0441 ignore entry is deleted, because pin-utils left the lockfile with async-imap.
+- The IMAP conformance rules the adapter met are `n/a`.
+Alternatives: keeping the `imap` feature off by default, an example crate, or a deprecation period (not taken: IMAP is not Melt's concern, and the adapter had no caller in the repository).
+
 ## 2026-12-22: a melt-flow batch reply names stop reasons, and a refused submission is typed text with no provider message
 
 Status: engineering choice inside the strategy, for feature `melt-flow-reply-names-stop-reason-and-batch-refusal`. It changes no direction. Source: a carbonext report of 16 December 2026. The rules are in [design/flow.md](design/flow.md).
@@ -24,6 +34,17 @@ Choice:
 - `Cargo.lock` keeps `oci-spec` for `libcontainer` and `libcgroups`, which only fastenv's optional `youki` feature builds. That feature is off by default.
 Deciding rule: the buy-versus-build rule of `docs/engineering-strategy.md` section 3 refuses tooling whose main value is macros. For about a dozen fields, `oci-spec` brought builder, getter, enum and const-format macro crates into every build that links `melt-runtime`.
 Alternatives: keep buying `oci-spec` (refused by the owner); a new shared crate (not needed: `melt-runtime` already links fastenv).
+
+## 2026-12-17: Melt reads no PDF files, and a consumer extracts its own text
+
+Status: owner decision of 17 December 2026, for feature `melt-inference-delete-pdf-text`. It changes direction. It reverses the two entries "2026-11-05: melt-inference buys `pdf-extract` on `lopdf`" and "2026-11-06: melt-inference drops `pdf-extract`". The owner's words: "think this is the category of thing a consumer of melt would implement in their flow", then "delete the pdf libs, force downstream to reimplement". On the one consumer that calls it: "carbonext will reimplement pdf".
+Choice:
+- `melt-inference` deletes its `pdf` module, `extract_pdf_text`, `PdfError` and `PdfLimits`, and no crate links `lopdf`. `scripts/check-melt-inference-deps.sh` refuses `lopdf` and `pdf-extract` in `Cargo.lock`.
+- `grounding::check_quotes` is unchanged and takes plain text from the caller.
+- Base64 PDF document blocks sent to a model, and their page count, stay.
+- No example crate, shim, re-export or deprecation period. Carbonext stays on its Melt pin until its own reader is ready.
+Alternatives: keep the parser behind a feature or in a separate crate (refused: the owner asked for the libraries to be deleted, and reading a file format is the consumer's work).
+Tests: `tests/melt-inference-deps-selftest.sh` fails a lock copy that gains `lopdf` or `pdf-extract`. `crates/melt-inference/tests/grounding.rs` passes unchanged.
 
 ## 2026-12-15: fastenv provides the main isolation between workloads, and separate Unix accounts are an opt-in
 
@@ -374,6 +395,8 @@ Consequence: `docs/design/consumer-ci.md` describes tooling that is not used. Re
 
 ## 2026-11-06: melt-inference drops `pdf-extract` and reads PDF text with `lopdf` 0.47, so `ttf-parser` leaves the lock
 
+Reversed by the 2026-12-17 entry, "Melt reads no PDF files". This entry is history.
+
 Status: engineering choice decided from canon, for feature `melt-inference-pdf-drops-ttf-parser`. It amends the 2026-11-05 entry below. It changes no direction.
 Problem: `pdf-extract` 0.12.1, the newest release, requires `lopdf` ^0.42. `lopdf` 0.38 to 0.43 link `ttf-parser` unconditionally, so default features off could not remove it. `ttf-parser` is unmaintained with no fixed release (RUSTSEC-2026-0192). wham-font's guard (`wham/crates/wham-font/tests/no_ttf_parser.rs`) failed on main, and `ci/cargo-audit-ignore.toml` carried an ignore for it.
 Choice: melt-inference drops `pdf-extract` and pins `lopdf` `=0.47.0` with default features off. `lopdf` 0.45 and later have no `ttf-parser`. Font embedding moved to `skrifa` behind the `font_embedding` feature, which stays off. `pdf::extract_text` calls `Document::extract_text_chunks_with_limit` on every page, with `max_inflated_bytes` as lopdf's own per-page decompression limit. A chunk over that limit is `TooMuchContent`. A font lopdf cannot decode drops its own text. When no text is left, the first such error is `Malformed`. lopdf 0.47 repairs a damaged cross-reference table and skips a content stream it cannot find, so a page that names a content stream the file does not hold is refused as `Malformed` before extraction. Without that check a truncated file reads as `ImageOnly`. Every other bound in the 2026-11-05 entry is unchanged. The audit ignore is deleted. `crates/melt-inference/tests/no_ttf_parser.rs` reads the whole `Cargo.lock`, so it guards every melt crate.
@@ -383,6 +406,8 @@ Cost: `pdf-extract` placed text by position. `lopdf` breaks lines only at `T*`, 
 Tests: `crates/melt-inference/tests/pdf_text.rs` unchanged, and `crates/melt-inference/tests/no_ttf_parser.rs` with its defeat run `defeat_run_a_lock_with_lopdf_0_42_is_refused`. Setting `lopdf` back to `=0.42.0` fails `lock_file_has_no_ttf_parser_or_fontdue`.
 
 ## 2026-11-05: melt-inference buys `pdf-extract` on `lopdf` for PDF text, and bounds it as untrusted input
+
+Reversed by the 2026-12-17 entry, "Melt reads no PDF files". This entry is history.
 
 Status: engineering choice decided from canon, for feature `melt-pdf-text-extraction`. It changes no direction.
 Choice: `melt_inference::pdf::extract_text` turns PDF bytes into the source text `grounding::check_quotes` takes. The parser is bought: `pdf-extract` 0.12.1 lays out each page's text through the font encodings and ToUnicode maps, over `lopdf` 0.42.0 with default features off. Melt writes only the bounds and refusals around it (`docs/design/inference.md`, "PDF text"): a size limit before parsing, a Flate inflation budget checked before the parser inflates, LZW refused by name, encryption refused even with an empty user password, a page limit, a text limit, a timeout, and the parser run on its own thread so a panic becomes `PdfError::Malformed`. A PDF with pages and no text is refused as `ImageOnly`. It lives in melt-inference, unfeatured, beside the grounding check it serves.
@@ -1039,7 +1064,9 @@ Alternatives: `ureq`, which `melt-runtime` and `anomaly` already use. reqwest. A
 Reason: melt-http's server already runs `hyper` on `tokio`, so its own client is the same library on the same runtime, with HTTP/2 over ALPN. `ureq` blocks a thread per call, has no HTTP/2, and would need a blocking bridge inside every async handler. It stays the right client for blocking callers such as `melt-runtime`. reqwest is dropped by `docs/plan.md`: it is a large client framework with its own redirect, cookie, proxy, and root store policy, and it adds nothing melt-http needs above `hyper-util`. `hyper-rustls` is the rustls project's connector for `hyper-util`, so writing one would copy it. Its root store features stay off.
 Tests: `crates/melt-http/tests/client.rs` runs the client against melt-http's own server over plain HTTP and TLS with a test authority. It checks trace and request id propagation through two servers, a bearer token, HTTP/2 over TLS, refusal by another authority, the deadline on the head and on the body, and the body cap. Defeat run: with the `traceparent` header removed, the trace test and the TLS test fail.
 
-## 2026-10-09: melt-etl buys async-imap for its IMAP client
+## 2026-10-09: melt-etl buys async-imap for its IMAP client (SUPERSEDED, see 2026-12-22 IMAP is downstream of melt)
+
+Superseded: the adapter, async-imap and testmail are deleted (the 2026-12-22 entry, owner decision of 17 December 2026).
 
 Choice: `melt-etl::imap` uses `async-imap` 0.11.3 (the `runtime-tokio` feature, default features off) with `imap-proto` for framing and parsing. The hand-written client is removed: the line reader, the literal reader, the quoting, and the response parsers. TLS is implicit TLS through `tokio-rustls` with the `ring` provider. Trust is the authority the caller passes as PEM to `ImapTls::from_ca_pem`, with no system roots and no switch that turns verification off. There is no STARTTLS, so nothing can strip TLS and fall back to plain text. `ImapSource::new` and `ImapConfig` are unchanged: a plain connection still refuses any host, or any resolved address, that is not loopback. `ImapSource::with_tls` is the new constructor, and it accepts any host because the handshake finishes before the password is sent. This is the same split `melt-pg` made between `connect` and `connect_tls`. The `Source` trait, the stream key, the UID cursor, and the UIDVALIDITY epoch are unchanged. This is not a new owner decision and changes no direction. It follows the 1 October 2026 rule, from the owner's ruling of 30 September 2026, that melt buys mature protocol libraries and owns the products, not the protocol plumbing (the 2026-10-01 entry, melt buys hyper, quinn, rustls, and tokio) and the owner decision of 9 October 2026 that melt buys well-known utilities (the 2026-10-09 entry above). The 2026-10-09 PostgreSQL entry names only the Postgres client as a protocol client melt writes.
 Alternatives: the `imap` crate, whose last stable release is 2.4.1 from January 2021, with 3.0 still in alpha. `async-imap` 0.12.0, released 30 September 2026, which needs Rust 1.88 against the workspace's declared 1.82, and adds `nom` 8 and `base64` 0.23 where 0.11.3 reuses `nom` 7 and `base64` 0.22 already in the lockfile. `imap-next` and `imap-client`, which are younger and much less used. Keeping the written client.
@@ -1585,7 +1612,9 @@ Consequence: built and tested over the double and the stub in `crates/melt-cli/s
 
 Amended 2026-11-14 by feature `melt-replica-process-binding-from-fastenv-root-pid`: the fastenv provider now supplies the binding from `ServiceView.root_pid` (`ProviderProcessBinding`), so `with_secrets` no longer refuses it and the queue-worker certificate is served only to the replica's process tree. A provider that does not declare `incarnation-root-pid` still gets no binding and the refusal stands.
 
-## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported
+## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported (SUPERSEDED, see 2026-12-22 IMAP is downstream of melt)
+
+Superseded: the adapter, async-imap and testmail are deleted (the 2026-12-22 entry, owner decision of 17 December 2026).
 
 Status: engineering choice for feature `melt-etl-pin-utils-rustsec-2026-0441`, decided from canon with no owner question. Source: upstream findings from a Melt product, batches 6 and 7.
 
@@ -1891,6 +1920,15 @@ Choice:
 - What changes with step 1, in the same features: the `ccsd` row and comments of `scripts/product-deps.toml` (`melt-cli` links the CCSD crates, and no other Melt crate links `ccsd-core`), `design/deploy.md` ("The CCSD socket pattern", "Storing the passwords"), `architecture.md` (the `melt-cred` rows) and the `melt-cred` row of the buy-versus-build table.
 Alternatives: linking `ccsd-core` into Melt processes (not taken: it removes the process and user boundary CCSD's design rests on). Keeping two separately built products with a version table (not taken: the owner's words). Shipping the CCSD programs as files beside `melt` (not taken: the user would still place and manage them). Retiring Melt's key code in the same step (not taken: three built consumers depend on it).
 
+## 2026-12-22: fastenv's programs build from `fastenv-cli`, so the library links no clap
+
+Status: owner decision of 17 December 2026: the owner said "file clap" after being shown this design. Built by `fastenv-cli-own-package-no-clap-in-library`.
+Choice:
+- `melt-runtime` and `melt-cli` link the fastenv library. Cargo has no per-target dependencies, so a package with a library and clap-using bins passes clap to every dependent.
+- A new package, `crates/fastenv-cli`, builds the default `fastenv` program from `crates/fastenv/src/main.rs`, and `fastenv-throwaway`. clap is optional in `crates/fastenv` under the existing `redesign-pending` feature, which also builds the full `fastenv` program. No feature is added. The programs' arguments, help, errors and exit codes do not change.
+- A consumer that builds the fastenv program runs `cargo build -p fastenv-cli --bin fastenv` (was `-p fastenv`). `fastenv-ns` still builds from package `fastenv` (`scripts/build-fastenv-ns.sh`).
+- The tests that start the program stay in `crates/fastenv/tests` and build it through one helper, `tests/support/fastenv_bin.rs`, because moving them would move about 14,400 lines.
+Alternatives: one package that parses by hand or with a lighter parser (not taken: it must reproduce clap's help and errors for the live and gated verbs, with groups, requires and conflicts, and the output must not change).
 
 ## 2026-12-22: a release build of `melt runbook attest` refuses `MELT_RUNBOOK_DEFEAT_INSECURE_AUTH` by name
 

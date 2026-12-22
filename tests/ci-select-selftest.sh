@@ -9,7 +9,8 @@
 #   top        a change to a crate nothing depends on selects only that crate;
 #   bun        a change under a bun package selects the Cargo package that declares it;
 #   lane       a change under blueprint/ selects no Cargo package;
-#   docs       a document outside every crate selects only the packages that embed documents;
+#   docs       a document outside every crate selects only the packages that embed that file, and none when no package
+#              does;
 #   unplaced   a file in no package, a lock file, ci/ or scripts/ selects every package;
 #   record     the selection record names every package, selected or skipped, with a reason;
 #   pinned     a branch that rewrites ci/affected-packages.py to select nothing still gets trunk's selection;
@@ -134,7 +135,8 @@ want leaf "leaf mid top" 'echo "// x" >>crates/leaf/src/lib.rs'
 want top "top" 'echo "// x" >>crates/top/src/lib.rs'
 want bun "web" 'echo "// x" >>web/src/app.ts'
 want lane "" 'echo "rule: b" >>blueprint/rules/a.yaml'
-want docs "docsreader" 'echo "more" >>docs/other.md'
+want docs "" 'echo "more" >>docs/other.md'
+want docs-embedded "docsreader" 'echo "more" >>docs/guide.md'
 want unplaced-file "$ALL" 'echo x >stray.bin'
 want lock "$ALL" 'echo "# x" >>Cargo.lock'
 want ci-dir "$ALL" 'echo "# x" >>ci/note.txt'

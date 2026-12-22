@@ -913,36 +913,33 @@ fn an_inventory_of_a_scope_the_server_does_not_know_observes_nothing() {
 // ---- the monorepo CI profile ------------------------------------------------
 
 /// The supported profile at the best tier this host supports: a fixture server with real stand-in children.
-/// Real Postgres and greenmail children on a native server did not run, see the design document.
+/// A real Postgres child on a native server did not run, see the design document.
 #[test]
-fn the_monorepo_ci_profile_runs_its_postgres_and_mail_children_and_tears_them_down() {
+fn the_monorepo_ci_profile_runs_its_postgres_child_and_tears_it_down() {
     let marker = unique("profile");
     let base = Path::new("/work");
     let s = serve("job", monorepo_job_policy(base));
     let host = connect(&s.path, features(false));
     let mut ctl = Controller::new(&host, "job", monorepo_job_policy(base), None);
     let pg_text = format!("sleep 300; : testpg {marker}");
-    let mail_text = format!("sleep 300; : testmail {marker}");
-    let decls = monorepo_ci_profile(base, &["sh", "-c", &pg_text], &["sh", "-c", &mail_text]);
+    let decls = monorepo_ci_profile(base, &["sh", "-c", &pg_text]);
     assert_eq!(MONOREPO_CI_PROFILE, "monorepo-ci");
-    assert_eq!(decls.len(), 2);
+    assert_eq!(decls.len(), 1);
     for d in &decls {
         assert_eq!(d.nest_depth, 0, "no further delegation");
         assert!(!d.privileged && !d.docker_socket && !d.host_network);
     }
-    let seen = Mutex::new((0usize, 0usize));
+    let seen = Mutex::new(0usize);
     let out = run_with_services(&mut ctl, "job", &decls, 100, &|| false, &|ids| {
-        // Both children are real, ready and distinct while the job body runs.
-        wait_for("both fixtures", || process_inventory(&marker).len() >= 2);
-        let pg = process_inventory(&format!("testpg {marker}")).len();
-        let ml = process_inventory(&format!("testmail {marker}")).len();
-        *seen.lock().unwrap() = (pg, ml);
+        // The child is real and ready while the job body runs.
+        wait_for("the fixture", || !process_inventory(&marker).is_empty());
+        *seen.lock().unwrap() = process_inventory(&format!("testpg {marker}")).len();
         assert!(ids.iter().all(|i| host.ready(i)));
         0
     });
     assert_eq!(out, ServiceRunOutcome::Passed, "{out:?}");
-    let (pg, ml) = *seen.lock().unwrap();
-    assert!(pg >= 1 && ml >= 1, "pg={pg} mail={ml}");
+    let pg = *seen.lock().unwrap();
+    assert!(pg >= 1, "pg={pg}");
     wait_for("teardown", || process_inventory(&marker).is_empty());
     assert_eq!(
         ctl.ledger.used("job").unwrap(),
@@ -961,7 +958,7 @@ fn a_failing_job_body_and_a_not_ready_fixture_are_never_green_and_leave_no_proce
     let host = connect(&s.path, features(false));
     let mut ctl = Controller::new(&host, "job", monorepo_job_policy(base), None);
     let text = format!("sleep 300; : {marker}");
-    let decls = monorepo_ci_profile(base, &["sh", "-c", &text], &["sh", "-c", &text]);
+    let decls = monorepo_ci_profile(base, &["sh", "-c", &text]);
     let out = run_with_services(&mut ctl, "job", &decls, 100, &|| false, &|_| 7);
     assert_eq!(out, ServiceRunOutcome::Failed(7));
     assert!(!out.is_green());

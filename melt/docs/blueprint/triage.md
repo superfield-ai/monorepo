@@ -13,7 +13,7 @@ Counts are from `docs/blueprint/conformance.yaml` on 2026-09-29. `melt check` pr
 | AUTH | 29 | 43 | Browser session cookies and passkeys closed in `melt-auth-browser-session-login` (2026-11-04). Support recovery recipient binding closed in `melt-support-recovery-recipient-binding` (2026-10-27). Platform owner/agent enrollment (`platform-owner-agent-enrollment`). |
 | WORKER | 20 | 42 | Worker API transport closed in `melt-worker-api-transport`. Task scaling, capacity drain, and effect idempotency owned by `melt-scheduler` and `melt-task-effect-idempotency`. |
 | ARCH | 6 | 39 | Enforced by `melt check` lints and product dependency boundaries (`scripts/check-product-deps.py`). |
-| IMAP | 20 | 21 | Closed with bought `async-imap` client per `docs/decisions.md` (2026-10-09). TLS and mailbox concurrency in `melt-etl`. |
+| IMAP | 20 | 21 | IMAP is downstream of melt (`docs/decisions.md`, 2026-12-22). The 20 rules once met by the adapter are `n/a`. A downstream product that ingests mail owns the pending rules. |
 | OBS | 8 | 17 | Direct-to-Postgres telemetry exporter in `melt-telemetry` per `docs/decisions.md` (2026-10-09). Customer telemetry queries mapped to `platform-customer-telemetry`. |
 | PRUNE | 14 | 12 | Candidate reporting and CI annotation scans in `melt prune report` and `melt-data::prune`. |
 | ETL | 41 | 6 | Stream ingestion and cross-store sinks in `melt-etl`. |
