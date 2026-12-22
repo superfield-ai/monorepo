@@ -2,8 +2,8 @@
 //! (`docs/prototypes/forge-hero-pass/README.md`).
 //!
 //! The model is the shape a Chord domain spec binds to (catalog entities and their fields), so a product can
-//! draw a page as fixed text today and hand the same model to a generated surface later. No service, wire
-//! message or route of this crate reads the model. Only Platform's isolated library builds one.
+//! draw a page as fixed text today and hand the same model to a generated surface ([`ReadOnlySurface`]) later. No
+//! route of this crate reads the model. Only Platform's isolated library builds one.
 
 use std::fmt;
 
@@ -11,15 +11,19 @@ use serde_json::{json, Map, Value};
 
 use crate::validator::{Validator, Verdict};
 
+mod surface;
+
+pub use surface::{Navigation, ReadOnlySurface, SurfaceContent};
+
 // Plan: melt-ui-read-only-page-surface (forge plan §5 Melt, §4.8; decision 1)
 // Intent: one page model that a fixed page and a generated surface both draw from.
 // Approach: the model names catalog entities and fields only. It has no action type at all, so a page built
 //           from it can hold no control that changes state. `to_domain_spec` emits a Chord `runtimeVersion` 1
 //           spec whose one capability is `view.navigate`, and passes it through the pinned validator like any
 //           other spec. `render_text` draws the same model as monospace text from rows a caller supplies.
-// Status: both are implemented and untested. No surface has been drawn from an emitted spec: a renderer still
-//         needs the entities in the product's catalog, and `platform/src/surfaces.rs` refuses a table bound to
-//         an entity that is not there.
+//           `ReadOnlySurface` serves that spec for a role and draws its tree as the existing wire nodes.
+// Status: implemented, compile only, untested. No route serves it. A product still needs the entities in its own
+//         catalog: `platform/src/surfaces.rs` refuses a table bound to an entity that is not there.
 /// One field of an entity, by the name the catalog gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldModel {
@@ -73,6 +77,8 @@ pub enum PageModelError {
     Shape(String),
     /// The pinned Chord contract could not be loaded, or it rejects the emitted spec.
     Contract(String),
+    /// The surface would show or do something a read-only page may not.
+    Refused(String),
 }
 
 impl fmt::Display for PageModelError {
@@ -80,6 +86,7 @@ impl fmt::Display for PageModelError {
         match self {
             PageModelError::Shape(what) => write!(f, "page model shape: {what}"),
             PageModelError::Contract(what) => write!(f, "page model contract: {what}"),
+            PageModelError::Refused(what) => write!(f, "page model refused: {what}"),
         }
     }
 }
@@ -94,6 +101,13 @@ const MAX_CELL: usize = 72;
 impl ReadOnlyPageModel {
     fn entity(&self, name: &str) -> Option<&'static EntityModel> {
         self.entities.iter().find(|e| e.name == name)
+    }
+
+    /// The label of a field, or its name when the model holds no such field.
+    fn label(&self, entity: &str, field: &'static str) -> &'static str {
+        self.entity(entity)
+            .and_then(|e| e.fields.iter().find(|f| f.name == field))
+            .map_or(field, |f| f.label)
     }
 
     /// Every reference in the model that does not resolve inside it.
@@ -212,12 +226,7 @@ impl ReadOnlyPageModel {
             let labels: Vec<String> = view
                 .columns
                 .iter()
-                .map(|column| {
-                    self.entity(view.entity)
-                        .and_then(|e| e.fields.iter().find(|f| f.name == *column))
-                        .map_or(*column, |f| f.label)
-                        .to_string()
-                })
+                .map(|column| self.label(view.entity, column).to_string())
                 .collect();
             let mut table = vec![labels];
             for row in rows {

@@ -1,8 +1,9 @@
-//! What a hosted forge asks of FastEnv for CI jobs. Hero Pass scaffold
-//! (`docs/prototypes/forge-hero-pass/README.md`): plain shapes and named refusals.
+//! What a hosted forge asks of FastEnv for CI jobs. Hero Pass code
+//! (`docs/prototypes/forge-hero-pass/README.md`): compile only, untested.
 //!
-//! Nothing here is registered with the service, the journal, the wire server or any backend. No job is
-//! created, no volume is registered and no mount is made. Each block names its feature of
+//! Nothing here is registered with the service, the journal, the wire server or any backend, and `fastenv serve`
+//! calls none of it. No job is created, no volume is registered and no mount is made. A consumer that starts jobs
+//! calls it (`melt_runtime::forge_jobs`). Each block names its feature of
 //! `docs/prototypes/forge-prototype-plan.md` section 6. Those ids are not filed in the plan store.
 
 use serde::{Deserialize, Serialize};
@@ -10,17 +11,25 @@ use thiserror::Error;
 
 use crate::backend::VolumeMount;
 
+pub mod parity;
+pub mod reflink;
+pub mod step_reads;
+
+pub use parity::{gaps_for, CiGap, CiJobNeeds, KnownGap, KNOWN_GAPS};
+pub use reflink::Reflink;
+pub use step_reads::{ReadGap, StepEnd, StepReadRecorder};
+
 /// Why FastEnv cannot serve a forge CI request today.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ForgeCiUnsupported {
     #[error("native fastenv CI is not at parity with docker, and no grant-tier run proves it")]
     CiParityNotProven,
-    #[error(
-        "no run proves a reflink between two volumes in one job, so a restore may be a full copy"
-    )]
-    ReflinkNotProven,
+    #[error("no reflink between the store and the build folder, so a restore may be a full copy: {0}")]
+    ReflinkNotProven(String),
     #[error("build cache mounts refused: {0}")]
     MountShape(&'static str),
+    #[error("the files the step reads are not recorded: {0}")]
+    StepReadsNotStarted(String),
     #[error("fastenv keeps no record of the files a step reads")]
     StepReadsNotRecorded,
     #[error("{organizations} organizations on one host need the org VM tier, which no real guest has booted")]
@@ -32,7 +41,8 @@ pub enum ForgeCiUnsupported {
 // Approach: the parity proof is a recorded grant-tier run of the CI job contract
 //           (`docs/ci-job-manifest-schema.md`) against both sandboxes. The standing below is read from that
 //           record once it exists.
-// Status: refuses. No record exists, so `require_ci_parity` always refuses.
+// Status: the gap list is implemented, compile only, untested. `parity::gaps_for` names the gaps one job meets on one
+//         live server. No gap is closed by it. No run is recorded, so `require_ci_parity` always refuses.
 //         ctl's `forge_sandbox::backend::backend_available` is the host probe, and is unchanged.
 /// Whether a CI job on FastEnv is proven at parity with Docker. Always refused.
 pub fn require_ci_parity() -> Result<(), ForgeCiUnsupported> {
@@ -46,13 +56,13 @@ pub fn require_ci_parity() -> Result<(), ForgeCiUnsupported> {
 //           (`service-seam.md`, "Read-only attach of a shared volume"), so another scope of the same principal
 //           attaches it read-only. The build folder is a volume and not the bounded tmpfs scratch, which
 //           would cost memory.
-// Status: `build_cache_mounts` is implemented and untested. It only shapes two mounts, and it registers and
-//         attaches nothing. Whether a restore is a reflink depends on the host filesystem, and no run
-//         proves one: `require_reflink` always refuses.
+// Status: implemented, compile only, untested. The mount functions only shape two mounts: the consumer registers the
+//         volumes and starts the job. `reflink::probe` asks the host filesystem with one real clone. No job has run
+//         with these mounts, so no restore inside a job has been observed.
 /// The two mounts of a build cache job, as the existing mount type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildCacheMounts {
-    /// The organization's compile store. Always read-only.
+    /// The organization's compile store. Read-only, except in [`warm_build_mounts`].
     pub store: VolumeMount,
     /// The job's own build folder. Writable, and gone with the job.
     pub build: VolumeMount,
@@ -103,29 +113,51 @@ pub fn build_cache_mounts(
     })
 }
 
-/// Whether a reflink from the store volume to the build volume is proven on this host. Always refused. A
-/// consumer must then count every hit as a copy at full size.
-pub fn require_reflink(_mounts: &BuildCacheMounts) -> Result<(), ForgeCiUnsupported> {
-    Err(ForgeCiUnsupported::ReflinkNotProven)
+/// The mounts of the one job that writes the store: the warm build of a clean tree at trunk's commit. The same shape
+/// rules hold. The server still decides: it grants a writable mount only to a job of the volume's own scope, and
+/// only while no other writer is attached (`service-seam.md`, "Read-only attach of a shared volume").
+pub fn warm_build_mounts(
+    store_volume: &str,
+    store_path: &str,
+    build_volume: &str,
+    build_path: &str,
+) -> Result<BuildCacheMounts, ForgeCiUnsupported> {
+    let mut mounts = build_cache_mounts(store_volume, store_path, build_volume, build_path)?;
+    mounts.store.read_only = false;
+    Ok(mounts)
+}
+
+/// Whether a cache hit costs no space. Refused unless the probe's answer is [`Reflink::Yes`]. A consumer must then
+/// count every hit as a copy at full size.
+pub fn require_reflink(answer: &Reflink) -> Result<(), ForgeCiUnsupported> {
+    match answer {
+        Reflink::Yes => Ok(()),
+        Reflink::No(why) | Reflink::Unknown(why) => {
+            Err(ForgeCiUnsupported::ReflinkNotProven(why.clone()))
+        }
+    }
 }
 
 // Plan: fastenv-step-read-record (forge plan §5 FastEnv, §4.6 "Checks that are not Rust tests")
 // Intent: a check that is not a Rust test can be remembered only when every file it read is known.
-// Approach: the launcher records opens under the job's root and volumes for one step, and marks the record
-//           incomplete when it could not see everything (a network read, a clock, an unrecorded tool).
-// Status: refuses. Nothing records a read. `step_reads` always refuses, and a
-//         record that says `complete: false` can never prove a check independent of a change.
+// Approach: `StepReadRecorder` watches the source volume's data directory with inotify from the caller's process. The
+//           launcher, the server and the wire format are unchanged. Every record names what it did not see.
+// Status: implemented, compile only, untested. Every record is incomplete today: inotify sees no `stat`, no failed
+//         lookup and no file outside the source folder. So every check runs again. FastEnv keeps no record: the
+//         caller holds what `finish` gives it, and `step_reads` refuses.
 /// The files one step read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepReadSet {
     pub step_id: String,
-    /// Paths relative to the source mount.
+    /// Paths relative to the source mount. A listed directory ends in a slash.
     pub paths: Vec<String>,
-    /// False when any read could not be observed. A partial trace proves nothing.
+    /// False when any read could not be observed. A partial trace proves nothing. True only with no `gaps`.
     pub complete: bool,
+    /// What was not observed. Required on the wire, so a record that names no gap states that.
+    pub gaps: Vec<ReadGap>,
 }
 
-/// The read set of one step of one incarnation. Always refused.
+/// The read set of one step of one incarnation, from FastEnv's own records. Always refused: it keeps none.
 pub fn step_reads(_incarnation: &str, _step_id: &str) -> Result<StepReadSet, ForgeCiUnsupported> {
     Err(ForgeCiUnsupported::StepReadsNotRecorded)
 }

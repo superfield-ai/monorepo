@@ -17,7 +17,8 @@
 //!   `request_not_sent` ([`crate::prompt_port::RequestNotSent`]). Every other refused key, a single call's included,
 //!   ends the retry with the client's own error (`crate::prompt_port`, "A request that was never sent").
 //! * A flow with a `run` or `wait` step is refused by step id before any event is logged and before any model call. A
-//!   product never runs a shell.
+//!   product never runs a shell. A caller that supplies [`FlowHandler::with_command_jobs`] runs a `run` step as a job
+//!   in a sandbox, through [`crate::run_port`]. A `wait` step is still refused.
 //! * A refusal by the model is a conclusion. It ends the flow as refused and the step is not retried.
 //!
 //! Flow versions, drafts and approval of a version stay with the product. An execution runs under the flow it began
@@ -52,6 +53,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::log_store::{flow_digest, AppOpLogStore, AppOps, LogRefusal};
 use crate::prompt_port::{HeldBatches, InferencePromptPort, RequestBuilder, RequestNotSent};
+use crate::run_port::{self, CommandJobError, CommandJobsSource, JobRunPort};
 
 /// Which flow the host asks the product for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,7 @@ pub struct FlowHandler {
     requests: Arc<RequestBuilder>,
     wake_after: Duration,
     budget: Option<Budget>,
+    command_jobs: Option<Arc<CommandJobsSource>>,
     held: HeldBatches,
     /// One runtime for every task: the client's pooled connections stay on the runtime that made them.
     runtime: tokio::runtime::Runtime,
@@ -139,6 +142,7 @@ impl FlowHandler {
             requests,
             wake_after: DEFAULT_WAKE_AFTER,
             budget: None,
+            command_jobs: None,
             held: Mutex::new(HashMap::new()),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -162,6 +166,13 @@ impl FlowHandler {
     /// The budget a new execution starts with.
     pub fn with_budget(mut self, budget: Budget) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// Run each `run` step as a job of the host `source` gives. Without this call a flow with a `run` step is refused
+    /// before any step starts.
+    pub fn with_command_jobs(mut self, source: Arc<CommandJobsSource>) -> Self {
+        self.command_jobs = Some(source);
         self
     }
 
@@ -226,10 +237,28 @@ impl FlowHandler {
         #[cfg(not(any(test, feature = "defeat")))]
         let skip_run_check = false;
         if !skip_run_check {
-            if let Some(why) = refuse_non_prompt(&flow) {
+            let refused = match self.command_jobs {
+                None => refuse_non_prompt(&flow),
+                Some(_) => refuse_unserved(&flow),
+            };
+            if let Some(why) = refused {
                 return Outcome::Terminal(why);
             }
         }
+        let mut commands = match &self.command_jobs {
+            Some(source) if flow.steps.iter().any(|s| s.kind() == StepKind::Run) => {
+                match source(task) {
+                    Ok(jobs) => Some(JobRunPort::new(jobs)),
+                    Err(CommandJobError::Unsupported(why)) => {
+                        return Outcome::Terminal(format!("no job host for this flow: {why}"))
+                    }
+                    Err(CommandJobError::Unknown(why) | CommandJobError::Unavailable(why)) => {
+                        return Outcome::Retry(format!("no job host answered: {why}"))
+                    }
+                }
+            }
+            _ => None,
+        };
         let traced = current_trace()
             .and_then(|trace| parent_from_traceparent(&trace.traceparent()))
             .map(|parent| self.client.with_parent(parent));
@@ -251,10 +280,10 @@ impl FlowHandler {
         let run: Option<&mut dyn RunPort> = if self.defeat_run_check {
             Some(&mut refusing)
         } else {
-            None
+            commands.as_mut().map(|p| p as &mut dyn RunPort)
         };
         #[cfg(not(any(test, feature = "defeat")))]
-        let run: Option<&mut dyn RunPort> = None;
+        let run: Option<&mut dyn RunPort> = commands.as_mut().map(|p| p as &mut dyn RunPort);
         let result = Driver::new(&flow, &mut port, run, &mut log).run(&start);
         if let Ok(report) = &result {
             *self.last_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(report.state.clone());
@@ -379,6 +408,19 @@ fn refuse_non_prompt(flow: &Flow) -> Option<String> {
             step.id
         ))
     })
+}
+
+/// The first step a product worker with a job host cannot perform. A `wait` step has no host here at all.
+fn refuse_unserved(flow: &Flow) -> Option<String> {
+    let why = flow.steps.iter().find_map(|step| match step.kind() {
+        StepKind::Prompt => None,
+        StepKind::Run => run_port::unserved(step),
+        StepKind::Wait => Some(format!(
+            "step {} is a wait step, and a product worker waits on no event",
+            step.id
+        )),
+    })?;
+    Some(format!("{why}: the flow is refused before any step starts"))
 }
 
 // Compiled only under cfg(test) or the `defeat` feature: only `defeat_run_check_for_test` installs it.
