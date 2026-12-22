@@ -1,6 +1,7 @@
 # SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: no crate outside its own tests depends on
-# melt-flow and Platform does not link it. The owner names its consumer and milestone, flags it, or deletes it, in
-# docs/engineering-strategy.md.
+# melt-flow but melt-flow-jobs, and Platform does not link it. The owner names its consumer and milestone, flags it, or
+# deletes it, in docs/engineering-strategy.md. The forge plan (docs/prototypes/forge-prototype-plan.md, section 5, Melt)
+# proposes the forge as its consumer, for command steps. No host runs a flow for the forge yet.
 [package]
 name = "melt-flow"
 description = "The product worker host: runs a versioned flow as one queue task on the shared flow driver, with model calls through melt-inference and the event log in the product's Postgres."

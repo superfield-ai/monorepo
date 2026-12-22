@@ -54,6 +54,8 @@ Owner decision, 2026-10-14: neither users nor agents run `git`. Every operation 
 - The repository on disk stays a standard `.git` directory. Reinstalling git loses nothing.
 - A harness that still has `git` on its PATH is a configuration error, not a Sharp failure. The appliance enforces absence. A standalone user chooses it.
 
+Changed for the hosted forge. Owner decision, 2026-12-22: agents push with plain Git (`docs/engineering-strategy.md` section 5, "The hosted forge"). There an agent runs `git push` to the Superfield remote, and Sharp reads the pushed commits on the server (`forge::write_set`, `forge::compose_candidate`). The server refuses a push to Sharp's own refs, so a pushed branch reaches trunk only through Sharp's gate and a landing. Everywhere else this section stands.
+
 **Minimal by design.** Owner decision, 2026-10-14: Sharp exposes only the operations trunk-based development needs, so an agent cannot perform surgery that breaks it. The verb set of §10 is the whole surface. Sharp has no verb for, and refuses through the library:
 
 - rebase, cherry-pick, amend, squash, filter, or any other rewrite of an existing commit;

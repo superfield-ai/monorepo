@@ -58,8 +58,9 @@
 //!
 //! `build_store.jobs` is optional too. With it Platform builds each new commit of trunk once, in one FastEnv job, and
 //! copies what it compiled into the store (`trunk_build.rs`). Without it no job starts. The runtime serves one
-//! organization per host, so only one project may then have `fills_build_store`. `profile` is `native-worker` and `env`
-//! is empty when the file does not say.
+//! organization per host, and the image must hold the folders `/work/source`, `/work/target` and `/cache/rustc-store`
+//! unless the runtime's operator set `ci.make_mount_points`. Only one project may then have `fills_build_store`.
+//! `profile` is `native-worker` and `env` is empty when the file does not say.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

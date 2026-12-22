@@ -60,6 +60,11 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   shadow log (`flowd-reuse-receipt`). Every check still runs. flowd has two new
   calls for them, `ListWorkflows` and `ReadReusePredictions`. Without the flag
   each call is refused by name. Untested.
+- `forgectl-hosted-plan --remote <name>` reads pushed branches from a Git remote
+  of its checkout before it queues or composes them, and pushes each
+  candidate's branch there (`ctl-hosted-plan-adapter`). It never fetches over
+  trunk and never pushes it. Without the flag it touches no remote, as before.
+  Untested.
 - `forgectl queue-split --sharp <program>` splits a candidate that Sharp
   composed (`ctl-failed-batch-split-wired`). A split with another composer than
   the candidate's is refused by name. The default stays plain git. Untested.
