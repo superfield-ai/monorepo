@@ -162,7 +162,7 @@ cargo check --offline -p superfield-platform --features defeat-hooks --bins
 python3 scripts/check-product-deps.py
 ```
 
-Both compiles finished with exit code 0 and no warning. The boundary reader exits 1 with one line: `ctl/crates/hosted-plan` links `forgectl`, which it takes for product `core`. By reading, the link stays inside ctl. `product_of` names a product's own root directory `core`, because its path has one part. The script was left as it is.
+Both compiles finished with exit code 0 and no warning. The boundary reader exits 1 with one line: `ctl/crates/hosted-plan` links `forgectl`, which it takes for product `core`. By reading, the link stays inside ctl. `product_of` names a product's own root directory `core`, because its path has one part. The script was left as it is then. It is fixed since: a package at the root of a product's folder belongs to that product, the repository root stays `core`, and the reader exits 0.
 
 After the review of the joined code was acted on, these ran on the final code:
 
