@@ -97,6 +97,7 @@ fn commit(repo: &Repo, oid: &str) -> Result<gitlib::Commit, ForgeError> {
 //           trust is its own refs, so a push must not write them: `prepare_plain_push` has git refuse it, and
 //           `require_plain_push_merge` checks that before a consumer merges. The operation log names only what
 //           Sharp moved. `ops::undo_landing` takes back one landing, and refuses once a push moved the ref.
+//           Platform readies its repositories, and the verb `compose-candidate` readies the checkout it runs in.
 // Status: implemented, compile only, untested.
 /// The refs Sharp alone writes. It trusts what it finds there: a note can say that a tree passed the gate.
 pub const SHARP_REFS: [&str; 2] = ["refs/sharp", "refs/notes/sharp"];
@@ -109,7 +110,7 @@ pub fn is_sharp_ref(name: &str) -> bool {
     })
 }
 
-/// Ready a bare repository for plain pushes: git refuses every push to [`SHARP_REFS`] from now on. Call it when
+/// Ready a repository for plain pushes: git refuses every push to [`SHARP_REFS`] from now on. Call it when
 /// the repository is made, before the server takes its first push. A repository that already holds such a ref and
 /// never had the guard is refused, because nobody can say who wrote the ref.
 pub fn prepare_plain_push(repo: &Path) -> Result<(), ForgeError> {
@@ -129,7 +130,7 @@ pub fn prepare_plain_push(repo: &Path) -> Result<(), ForgeError> {
     Ok(())
 }
 
-/// Whether the merge verbs may run on this bare repository, whose branches plain pushes move.
+/// Whether the merge verbs may run on this repository, whose branches plain pushes move.
 pub fn require_plain_push_merge(repo: &Path) -> Result<(), ForgeError> {
     if gitlib::push_refuses(&open_repo(repo)?, &SHARP_REFS)? {
         return Ok(());
@@ -238,7 +239,7 @@ pub struct CandidateMember {
 /// What the queue asks for: trunk at one commit, and the members to stack on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRequest {
-    /// The bare repository on the consumer's disk.
+    /// The repository on the consumer's disk: a bare one, or the Git directory of a checkout.
     pub repo: PathBuf,
     pub trunk_ref: String,
     pub trunk_oid: String,

@@ -246,6 +246,11 @@ impl Repo {
         self.inner.git_dir()
     }
 
+    /// The configuration file every worktree of the repository shares. Git reads `receive.*` from it.
+    fn config_path(&self) -> PathBuf {
+        self.inner.common_dir().join("config")
+    }
+
     /// The runtime-state directory `<git-dir>/sharp` (§4).
     pub fn sharp_dir(&self) -> PathBuf {
         self.inner.git_dir().join("sharp")
@@ -1934,7 +1939,7 @@ fn write_remote_config(repo: &Repo, name: &str, url: &str) -> Result<(), SharpEr
 /// Whether git refuses a push to every one of `prefixes` here, by `receive.hideRefs` in the repository's own
 /// configuration. A value that shows a ref again (`!`) makes the answer no, whatever it names.
 pub fn push_refuses(repo: &Repo, prefixes: &[&str]) -> Result<bool, SharpError> {
-    let path = repo.git_dir().join("config");
+    let path = repo.config_path();
     let cfg =
         gix::config::File::from_path_no_includes(path, gix::config::Source::Local).map_err(g)?;
     let values = |key: &str| cfg.raw_values(key).unwrap_or_default();
@@ -1949,7 +1954,7 @@ pub fn push_refuses(repo: &Repo, prefixes: &[&str]) -> Result<bool, SharpError> 
 /// Make git refuse a push to every one of `prefixes`. The file is replaced in one rename, so a concurrent `git`
 /// reads the old configuration or the new one.
 pub fn refuse_push(repo: &Repo, prefixes: &[&str]) -> Result<(), SharpError> {
-    let path = repo.git_dir().join("config");
+    let path = repo.config_path();
     let mut cfg =
         gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)
             .map_err(g)?;
@@ -1962,9 +1967,7 @@ pub fn refuse_push(repo: &Repo, prefixes: &[&str]) -> Result<(), SharpError> {
             section.push("hideRefs", Some(BStr::new(p))).map_err(g)?;
         }
     }
-    let tmp = repo
-        .git_dir()
-        .join(format!("config.sharp.{}", uuid::Uuid::new_v4()));
+    let tmp = path.with_file_name(format!("config.sharp.{}", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, cfg.to_bstring())?;
     std::fs::rename(&tmp, &path)?;
     Ok(())

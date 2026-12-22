@@ -3,11 +3,12 @@
 // Plan: ctl-serial-queue-for-hosted-plan and sharp-forge-compose-candidate (forge plan §4.5)
 // Intent: the hosted queue settles by meaning what Git cannot settle by text, and forgectl still owns the queue.
 // Approach: ctl may not link Sharp (`scripts/product-deps.toml`), so the request and the report are JSON over
-//           stdin and stdout. The report is checked like any composer's (`check_report`).
+//           stdin and stdout. The report is checked like any composer's (`check_report`). Sharp has Git refuse pushes
+//           to its own refs in this checkout before it composes. A checkout that already holds such a ref is refused.
 // Status: implemented, compile only, untested. `forgectl-hosted-plan --sharp <program>` turns it on, and
 //         `forgectl queue-split --sharp <program>` splits what it composed. Without the flag the composer is plain
-//         Git. The caller waits for Sharp's gate, which has a time
-//         limit of its own.
+//         Git. The caller waits for Sharp's gate, which has a time limit of its own. The gate runs only in the sandbox
+//         that `SHARP_CHECK_SANDBOX` names in this program's environment, and Sharp refuses without one.
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

@@ -9,7 +9,8 @@
 //! needs every `forgectl` on the plan to be new enough. The queue calls are refused until it was given once.
 //!
 //! `--sharp` names the `sharp` program that merges the tickets of a candidate. Without it plain Git merges them, and
-//! every text conflict is a question.
+//! every text conflict is a question. Its first composition has Git refuse pushes to Sharp's own refs in the checkout.
+//! Its gate runs only in the sandbox launcher that `SHARP_CHECK_SANDBOX` names in this program's environment.
 //!
 //! `--remote` names a Git remote of the checkout: the hosted service's, where agents push. The queue then reads their
 //! branches from it and pushes each candidate's branch to it. The remote's credential is the checkout's own. Without it

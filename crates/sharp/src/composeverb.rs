@@ -6,7 +6,10 @@
 // Approach: the request comes on stdin. Its answers are the queue's own record, by term. Sharp needs the three
 //           sides of a term to keep an answer, and only a composition gives them, so the verb composes, keeps the
 //           answers that fit an open term, and composes again. It moves no branch.
-// Status: implemented, compile only, untested. `forgectl-hosted-plan --sharp` is its one caller.
+//           The queue's checkout is no server, and nothing readied it for plain pushes. So the verb closes pushes to
+//           Sharp's own refs there first, once: a checkout that already holds such a ref is refused by name.
+// Status: implemented, compile only, untested. Its callers are `forgectl-hosted-plan --sharp` and
+//         `forgectl queue-split --sharp`.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
@@ -40,7 +43,7 @@ struct Request {
 pub fn command() -> Command {
     Command::new("compose-candidate").about(
         "One commit of trunk plus several branches, for a merge queue: a JSON request on stdin, a report on \
-         stdout. It moves no branch",
+         stdout. It moves no branch. It has git refuse pushes to sharp's own refs in this repository",
     )
 }
 
@@ -57,6 +60,7 @@ pub fn run(_: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         trunk_oid: asked.trunk_oid,
         members: asked.members,
     };
+    forge::prepare_plain_push(&request.repo).map_err(named)?;
     let runner = SandboxedCheck::from_env();
     let mut kept = BTreeSet::new();
     loop {
