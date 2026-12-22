@@ -116,44 +116,15 @@ impl AttemptStepRuntime for ConfinedStepRunner {
         label: &str,
         max_output_bytes: u64,
     ) -> Result<StepRun, String> {
-        let request = forge_core::bound::wire::RunStepRequest {
-            protocol: 1,
-            kind: "run_step".to_string(),
-            step_id: "manifest-step".to_string(),
-            capabilities: Vec::new(),
-            secrets: Vec::new(),
-            sandbox: Some(sandbox.clone()),
-            commands: vec![command.to_string()],
-            workdir: workspace.display().to_string(),
-            env: env.to_vec(),
-            cache: Vec::new(),
-            cache_root: None,
-            run_id: label.to_string(),
-            project: String::new(),
-            sha: String::new(),
-            workflow_hash: String::new(),
-            workflow_source: String::new(),
-            group: String::new(),
-            dry_run: false,
-            session_token: None,
-            // A manifest step is flowd's own work, not a client's run: there
-            // is no caller trace to join.
-            traceparent: None,
-        };
-        let result = crate::spawn::run_attempt_commands(
-            &request,
-            sandbox,
+        confined_run(
+            command,
             workspace,
+            sandbox,
+            env,
             label,
             max_output_bytes,
-        )?;
-        Ok(StepRun {
-            exit_code: result.exit_code,
-            stdout: result.stdout,
-            stderr: result.stderr,
-            failed_command: result.failed_command,
-            output_exhausted: result.output_exhausted,
-        })
+            None,
+        )
     }
 
     /// Probed once per process: `docker info` does not change under a
@@ -164,6 +135,57 @@ impl AttemptStepRuntime for ConfinedStepRunner {
             .get_or_init(RuntimeCapabilities::probe_docker)
             .clone()
     }
+}
+
+/// Run one attempt command in its container. `approve` sees the final argv first.
+pub(crate) fn confined_run(
+    command: &str,
+    workspace: &Path,
+    sandbox: &SandboxConfig,
+    env: &[(String, String)],
+    label: &str,
+    max_output_bytes: u64,
+    approve: Option<crate::spawn::ApproveArgv<'_>>,
+) -> Result<StepRun, String> {
+    let request = forge_core::bound::wire::RunStepRequest {
+        protocol: 1,
+        kind: "run_step".to_string(),
+        step_id: "manifest-step".to_string(),
+        capabilities: Vec::new(),
+        secrets: Vec::new(),
+        sandbox: Some(sandbox.clone()),
+        commands: vec![command.to_string()],
+        workdir: workspace.display().to_string(),
+        env: env.to_vec(),
+        cache: Vec::new(),
+        cache_root: None,
+        run_id: label.to_string(),
+        project: String::new(),
+        sha: String::new(),
+        workflow_hash: String::new(),
+        workflow_source: String::new(),
+        group: String::new(),
+        dry_run: false,
+        session_token: None,
+        // A manifest step is flowd's own work, not a client's run: there
+        // is no caller trace to join.
+        traceparent: None,
+    };
+    let result = crate::spawn::run_attempt_commands(
+        &request,
+        sandbox,
+        workspace,
+        label,
+        max_output_bytes,
+        approve,
+    )?;
+    Ok(StepRun {
+        exit_code: result.exit_code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        failed_command: result.failed_command,
+        output_exhausted: result.output_exhausted,
+    })
 }
 
 /// In-memory engine state rebuilt from the durable store at startup.
@@ -225,6 +247,8 @@ pub struct AttemptEngine {
     pub(crate) workflow_secret_grants: Vec<crate::workflow_versions::WorkflowSecretGrant>,
     /// The operator's `check_reuse` entries (`crate::check_reuse`).
     pub(crate) reuse_grants: Vec<crate::check_reuse::ReuseGrant>,
+    /// Set only by the closed-account profile (`crate::closed_account`).
+    pub(crate) protection: Option<Arc<crate::closed_account::ProtectionGuard>>,
     /// The projects whose `mode: enforce` was admitted at load (`crate::reuse_enforce`). Empty today.
     pub(crate) reuse_enforced: Vec<crate::reuse_enforce::EnforcedProject>,
     /// The commit this daemon was built from, an input of every reuse fingerprint.
@@ -279,6 +303,7 @@ impl AttemptEngine {
             registration_grants: Vec::new(),
             workflow_secret_grants: Vec::new(),
             reuse_grants: Vec::new(),
+            protection: None,
             reuse_enforced: Vec::new(),
             build_stamp: forge_core::GIT_COMMIT.to_string(),
             versions,
@@ -367,6 +392,17 @@ impl AttemptEngine {
     /// (`protected-install-profile`); every attempt record carries it.
     pub fn with_install_profile(mut self, profile: forge_flowd_protocol::InstallProfile) -> Self {
         self.install_profile = profile;
+        self
+    }
+
+    /// Run every attempt under the closed-account profile: its own step runner, and a verdict before each signature.
+    pub fn with_protection(mut self, guard: Arc<crate::closed_account::ProtectionGuard>) -> Self {
+        self.step_runner = Arc::new(crate::closed_account::ClosedStepRunner::new(
+            Arc::clone(&guard),
+            self.run_root.clone(),
+            self.repos_root.clone(),
+        ));
+        self.protection = Some(guard);
         self
     }
 
@@ -767,6 +803,15 @@ impl AttemptEngine {
             .join("attempts")
             .join(execution_id.to_string());
         let clone = self.clone_path(project_id);
+        // Git run inside the workspace would obey what a step wrote there.
+        if self.protection.is_some() {
+            if workspace.exists() {
+                std::fs::remove_dir_all(&workspace)
+                    .map_err(|e| format!("failed to remove workspace directory: {e}"))?;
+            }
+            forge_git::git_worktree_prune_in(clone.to_str().unwrap_or_default());
+            return Ok(());
+        }
         if workspace.join(".git").exists() {
             let res = forge_git::git_worktree_remove_in(
                 clone.to_str().unwrap_or_default(),
@@ -1811,6 +1856,10 @@ impl AttemptEngine {
     ) -> Result<BeginExecutionOutcome, ProtocolError> {
         let now = (self.clock)();
         let spec = &intent.spec;
+        if self.protection.is_some() {
+            crate::closed_account::refuse_job(project, profile.uid, profile.gid)
+                .map_err(ProtocolError::PolicyDenied)?;
+        }
 
         // A developer mutable-workspace run is labeled non-gating: it may
         // never satisfy a protected gate. Its source object is not
@@ -1953,6 +2002,13 @@ impl AttemptEngine {
             // is created (`runtime-name-reconcile`).
             runtime_name: Some(crate::runtime_identity::runtime_name_here(execution_id)),
         };
+        if let Some(guard) = &self.protection {
+            let own_workspace = intent.workspace.is_none();
+            guard.began(
+                execution_id,
+                crate::closed_account::weak_boundary(project, own_workspace),
+            );
+        }
         // The attempt's first event, before the record: the reducer issues the
         // first step. A record with no log is stopped at reconcile.
         self.start_gate_log(&record)?;

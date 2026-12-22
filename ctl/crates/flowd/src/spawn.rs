@@ -121,9 +121,22 @@ pub fn run_attempt_commands(
     workdir: &Path,
     label: &str,
     max_output_bytes: u64,
+    approve: Option<ApproveArgv<'_>>,
 ) -> Result<SpawnResult, String> {
-    run_mounted(request, sandbox, workdir, label, max_output_bytes, &[], &[])
+    run_mounted(
+        request,
+        sandbox,
+        workdir,
+        label,
+        max_output_bytes,
+        &[],
+        &[],
+        approve,
+    )
 }
+
+/// A last look at the exact `docker` argv before it runs. An error starts nothing.
+pub type ApproveArgv<'a> = &'a dyn Fn(&[String]) -> Result<(), String>;
 
 /// [`run_step_commands`], with `connect_networks` joined to each command's
 /// container after `docker create` and before `docker start`
@@ -151,9 +164,11 @@ pub fn run_step_commands_connected(
         max_output_bytes,
         connect_networks,
         &git_mounts,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_mounted(
     request: &RunStepRequest,
     sandbox: &forge_core::SandboxConfig,
@@ -162,6 +177,7 @@ fn run_mounted(
     max_output_bytes: u64,
     connect_networks: &[String],
     git_mounts: &[String],
+    approve: Option<ApproveArgv<'_>>,
 ) -> Result<SpawnResult, String> {
     forge_sandbox::check_connectable(&forge_sandbox::effective_network(sandbox), connect_networks)?;
     let started = std::time::Instant::now();
@@ -229,6 +245,9 @@ fn run_mounted(
             &["-c".to_string(), command.clone()],
             forge_sandbox::backend::backend_available,
         )?;
+        if let Some(approve) = approve {
+            approve(&argv)?;
+        }
         tier = Some(ran_as.record());
 
         let mut child = if connect_networks.is_empty() {

@@ -400,6 +400,9 @@ impl AttemptEngine {
     fn release(&self, record: &mut AttemptRecord) {
         self.remove_secret_dir(record.execution_id);
         self.release_slot(&record.project_id, record.execution_id);
+        if let Some(guard) = &self.protection {
+            guard.ended(record.execution_id);
+        }
         let op = match record.state() {
             AttemptState::Succeeded => OperationStatus::Succeeded,
             AttemptState::Cancelled => OperationStatus::Cancelled,
@@ -500,6 +503,22 @@ impl AttemptEngine {
             }
         }
         self.advance(record, AttemptState::Succeeded, now)?;
+        // `crate::closed_account`: the last look comes directly before the signature.
+        if let Some(guard) = &self.protection {
+            let verdict = guard.verdict(record.execution_id);
+            record.profile = match verdict {
+                Ok(()) => crate::closed_account::RECEIPT_PROFILE,
+                Err(_) => forge_flowd_protocol::InstallProfile::Developer,
+            };
+            self.append_event(
+                record.execution_id,
+                serde_json::json!({
+                    "protection": crate::closed_account::PROFILE_NAME,
+                    "held": verdict.is_ok(),
+                    "because": verdict.err(),
+                }),
+            );
+        }
         if let Some(rk) = &self.receipt_key {
             if let Ok(receipt) = rk.sign_attempt(record, now, true) {
                 record.receipt = Some(receipt);

@@ -226,6 +226,22 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
         }
     }
 
+    // The closed-account profile runs flowd as the account that owns the store, which has no fixed name.
+    let store_owner = match &config.closed_account {
+        Some(_) => {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&durable_root)
+                .map_err(|e| format!("refusing: {}: {e}", durable_root.display()))?;
+            if !meta.is_dir() || meta.uid() == 0 {
+                return Err(format!(
+                    "refusing: {} must be a directory of the closed account",
+                    durable_root.display()
+                ));
+            }
+            Some((meta.uid(), meta.gid()))
+        }
+        None => invoker.flowd_uid.zip(invoker.flowd_gid),
+    };
     let store = forge_flowd_proto_grpc::DurableStore::create_or_open(
         &durable_root,
         &installation,
@@ -269,7 +285,7 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
     // `--privileged` the files stay owned by the invoking account, which is
     // the account that runs the store in a same-user install.
     if request.privileged {
-        if let (Some(uid), Some(gid)) = (invoker.flowd_uid, invoker.flowd_gid) {
+        if let Some((uid, gid)) = store_owner {
             chown_tree(&durable_root, uid, gid)?;
         }
     }

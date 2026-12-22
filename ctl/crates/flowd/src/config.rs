@@ -266,6 +266,11 @@ pub struct FlowdConfig {
     /// refusal to start instead of a silent downgrade to `developer`.
     #[serde(default)]
     pub profile: Option<forge_flowd_protocol::InstallProfile>,
+    /// `closed_account: {trusted_units: [...]}` declares the closed-account
+    /// profile (`crate::closed_account`, `daemon.md` §9.5). Absent is every
+    /// other profile, unchanged. Present and not proven is a refusal to start.
+    #[serde(default)]
+    pub closed_account: Option<crate::closed_account::ClosedAccountConfig>,
     /// Named execution profiles with enforced limits
     /// (`execution-profiles-limits`, `crate::profile_limits`). The built-in
     /// `ci-small` always exists; a larger repository names a larger profile
@@ -656,7 +661,9 @@ fn apply_unset_root_defaults(
     user_layout_available: bool,
 ) -> Result<(), String> {
     let written: WrittenRoots = serde_saphyr::from_str(text).unwrap_or_default();
-    if config.profile != Some(forge_flowd_protocol::InstallProfile::Protected) {
+    if config.profile != Some(forge_flowd_protocol::InstallProfile::Protected)
+        && config.closed_account.is_none()
+    {
         let all_written = written.socket.is_some()
             && written.cache_root.is_some()
             && written.run_root.is_some()
@@ -704,6 +711,8 @@ pub fn unix_now() -> u64 {
 
 /// Validate flowd configuration against deployment profile and security invariants.
 pub fn validate_flowd_config(config: &FlowdConfig, path: &Path) -> Result<(), String> {
+    crate::closed_account::validate_config(config)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if config.uid_authority == UidAuthority::Retired
         && config.legacy_listener == Some(LegacyListenerMode::LegacyUid)
     {
