@@ -134,7 +134,9 @@ impl Template {
                 errors.push(format!("the template has no field {name:?}"));
             }
             if value.len() > MAX_FIELD_BYTES {
-                errors.push(format!("the field {name:?} is over {MAX_FIELD_BYTES} bytes"));
+                errors.push(format!(
+                    "the field {name:?} is over {MAX_FIELD_BYTES} bytes"
+                ));
             }
         }
         errors

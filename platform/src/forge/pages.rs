@@ -33,7 +33,11 @@ pub const CODE: ReadOnlyPageModel = ReadOnlyPageModel {
         EntityModel {
             name: "Branch",
             read_operation: "code.branches",
-            fields: &[field("name", "branch"), field("head_short_id", "head"), field("head_subject", "subject")],
+            fields: &[
+                field("name", "branch"),
+                field("head_short_id", "head"),
+                field("head_subject", "subject"),
+            ],
         },
         EntityModel {
             name: "Commit",
@@ -42,8 +46,20 @@ pub const CODE: ReadOnlyPageModel = ReadOnlyPageModel {
         },
     ],
     views: &[
-        ViewModel { id: "branches", title: "branches", entity: "Branch", columns: &["name", "head_short_id", "head_subject"], opens: Some("commits") },
-        ViewModel { id: "commits", title: "commits", entity: "Commit", columns: &["short_id", "subject"], opens: None },
+        ViewModel {
+            id: "branches",
+            title: "branches",
+            entity: "Branch",
+            columns: &["name", "head_short_id", "head_subject"],
+            opens: Some("commits"),
+        },
+        ViewModel {
+            id: "commits",
+            title: "commits",
+            entity: "Commit",
+            columns: &["short_id", "subject"],
+            opens: None,
+        },
     ],
 };
 
@@ -55,17 +71,38 @@ pub const CI: ReadOnlyPageModel = ReadOnlyPageModel {
         EntityModel {
             name: "Workflow",
             read_operation: "workflows.list",
-            fields: &[field("name", "workflow"), field("digest", "digest"), field("path", "path")],
+            fields: &[
+                field("name", "workflow"),
+                field("digest", "digest"),
+                field("path", "path"),
+            ],
         },
         EntityModel {
             name: "Run",
             read_operation: "ci.runs",
-            fields: &[field("request_id", "run"), field("commit_short_id", "commit"), field("commit_subject", "subject"), field("view", "result")],
+            fields: &[
+                field("request_id", "run"),
+                field("commit_short_id", "commit"),
+                field("commit_subject", "subject"),
+                field("view", "result"),
+            ],
         },
     ],
     views: &[
-        ViewModel { id: "workflows", title: "workflows", entity: "Workflow", columns: &["name", "digest", "path"], opens: Some("runs") },
-        ViewModel { id: "runs", title: "runs", entity: "Run", columns: &["request_id", "commit_short_id", "commit_subject", "view"], opens: None },
+        ViewModel {
+            id: "workflows",
+            title: "workflows",
+            entity: "Workflow",
+            columns: &["name", "digest", "path"],
+            opens: Some("runs"),
+        },
+        ViewModel {
+            id: "runs",
+            title: "runs",
+            entity: "Run",
+            columns: &["request_id", "commit_short_id", "commit_subject", "view"],
+            opens: None,
+        },
     ],
 };
 
@@ -76,9 +113,20 @@ pub const TICKETS: ReadOnlyPageModel = ReadOnlyPageModel {
     entities: &[EntityModel {
         name: "Ticket",
         read_operation: "tickets.list",
-        fields: &[field("id", "ticket"), field("title", "title"), field("state", "state"), field("branch", "branch")],
+        fields: &[
+            field("id", "ticket"),
+            field("title", "title"),
+            field("state", "state"),
+            field("branch", "branch"),
+        ],
     }],
-    views: &[ViewModel { id: "tickets", title: "tickets", entity: "Ticket", columns: &["state", "id", "title", "branch"], opens: None }],
+    views: &[ViewModel {
+        id: "tickets",
+        title: "tickets",
+        entity: "Ticket",
+        columns: &["state", "id", "title", "branch"],
+        opens: None,
+    }],
 };
 
 /// QUEUE: the line, the open questions, and the compile store. The plan's mock also counts reused checks. No
@@ -90,23 +138,53 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
         EntityModel {
             name: "QueueEntry",
             read_operation: "queue.read",
-            fields: &[field("ticket", "ticket"), field("branch", "branch"), field("head_short_id", "head")],
+            fields: &[
+                field("ticket", "ticket"),
+                field("branch", "branch"),
+                field("head_short_id", "head"),
+            ],
         },
         EntityModel {
             name: "Question",
             read_operation: "queue.question",
-            fields: &[field("ticket", "ticket"), field("path", "path"), field("term", "question")],
+            fields: &[
+                field("ticket", "ticket"),
+                field("path", "path"),
+                field("term", "question"),
+            ],
         },
         EntityModel {
             name: "CacheStats",
             read_operation: "cache.stats",
-            fields: &[field("bytes", "store bytes"), field("hits", "hits"), field("misses", "misses")],
+            fields: &[
+                field("bytes", "store bytes"),
+                field("hits", "hits"),
+                field("misses", "misses"),
+            ],
         },
     ],
     views: &[
-        ViewModel { id: "waiting", title: "waiting", entity: "QueueEntry", columns: &["ticket", "branch", "head_short_id"], opens: Some("questions") },
-        ViewModel { id: "questions", title: "needs an answer", entity: "Question", columns: &["ticket", "path", "term"], opens: None },
-        ViewModel { id: "cache", title: "cache", entity: "CacheStats", columns: &["bytes", "hits", "misses"], opens: None },
+        ViewModel {
+            id: "waiting",
+            title: "waiting",
+            entity: "QueueEntry",
+            columns: &["ticket", "branch", "head_short_id"],
+            opens: Some("questions"),
+        },
+        ViewModel {
+            id: "questions",
+            title: "needs an answer",
+            entity: "Question",
+            columns: &["ticket", "path", "term"],
+            opens: None,
+        },
+        ViewModel {
+            id: "cache",
+            title: "cache",
+            entity: "CacheStats",
+            columns: &["bytes", "hits", "misses"],
+            opens: None,
+        },
     ],
 };
 
@@ -129,7 +207,10 @@ pub struct PageRows {
     pub store: Option<Answer<StoreStats>>,
 }
 
-fn rows<T>(answer: &Option<Answer<Vec<T>>>, row: impl Fn(&T) -> Vec<String>) -> Option<ViewContent> {
+fn rows<T>(
+    answer: &Option<Answer<Vec<T>>>,
+    row: impl Fn(&T) -> Vec<String>,
+) -> Option<ViewContent> {
     Some(match answer.as_ref()? {
         Ok(items) => ViewContent::Rows(items.iter().map(row).collect()),
         Err(e) => ViewContent::Unavailable(e.to_string()),
@@ -145,11 +226,21 @@ impl PageRows {
     fn content(&self, view: &str) -> Option<ViewContent> {
         match view {
             "branches" => rows(&self.branches, |b| {
-                vec![b.name.clone(), b.head.short_id.clone(), b.head.subject.clone()]
+                vec![
+                    b.name.clone(),
+                    b.head.short_id.clone(),
+                    b.head.subject.clone(),
+                ]
             }),
-            "commits" => rows(&self.commits, |c| vec![c.short_id.clone(), c.subject.clone()]),
+            "commits" => rows(&self.commits, |c| {
+                vec![c.short_id.clone(), c.subject.clone()]
+            }),
             "workflows" => rows(&self.workflows, |w| {
-                vec![w.name.clone(), w.digest.as_str().to_string(), w.path.clone()]
+                vec![
+                    w.name.clone(),
+                    w.digest.as_str().to_string(),
+                    w.path.clone(),
+                ]
             }),
             "runs" => rows(&self.runs, |r| {
                 vec![
@@ -182,7 +273,11 @@ impl PageRows {
                 vec![q.ticket.clone(), q.path.clone(), short(&q.term)]
             }),
             "cache" => rows(&self.store.clone().map(|a| a.map(|s| vec![s])), |s| {
-                vec![s.bytes.to_string(), s.hits.to_string(), s.misses.to_string()]
+                vec![
+                    s.bytes.to_string(),
+                    s.hits.to_string(),
+                    s.misses.to_string(),
+                ]
             }),
             _ => None,
         }
@@ -206,7 +301,11 @@ pub fn text(page: &ReadOnlyPageModel, data: &PageRows) -> Result<String, ForgeEr
 pub fn model_errors() -> Vec<String> {
     let mut errors = Vec::new();
     for page in PAGES {
-        errors.extend(page.shape_errors().into_iter().map(|e| format!("{}: {e}", page.id)));
+        errors.extend(
+            page.shape_errors()
+                .into_iter()
+                .map(|e| format!("{}: {e}", page.id)),
+        );
         for entity in page.entities {
             match api::operation(entity.read_operation) {
                 None => errors.push(format!(

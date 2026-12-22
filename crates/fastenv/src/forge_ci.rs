@@ -15,7 +15,9 @@ use crate::backend::VolumeMount;
 pub enum ForgeCiUnsupported {
     #[error("native fastenv CI is not at parity with docker, and no grant-tier run proves it")]
     CiParityNotProven,
-    #[error("no run proves a reflink between two volumes in one job, so a restore may be a full copy")]
+    #[error(
+        "no run proves a reflink between two volumes in one job, so a restore may be a full copy"
+    )]
     ReflinkNotProven,
     #[error("build cache mounts refused: {0}")]
     MountShape(&'static str),
@@ -73,7 +75,9 @@ pub fn build_cache_mounts(
         ));
     }
     if !store_path.starts_with('/') || !build_path.starts_with('/') {
-        return Err(ForgeCiUnsupported::MountShape("a mount path is not absolute"));
+        return Err(ForgeCiUnsupported::MountShape(
+            "a mount path is not absolute",
+        ));
     }
     if store_path == build_path
         || store_path.starts_with(&format!("{build_path}/"))

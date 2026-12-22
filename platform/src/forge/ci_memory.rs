@@ -85,10 +85,12 @@ pub fn forecast(check: &Check, range: &ChangeRange) -> Result<Forecast, ForgeErr
         let equal = match (&source.kind, &source.old, &source.new) {
             // Only a compiled test ignores spacing and comments. A formatter, a linter or a guard that reads
             // the source text does not, so any other command compares bytes.
-            (ChangedKind::Modified, Some(old), Some(new)) if check.kind == CheckKind::RustTests => matches!(
-                sharp_forge::equal_by_meaning(SourceLanguage::of(&source.path), old, new),
-                Ok(Equivalence::Equal)
-            ),
+            (ChangedKind::Modified, Some(old), Some(new)) if check.kind == CheckKind::RustTests => {
+                matches!(
+                    sharp_forge::equal_by_meaning(SourceLanguage::of(&source.path), old, new),
+                    Ok(Equivalence::Equal)
+                )
+            }
             _ => false,
         };
         if equal {
@@ -112,13 +114,16 @@ pub fn forecast(check: &Check, range: &ChangeRange) -> Result<Forecast, ForgeErr
                 base_oid: range.base_oid.clone(),
                 head_oid: range.head_oid.clone(),
             };
-            out.may_reach.push(match sharp_forge::select_from_commit(&request) {
-                Ok(_) => "a selection was made, and nothing here reads it yet".to_string(),
-                Err(e) => e.to_string(),
-            });
+            out.may_reach
+                .push(match sharp_forge::select_from_commit(&request) {
+                    Ok(_) => "a selection was made, and nothing here reads it yet".to_string(),
+                    Err(e) => e.to_string(),
+                });
         }
         CheckKind::Command => match &check.last_incarnation {
-            None => out.may_reach.push("the check has no earlier run".to_string()),
+            None => out
+                .may_reach
+                .push("the check has no earlier run".to_string()),
             Some(incarnation) => {
                 match melt_runtime::forge_jobs::complete_step_reads(incarnation, &check.step_id) {
                     Ok(reads) => {

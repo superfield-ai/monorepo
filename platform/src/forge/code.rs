@@ -134,7 +134,11 @@ fn ref_oid(dir: &Path, name: &str) -> Result<String, ForgeError> {
 }
 
 impl GitCodeReader {
-    fn branch(&self, repo: &RepoRef, branch: &str) -> Result<(std::path::PathBuf, String), ForgeError> {
+    fn branch(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Result<(std::path::PathBuf, String), ForgeError> {
         if branch.is_empty()
             || branch.len() > MAX_BRANCH_LEN
             || branch.starts_with('-')
@@ -233,11 +237,7 @@ pub const TRUNK_MOVES_ONLY_BY_QUEUE: &str = "trunk_moves_only_by_queue_landing";
 
 /// Decide one update of `ref_name` in a repository whose default branch is `trunk_ref`. `Err` names the refusal.
 /// Any other ref passes here and stays under the existing protected ref rules.
-pub fn trunk_rule(
-    trunk_ref: &str,
-    ref_name: &str,
-    mover: &RefMover,
-) -> Result<(), &'static str> {
+pub fn trunk_rule(trunk_ref: &str, ref_name: &str, mover: &RefMover) -> Result<(), &'static str> {
     match mover {
         RefMover::QueueLanding { green } => match *green {},
         RefMover::Push if ref_name == trunk_ref => Err(TRUNK_MOVES_ONLY_BY_QUEUE),

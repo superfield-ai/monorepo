@@ -21,7 +21,9 @@ use super::{Component, ForgeError, ProjectRef, RepoRef, Unsupported};
 /// Who filed a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunCaller {
-    Agent { agent_id: Uuid },
+    Agent {
+        agent_id: Uuid,
+    },
     /// `system:forge-queue`, for a ticket one agent entered.
     Queue(QueueFiling),
 }
@@ -68,11 +70,15 @@ pub struct RunRef {
 pub enum RunView {
     Queued,
     Running,
-    Failed { summary: String },
+    Failed {
+        summary: String,
+    },
     Canceled,
     Unknown,
     /// The request succeeded and a protected receipt is stored for it. The digest is the receipt's.
-    GreenByReceipt { receipt_digest: String },
+    GreenByReceipt {
+        receipt_digest: String,
+    },
 }
 
 impl RunView {
@@ -124,7 +130,8 @@ pub trait CiRuns {
     fn file(&self, request: &RunRequest) -> Result<RunRef, ForgeError>;
     fn list(&self, project: &ProjectRef) -> Result<Vec<RunRow>, ForgeError>;
     /// The proof that `run` is green for exactly `commit_oid`. Any doubt is a refusal.
-    fn protected_green(&self, run: &RunRef, commit_oid: &str) -> Result<ProtectedGreen, ForgeError>;
+    fn protected_green(&self, run: &RunRef, commit_oid: &str)
+        -> Result<ProtectedGreen, ForgeError>;
 }
 
 /// The refusal of a run filed or listed through this library.

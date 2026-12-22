@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use super::build_cache::{self, BuildStore, StoreStats};
-use super::ci::{self, CiRuns, ManifestDigest, ProtectedGreen, RunCaller, RunRef, RunRequest, RunRow};
+use super::ci::{
+    self, CiRuns, ManifestDigest, ProtectedGreen, RunCaller, RunRef, RunRequest, RunRow,
+};
 use super::ci_memory::{self, ChangeRange, Check, CheckPlan};
 use super::code::{self, CodeReader, GitCodeReader, RefMover, Trunk};
 use super::members::{self, BrowserRole, Command, Member};
@@ -37,7 +39,11 @@ pub struct Unbuilt;
 pub static UNBUILT: Unbuilt = Unbuilt;
 
 impl WorkflowRegistry for Unbuilt {
-    fn register(&self, _: &Command, _: &RegisteredWorkflow) -> Result<RegisteredWorkflow, ForgeError> {
+    fn register(
+        &self,
+        _: &Command,
+        _: &RegisteredWorkflow,
+    ) -> Result<RegisteredWorkflow, ForgeError> {
         Err(workflows::unbuilt())
     }
     fn list(&self, _: &ProjectRef) -> Result<Vec<RegisteredWorkflow>, ForgeError> {
@@ -49,7 +55,12 @@ impl WorkflowRegistry for Unbuilt {
 }
 
 impl CiRuns for Unbuilt {
-    fn manifest_digest(&self, _: &RepoRef, _: &str, _: &WorkflowDigest) -> Result<ManifestDigest, ForgeError> {
+    fn manifest_digest(
+        &self,
+        _: &RepoRef,
+        _: &str,
+        _: &WorkflowDigest,
+    ) -> Result<ManifestDigest, ForgeError> {
         Err(ci::no_manifest())
     }
     fn file(&self, request: &RunRequest) -> Result<RunRef, ForgeError> {
@@ -189,7 +200,10 @@ pub enum Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The seam did real work. `on_assumption` is true when an input of that work was assumed.
-    Work { what: String, on_assumption: bool },
+    Work {
+        what: String,
+        on_assumption: bool,
+    },
     Refused(ForgeError),
     /// A reviewer's value stands where a refused answer would. It is not an outcome of the step.
     Assumed(String),
@@ -229,7 +243,14 @@ impl FlowTrace {
     }
 
     fn work(&mut self, step: Step, seam: &'static str, on_assumption: bool, what: String) {
-        self.put(step, seam, Outcome::Work { what, on_assumption });
+        self.put(
+            step,
+            seam,
+            Outcome::Work {
+                what,
+                on_assumption,
+            },
+        );
     }
 
     /// Record a seam's answer. A refusal answers `None`.
@@ -333,12 +354,20 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
     //    only reads what was pushed.
     let branches = seams.code.branches(&input.repo, code::MAX_ROWS);
     let commits = seams.code.commits(&input.repo, &input.branch, 20);
-    t.ask(Step::Push, "code::CodeReader::branches", false, branches.clone(), |b| {
-        format!("{} branches listed", b.len())
-    });
-    t.ask(Step::Push, "code::CodeReader::commits", false, commits.clone(), |c| {
-        format!("{} commits of {} listed", c.len(), input.branch)
-    });
+    t.ask(
+        Step::Push,
+        "code::CodeReader::branches",
+        false,
+        branches.clone(),
+        |b| format!("{} branches listed", b.len()),
+    );
+    t.ask(
+        Step::Push,
+        "code::CodeReader::commits",
+        false,
+        commits.clone(),
+        |c| format!("{} commits of {} listed", c.len(), input.branch),
+    );
     rows.branches = Some(branches);
     rows.commits = Some(commits);
     let head = t.ask(
@@ -348,11 +377,17 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
         seams.code.head_oid(&input.repo, &input.branch),
         |oid| format!("{} is at {oid}", input.branch),
     );
-    let head = t.or_assume(Step::Push, "code::CodeReader::head_oid", head, false, || {
-        let oid = input.assumptions.head_oid.clone();
-        let what = format!("{} is at {oid}", input.branch);
-        (oid, what)
-    });
+    let head = t.or_assume(
+        Step::Push,
+        "code::CodeReader::head_oid",
+        head,
+        false,
+        || {
+            let oid = input.assumptions.head_oid.clone();
+            let what = format!("{} is at {oid}", input.branch);
+            (oid, what)
+        },
+    );
     let trunk = t.ask(
         Step::Push,
         "code::CodeReader::trunk",
@@ -391,21 +426,31 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
             },
         )
     });
-    let ticket = t.ask(Step::OpenTicket, "tickets::PlanStore::open", false, opened, |ticket| {
-        format!("ticket {} is {}", ticket.id, ticket.state.as_str())
-    });
-    let ticket = t.or_assume(Step::OpenTicket, "tickets::PlanStore::open", ticket, false, || {
-        let problem = input.fields.get("problem").map_or("", String::as_str);
-        let ticket = Ticket {
-            id: input.ticket_id.clone(),
-            branch: input.branch.clone(),
-            title: problem.lines().next().unwrap_or("").to_string(),
-            state: TicketState::Proposed,
-            revision: String::new(),
-        };
-        let what = format!("ticket {} is open", ticket.id);
-        (ticket, what)
-    });
+    let ticket = t.ask(
+        Step::OpenTicket,
+        "tickets::PlanStore::open",
+        false,
+        opened,
+        |ticket| format!("ticket {} is {}", ticket.id, ticket.state.as_str()),
+    );
+    let ticket = t.or_assume(
+        Step::OpenTicket,
+        "tickets::PlanStore::open",
+        ticket,
+        false,
+        || {
+            let problem = input.fields.get("problem").map_or("", String::as_str);
+            let ticket = Ticket {
+                id: input.ticket_id.clone(),
+                branch: input.branch.clone(),
+                title: problem.lines().next().unwrap_or("").to_string(),
+                state: TicketState::Proposed,
+                revision: String::new(),
+            };
+            let what = format!("ticket {} is open", ticket.id);
+            (ticket, what)
+        },
+    );
 
     // 3. Platform computes the write set, and warns when another open ticket writes the same paths.
     let ends_assumed = head.assumed || trunk.assumed;
@@ -442,7 +487,11 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                 match set {
                     Ok(set) => their_sets.push((other.id.clone(), set)),
                     // A set that could not be computed is not an empty one.
-                    Err(e) => t.put(Step::WriteSet, "queue::MergeEngine::write_set", Outcome::Refused(e)),
+                    Err(e) => t.put(
+                        Step::WriteSet,
+                        "queue::MergeEngine::write_set",
+                        Outcome::Refused(e),
+                    ),
                 }
             }
             let warnings = tickets::overlaps(mine, &their_sets);
@@ -492,11 +541,21 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
             caller,
         })
     };
-    let agent_run = command("run")
-        .and_then(|by| run_of(&head.value, RunCaller::Agent { agent_id: by.agent_id() }));
-    t.ask(Step::FileRun, "ci::CiRuns::file", head.assumed, agent_run, |run| {
-        format!("run {} filed", run.request_id)
+    let agent_run = command("run").and_then(|by| {
+        run_of(
+            &head.value,
+            RunCaller::Agent {
+                agent_id: by.agent_id(),
+            },
+        )
     });
+    t.ask(
+        Step::FileRun,
+        "ci::CiRuns::file",
+        head.assumed,
+        agent_run,
+        |run| format!("run {} filed", run.request_id),
+    );
     rows.runs = Some(seams.runs.list(&input.project));
 
     // 5. The agent asks the queue to take the ticket.
@@ -517,21 +576,31 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
     // 6. The queue tests trunk, plus the tickets ahead, plus this ticket. Sharp merges.
     let line = seams.queue.line(&input.project);
     rows.line = Some(line.clone());
-    let line = t.ask(Step::Candidate, "queue::MergeQueue::line", false, line, |line| {
-        format!("{} tickets in line", line.len())
-    });
-    let line = t.or_assume(Step::Candidate, "queue::MergeQueue::line", line, ends_assumed, || {
-        let Member::Agent { agent_id, .. } = input.member else {
-            return (Vec::new(), "the line is empty".to_string());
-        };
-        let entry = QueueEntry {
-            ticket: ticket.value.id.clone(),
-            branch: input.branch.clone(),
-            head_oid: head.value.clone(),
-            entered_by: Some(agent_id),
-        };
-        (vec![entry], "this ticket is alone in the line".to_string())
-    });
+    let line = t.ask(
+        Step::Candidate,
+        "queue::MergeQueue::line",
+        false,
+        line,
+        |line| format!("{} tickets in line", line.len()),
+    );
+    let line = t.or_assume(
+        Step::Candidate,
+        "queue::MergeQueue::line",
+        line,
+        ends_assumed,
+        || {
+            let Member::Agent { agent_id, .. } = input.member else {
+                return (Vec::new(), "the line is empty".to_string());
+            };
+            let entry = QueueEntry {
+                ticket: ticket.value.id.clone(),
+                branch: input.branch.clone(),
+                head_oid: head.value.clone(),
+                entered_by: Some(agent_id),
+            };
+            (vec![entry], "this ticket is alone in the line".to_string())
+        },
+    );
     match queue::line_through(&line.value, &ticket.value.id) {
         None => {
             t.put(
@@ -567,7 +636,9 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                 None => t.put(
                     Step::Question,
                     "queue::MergeQueue::park",
-                    Outcome::NotReached("only a composed candidate knows what Sharp could not settle"),
+                    Outcome::NotReached(
+                        "only a composed candidate knows what Sharp could not settle",
+                    ),
                 ),
                 Some(candidate) => {
                     rows.questions = Some(Ok(candidate.questions.clone()));
@@ -577,7 +648,12 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                             "queue::MergeQueue::park",
                             line.assumed,
                             seams.queue.park(&input.project, question),
-                            |()| format!("ticket {} is asked about {}", question.ticket, question.path),
+                            |()| {
+                                format!(
+                                    "ticket {} is asked about {}",
+                                    question.ticket, question.path
+                                )
+                            },
                         );
                     }
                 }
@@ -653,7 +729,11 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
 
     // CI memory and the build store belong to the runs of steps 4 and 6. The range is this ticket against trunk.
     match seams.repos.dir(&input.repo) {
-        Err(e) => t.put(Step::Candidate, "ci_memory::plan_check", Outcome::Refused(e)),
+        Err(e) => t.put(
+            Step::Candidate,
+            "ci_memory::plan_check",
+            Outcome::Refused(e),
+        ),
         Ok(repo) => {
             let range = ChangeRange {
                 repo,
@@ -698,7 +778,11 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
         ),
         Err(refusals) => {
             for e in refusals {
-                t.put(Step::Candidate, "build_cache::job_mounts", Outcome::Refused(e));
+                t.put(
+                    Step::Candidate,
+                    "build_cache::job_mounts",
+                    Outcome::Refused(e),
+                );
             }
         }
     }
@@ -755,14 +839,24 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
             "pages::text",
             false,
             pages::text(page, &rows),
-            |text| format!("{} drawn as {} lines of text for no one", page.id, text.lines().count()),
+            |text| {
+                format!(
+                    "{} drawn as {} lines of text for no one",
+                    page.id,
+                    text.lines().count()
+                )
+            },
         );
         if let Some(text) = text {
             t.pages.push((page.id, text));
         }
-        t.ask(Step::Pages, "pages::generated", false, pages::generated(page), |_| {
-            format!("{} is published", page.id)
-        });
+        t.ask(
+            Step::Pages,
+            "pages::generated",
+            false,
+            pages::generated(page),
+            |_| format!("{} is published", page.id),
+        );
     }
     t
 }

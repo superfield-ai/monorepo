@@ -35,7 +35,9 @@ pub const VERBS_FEATURE: &str = "sharp-forge-verbs-for-library-consumers";
 /// Why Sharp cannot serve a forge request today.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ForgeUnsupported {
-    #[error("sharp {verb} is behind the non-selection-verbs feature until {VERBS_FEATURE} lifts it")]
+    #[error(
+        "sharp {verb} is behind the non-selection-verbs feature until {VERBS_FEATURE} lifts it"
+    )]
     VerbBehindFeature { verb: String },
     #[error("sharp composes no queue candidate: it merges one branch over one target")]
     NoBatchCompose,
@@ -53,7 +55,9 @@ pub enum ForgeUnsupported {
     SelectionNeedsWorkingTree,
     #[error("no compile gate is known for this language")]
     NoCompileGate,
-    #[error("sharp claims no load test and states no cost for a host with many repositories and agents")]
+    #[error(
+        "sharp claims no load test and states no cost for a host with many repositories and agents"
+    )]
     NoLoadTest,
 }
 
@@ -528,9 +532,12 @@ fn is_doc_comment(text: &str) -> bool {
 }
 
 fn rust_meaning(src: &str) -> Result<RustMeaning, ForgeUnsupported> {
-    const NO_PARSE: ForgeUnsupported = ForgeUnsupported::EquivalenceUnknown("the source did not parse");
+    const NO_PARSE: ForgeUnsupported =
+        ForgeUnsupported::EquivalenceUnknown("the source did not parse");
     if src.len() > MAX_SOURCE_BYTES {
-        return Err(ForgeUnsupported::EquivalenceUnknown("the source is too large"));
+        return Err(ForgeUnsupported::EquivalenceUnknown(
+            "the source is too large",
+        ));
     }
     let mut parser = tree_sitter::Parser::new();
     parser
@@ -577,7 +584,8 @@ fn rust_meaning(src: &str) -> Result<RustMeaning, ForgeUnsupported> {
             glued = false;
         } else if !text.is_empty() {
             out.reads_position |= POSITION_READERS.contains(&text);
-            out.tokens.push((text.to_string(), glued && macro_depth > 0));
+            out.tokens
+                .push((text.to_string(), glued && macro_depth > 0));
             glued = true;
         }
         end = end.max(to);
@@ -647,7 +655,9 @@ pub fn path_fallbacks(sources: &[ChangedSource]) -> Vec<String> {
         if source.kind != ChangedKind::Modified {
             reasons.push(format!("file added, removed or renamed: {path}"));
         } else if path.ends_with(".md") {
-            reasons.push(format!("document changed, and only a working tree shows who embeds it: {path}"));
+            reasons.push(format!(
+                "document changed, and only a working tree shows who embeds it: {path}"
+            ));
         } else if SourceLanguage::of(path) != SourceLanguage::Rust {
             reasons.push(format!("non-Rust file changed: {path}"));
         } else if path.rsplit('/').next() == Some("build.rs") {

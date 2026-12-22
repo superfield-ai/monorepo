@@ -61,7 +61,10 @@ impl Command {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         if !well_formed {
-            return Err(ForgeError::failed("forge_invalid_idempotency_key", format!("{key:?}")));
+            return Err(ForgeError::failed(
+                "forge_invalid_idempotency_key",
+                format!("{key:?}"),
+            ));
         }
         Ok(Command {
             agent_id,

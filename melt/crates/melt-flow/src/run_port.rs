@@ -27,7 +27,10 @@ pub enum CommandJobError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandJobState {
     Running,
-    Exited { code: i32, output: String },
+    Exited {
+        code: i32,
+        output: String,
+    },
     /// The exit was not observed. Never success.
     Unobserved,
 }
@@ -36,7 +39,12 @@ pub enum CommandJobState {
 pub trait CommandJobs {
     /// Start the step's commands. `key` is the attempt's idempotency key, so a repeat starts nothing new.
     /// Returns the job's incarnation.
-    fn start(&mut self, key: &str, step_id: &str, commands: &[String]) -> Result<String, CommandJobError>;
+    fn start(
+        &mut self,
+        key: &str,
+        step_id: &str,
+        commands: &[String],
+    ) -> Result<String, CommandJobError>;
     fn observe(&mut self, incarnation: &str) -> Result<CommandJobState, CommandJobError>;
 }
 

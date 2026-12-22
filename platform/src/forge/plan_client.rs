@@ -136,7 +136,11 @@ impl HostedPlanClient {
             Err(e) => return Err(lost(e.to_string())),
         };
         let mut bytes = Vec::new();
-        if let Err(e) = response.into_reader().take(MAX_REPLY).read_to_end(&mut bytes) {
+        if let Err(e) = response
+            .into_reader()
+            .take(MAX_REPLY)
+            .read_to_end(&mut bytes)
+        {
             return Err(lost(e.to_string()));
         }
         let doc: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -164,7 +168,12 @@ impl HostedPlanClient {
         self.call(&format!("read-{}", Uuid::new_v4()), project, false, call)
     }
 
-    fn write_call(&self, by: &Command, project: &ProjectRef, call: Value) -> Result<Value, ForgeError> {
+    fn write_call(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        call: Value,
+    ) -> Result<Value, ForgeError> {
         if by.tenant() != project.tenant {
             return Err(ForgeError::failed(
                 "forge_unknown_project",
@@ -172,7 +181,12 @@ impl HostedPlanClient {
             ));
         }
         // Two agents may choose the same key, so the agent's id is part of the call's id.
-        self.call(&format!("{}-{}", by.agent_id(), by.key()), project, true, call)
+        self.call(
+            &format!("{}-{}", by.agent_id(), by.key()),
+            project,
+            true,
+            call,
+        )
     }
 }
 

@@ -204,7 +204,10 @@ impl SharpEngine {
     }
 }
 
-fn questions(ticket: &str, terms: Vec<sharp_forge::OpenTerm>) -> impl Iterator<Item = Question> + '_ {
+fn questions(
+    ticket: &str,
+    terms: Vec<sharp_forge::OpenTerm>,
+) -> impl Iterator<Item = Question> + '_ {
     terms.into_iter().map(move |t| Question {
         ticket: ticket.to_string(),
         term: t.term,
@@ -232,8 +235,8 @@ impl MergeEngine for SharpEngine {
         trunk: &Trunk,
         members: &[QueueEntry],
     ) -> Result<CandidateForecast, ForgeError> {
-        let preview = sharp_forge::preview_candidate(&self.request(repo, trunk, members)?)
-            .map_err(failed)?;
+        let preview =
+            sharp_forge::preview_candidate(&self.request(repo, trunk, members)?).map_err(failed)?;
         let mut out = CandidateForecast {
             trunk_oid: preview.trunk_oid,
             merges_by_text: Vec::new(),

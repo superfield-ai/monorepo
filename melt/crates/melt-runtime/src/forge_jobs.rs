@@ -119,7 +119,10 @@ pub fn plan(
 
 /// The files one step of a job read, for CI memory of a check that is not a Rust test. `Ok` only with a
 /// complete record. Always refused today.
-pub fn complete_step_reads(incarnation: &str, step_id: &str) -> Result<Vec<String>, ForgeJobRefusal> {
+pub fn complete_step_reads(
+    incarnation: &str,
+    step_id: &str,
+) -> Result<Vec<String>, ForgeJobRefusal> {
     let reads = forge_ci::step_reads(incarnation, step_id)
         .map_err(|e| refusal("step-reads-not-recorded", e))?;
     if !reads.complete {

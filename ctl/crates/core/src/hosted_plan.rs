@@ -249,17 +249,17 @@ pub enum HostedPlanReply {
 }
 
 fn is_hex(text: &str, len: usize) -> bool {
-    text.len() == len
-        && text
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Check a request's shape, before any store is opened.
 pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
     let invalid = |why: String| Err(HostedPlanError::Invalid(why));
     if request.schema != HOSTED_PLAN_SCHEMA {
-        return invalid(format!("schema {:?} is not {HOSTED_PLAN_SCHEMA}", request.schema));
+        return invalid(format!(
+            "schema {:?} is not {HOSTED_PLAN_SCHEMA}",
+            request.schema
+        ));
     }
     let id = |field: &str, value: &str| {
         validate_entity_id(field, value).map_err(HostedPlanError::Invalid)
@@ -268,7 +268,9 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
     id("project", &request.project)?;
     let named = |field: &str, value: &str| {
         if value.trim().is_empty() || value.chars().any(char::is_control) {
-            return Err(HostedPlanError::Invalid(format!("{field} is empty or not one line")));
+            return Err(HostedPlanError::Invalid(format!(
+                "{field} is empty or not one line"
+            )));
         }
         Ok(())
     };
@@ -346,7 +348,13 @@ fn ticket_of(feature: &Feature, state: HostedState) -> Result<HostedTicket, Host
     Ok(HostedTicket {
         id: feature.id.clone(),
         branch: feature.branch_name.clone(),
-        title: feature.problem.lines().next().unwrap_or("").trim().to_string(),
+        title: feature
+            .problem
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         state,
         revision: format!("sha256:{}", digest_lines([record.to_string()])),
     })
