@@ -49,6 +49,20 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   one file to format version 9, so an older `forgectl` still reads the plan and
   refuses to save it. The call needs `lock_out_older_forgectl`. A plan that
   never sets it keeps its bytes. Untested.
+- Two `forgectl queue-add` commands at once keep both tickets. `local.json`
+  now merges `merge_queue` and `composition_conflicts` one ticket at a time.
+  The second save used to write its own line over the first one's ticket, and
+  both commands had said yes. The file format and the output are the same.
+  Untested.
+- `forgectl-hosted-plan --flowd <url>` passes workflow calls on to flowd
+  (`flowd-workflow-registration-by-call`): `register-workflow`,
+  `resolve-workflow` and `list-workflows`. `read-reuse-predictions` reads the
+  shadow log (`flowd-reuse-receipt`). Every check still runs. flowd has two new
+  calls for them, `ListWorkflows` and `ReadReusePredictions`. Without the flag
+  each call is refused by name. Untested.
+- `forgectl queue-split --sharp <program>` splits a candidate that Sharp
+  composed (`ctl-failed-batch-split-wired`). A split with another composer than
+  the candidate's is refused by name. The default stays plain git. Untested.
 
 ## 0.25.0
 

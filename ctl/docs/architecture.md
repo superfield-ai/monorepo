@@ -54,6 +54,9 @@ The plugin resolves `$FORGECTL_BIN`, then `forgectl` on `PATH`. It never resolve
 - **A repeat is the same call.** The commit trailers are the ledger, so the record of a call and its effect land in one compare-and-swap, and a plan sync carries both. A repeat with the same `call_id` and the same body answers what the first one answered and changes nothing. The same `call_id` with another body is `409 call_id_reused`.
 - **Several writers.** A write names the `revision` it read. It is a digest of what the contract can show or change, so a sync or a claim does not make it stale. A stale one is `409 stale_revision`. A save another writer overtook is `409 lost_write`, `retryable: true`, with nothing written.
 - **Closing.** `close-ticket` is `force-close --merged` and nothing else. It needs the branch tip on trunk, asks flowd's gate and marks the close unattested. Any other ticket is refused `403 close_needs_owner`: dropping work is `--wontfix`, which only the owner runs (`docs/engineering-strategy.md` section 4).
+- **Workflows.** `register-workflow`, `resolve-workflow` and `list-workflows` are flowd's calls, passed on under the one session the operator enrolled for this program (`flowd-workflow-registration-by-call`). They need `--flowd`, `--flowd-installation`, `--flowd-trust` and `--flowd-credential`. Without them each is `501 hosted-plan-flowd-not-configured`. flowd decides: its `policy.yaml` must have a `workflow_registration` entry that names the session, and it is `403 flowd_policy_denied` otherwise. Registering grants no secret. These calls read and write no plan, so no plan commit records them. A repeat is safe because the same bytes are the same version. The flags are not the `flowd.*` configuration keys: `flowd.endpoint` there turns off the `flowd.socket` that `admit-candidate` reads. Implemented, compile only, untested.
+- **Reuse predictions.** `read-reuse-predictions` reads what flowd predicted in shadow (`flowd-reuse-receipt`), the newest 100 runs. Each check is recorded as `decision: run`, beside its real result. A project with no `check_reuse` entry is refused, never answered with an empty list. It enforces nothing. Implemented, compile only, untested.
+- **The split.** `forgectl queue-split` composes with the composer that made the candidate. The batch record names it when it is not plain git. A split with another one is refused `candidate_composer_differs`. `--sharp <program>` is how a candidate Sharp composed is split. Implemented, compile only, untested.
 
 ## Motivation
 
@@ -1154,7 +1157,7 @@ One row per ctl package in the root `Cargo.toml` workspace members list, and one
 | `forge-ci` | `forge-uds`, `forge-core`, `forge-flow`, `forge-git`, `forge-rustc-cache`, `forge-sandbox`, `forge-flowd-protocol`, `forge-flowd-client` |
 | `forge-workflow` | `forge-core`, `forge-git`, `forge-ci`, `forge-flow`, `forge-sandbox`, `forge-flowd-protocol` |
 | `forgectl` | `forge-uds`, `forge-core`, `forge-git`, `forge-ci`, `forge-sandbox`, `forge-rustc-cache`, `forge-workflow`, `forge-flow`, `forge-flowd-protocol`, `forge-flowd-client`, `ctl-compat` |
-| `forge-hosted-plan` | `forgectl`, `forge-core`, `forge-git`, `forge-ci` |
+| `forge-hosted-plan` | `forgectl`, `forge-core`, `forge-git`, `forge-ci`, `forge-workflow`, `forge-flowd-client`, `forge-flowd-protocol` |
 | `workctl` | `forge-uds`, `forge-core`, `forge-flow`, `forge-ci`, `forge-agent`, `contextctl`, `forge-eval`, `forge-sandbox` |
 
 ### External crates
