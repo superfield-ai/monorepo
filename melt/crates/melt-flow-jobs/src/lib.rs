@@ -2,7 +2,8 @@
 //! untested.
 //!
 //! [`ForgeCommandJobs`] is a [`CommandJobs`] over [`ForgeJobs`]. A host installs it with
-//! `FlowHandler::with_command_jobs(jobs.source())`. No host does, so every host still refuses a `run` step.
+//! `FlowHandler::with_command_jobs(jobs.source())`. No host does: no program in this repository hosts `melt-flow`. So a
+//! `run` step is still refused everywhere.
 //!
 //! What it keeps:
 //! - One execution, step and attempt is one job name. A repeat finds the job the provider holds and starts nothing,
@@ -53,7 +54,8 @@ pub struct PinnedImage {
 pub struct StepPolicy {
     /// [`ForgeJobRole::TrunkWarm`] is refused: a step's command never writes the compile store.
     pub role: ForgeJobRole,
-    /// The start of every job name. The operator's `job_prefix` on the FastEnv server must admit it.
+    /// The start of every job name: exactly the `job_prefix` of this principal's controller record on the FastEnv
+    /// server, at most 28 characters. The operator socket admits no other name than that prefix and 36 characters more.
     pub job_prefix: String,
     /// The image of a step that names none.
     pub image: PinnedImage,
@@ -121,8 +123,11 @@ impl ForgeCommandJobs {
         if policy.role.writes_store() {
             return Err("a command step never writes the compile store".to_string());
         }
-        if policy.job_prefix.len() > 64 - JOB_HASH_CHARS {
-            return Err("the job prefix is too long".to_string());
+        if policy.job_prefix.len() > MAX_JOB_NAME - JOB_ID_CHARS {
+            return Err(format!(
+                "the job prefix is over {} characters",
+                MAX_JOB_NAME - JOB_ID_CHARS
+            ));
         }
         if policy.default_minutes == 0 || policy.default_minutes > policy.max_minutes {
             return Err(
@@ -257,9 +262,13 @@ impl ForgeCommandJobs {
 const RUN_IN_ORDER: &str =
     r#"cd -- "$1" || exit 1; s=$2; shift 2; for c in "$@"; do "$s" -c "$c" || exit "$?"; done"#;
 
-const JOB_HASH_CHARS: usize = 40;
+/// The longest job name FastEnv takes.
+const MAX_JOB_NAME: usize = 64;
+/// The length of a UUID with its hyphens. FastEnv's `grant-job` takes no job name but its recorded prefix and one.
+const JOB_ID_CHARS: usize = 36;
 
-/// The one name of an attempt's job. Each part is written with its length, so two attempts never share one.
+/// The one name of an attempt's job: the prefix and a UUID made from the attempt, so a repeat gives the same name. Each
+/// part is hashed with its length, so two attempts never share one.
 fn job_name(prefix: &str, request: &CommandRequest<'_>) -> String {
     let mut hash = Sha256::new();
     for part in [request.exec_id, request.step_id] {
@@ -267,8 +276,20 @@ fn job_name(prefix: &str, request: &CommandRequest<'_>) -> String {
         hash.update(part.as_bytes());
     }
     hash.update(request.attempt.to_le_bytes());
-    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    format!("{prefix}{}", &hex[..JOB_HASH_CHARS])
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&hash.finalize()[..16]);
+    // RFC 9562 version 8 is the form for an id of one's own making.
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{prefix}{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 /// The jobs of one claimed task.
