@@ -408,12 +408,8 @@ pub(crate) fn standard_lib_dirs() -> [String; 4] {
 impl Image {
     /// A command that runs `binary` (a path inside the image, like `/usr/lib/postgresql/16/bin/initdb`). The kernel
     /// starts it from the tree, and its own headers name the image's loader and libraries, so nothing of the host's
-    /// libc is used, and a program it starts gets the same.
-    pub fn command(&self, binary: &str) -> std::result::Result<Command, String> {
-        self.command_as(binary, None)
-    }
-
-    /// Like [`Image::command`], with a passwd and group view that holds the invoking uid when it has none.
+    /// libc is used, and a program it starts gets the same. `identity` is a passwd and group view that holds the
+    /// invoking uid when it has none.
     pub fn command_as(
         &self,
         binary: &str,
@@ -662,7 +658,7 @@ pub(crate) fn free_port() -> std::result::Result<u16, String> {
     l.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
 }
 
-/// Run `cmd` (made by [`Image::command`] or another program) in the run directory's log, inside a new cgroup.
+/// Run `cmd` (made by [`Image::command_as`] or another program) in the run directory's log, inside a new cgroup.
 /// Takes ownership of `dir`, which is removed when the process is dropped.
 pub(crate) fn spawn(dir: RunDir, cmd: Command) -> std::result::Result<Proc, String> {
     let sh = shared()?;
