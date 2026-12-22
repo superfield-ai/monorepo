@@ -25,6 +25,7 @@ mod edge;
 mod engine_promotion;
 mod eula;
 mod executor;
+mod forge_queue;
 mod forge_routes;
 mod forge_store;
 mod forge_worker;
@@ -379,6 +380,18 @@ async fn run_worker() -> BoxResult<()> {
             d.retention_days,
             conversation_retention::sweep_interval()
                 .map_err(|e| format!("worker refuses to start: {e}"))?,
+        );
+    }
+    // The head of each configured line is composed and tested, when the forge's file asks for it (`forge_queue.rs`).
+    if let (Some(forge), Some(ledger)) = (&config.forge, &config.billing) {
+        forge_queue::spawn(
+            ledger.pool.clone(),
+            forge.clone(),
+            requests::Admitter {
+                root: config.root.clone(),
+                blueprint: config.blueprint.clone(),
+                forge: config.forge.clone(),
+            },
         );
     }
     // The build stores are metered and freed on a schedule, when the forge's file has any (`forge_store.rs`).

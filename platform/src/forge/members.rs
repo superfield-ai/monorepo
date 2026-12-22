@@ -125,7 +125,8 @@ pub fn require_project_reader(member: &Member, project: &ProjectRef) -> Result<(
 //           has one balance. Every usage row then still names an agent (`platform/docs/billing.md`).
 // Status: implemented, compile only, untested. The filed request stores the entering agent as its agent, so the
 //         ledger's own path bills the tenant and names that agent (`src/requests.rs`, `record_completion_usage`).
-//         `src/billing.rs`, `audit_queue_filing`, records the system actor. Nothing files a queue run yet.
+//         `src/billing.rs`, `audit_queue_filing`, records the system actor. `src/forge_queue.rs` files the runs, and only
+//         for a project whose configuration has `runs_queue`.
 /// The system actor a queue run is filed by. It is not a member and holds no session.
 pub const FORGE_QUEUE_ACTOR: &str = "system:forge-queue";
 

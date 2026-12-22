@@ -1548,6 +1548,45 @@ fn fields_ok(errors: Vec<String>) -> Result<(), Answer> {
     )))
 }
 
+/// The tenant of a project a worker's own thread serves, and the repository its configuration names when that is still the
+/// project's. A request finds its project through its caller instead (`Forge::project`).
+pub(crate) fn configured_project(
+    c: &mut melt_pg::Connection,
+    forge: &ForgeConfig,
+    id: Uuid,
+) -> Result<(ProjectRef, RepoRef), String> {
+    let found = c
+        .query(
+            "select tenant_id::text from projects where project_id = $1::uuid",
+            &[Some(&id.to_string())],
+        )
+        .map_err(|e| e.to_string())?;
+    let tenant = found
+        .rows
+        .first()
+        .and_then(|row| Uuid::parse_str(row[0].as_deref()?).ok())
+        .ok_or("no such project")?;
+    let project = ProjectRef {
+        tenant,
+        project: id,
+    };
+    let name = forge.repository(&project).map_err(|e| e.to_string())?;
+    let held = c
+        .query(
+            "select 1 from repos where project_id = $1::uuid and tenant_id = $2::uuid and name = $3",
+            &[Some(&id.to_string()), Some(&tenant.to_string()), Some(name)],
+        )
+        .map_err(|e| e.to_string())?;
+    if held.rows.is_empty() {
+        return Err(format!("{name} is not a repository of the project"));
+    }
+    let repo = RepoRef {
+        tenant,
+        name: name.to_string(),
+    };
+    Ok((project, repo))
+}
+
 /// Whether a browser's catalog lists the forge reads: it is a reader of at least one of the tenant's projects.
 pub(crate) fn catalog_shows_reads(
     c: &mut melt_pg::Connection,

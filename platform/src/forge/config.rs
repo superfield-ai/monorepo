@@ -21,12 +21,16 @@
 //!       "repository": "app",
 //!       "plan": "http://127.0.0.1:7071",
 //!       "landing_workflow": "sha256:<the version whose green lands a candidate>",
+//!       "runs_queue": true,
 //!       "readers": ["<the pairing address of a paired browser>"],
 //!       "fills_build_store": true
 //!     }
 //!   ]
 //! }
 //! ```
+//!
+//! `runs_queue` lets the worker compose the ticket at the head of the line and file its CI run, which the ticket's tenant
+//! pays for. Without it nothing happens to a line but what an agent asks.
 //!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
@@ -140,6 +144,9 @@ struct FileProject {
     /// names the one trunk needs. Without it nothing lands.
     #[serde(default)]
     landing_workflow: Option<String>,
+    /// Whether the worker composes and tests the head of the project's line (`src/forge_queue.rs`).
+    #[serde(default)]
+    runs_queue: bool,
     /// The pairing addresses of the browsers that may read the project.
     #[serde(default)]
     readers: Vec<String>,
@@ -154,6 +161,7 @@ struct ProjectConfig {
     repository: String,
     plan: Option<HostedPlanClient>,
     landing_workflow: Option<WorkflowDigest>,
+    runs_queue: bool,
     readers: Vec<String>,
     fills_build_store: bool,
 }
@@ -236,6 +244,11 @@ impl ForgeConfig {
                     format!("project {id}: landing_workflow is not a workflow version")
                 })?),
             };
+            if entry.runs_queue && (plan.is_none() || landing_workflow.is_none()) {
+                return Err(format!(
+                    "project {id} runs its queue, so it needs a plan and a landing_workflow"
+                ));
+            }
             if entry.fills_build_store && (build_store.is_none() || plan.is_none()) {
                 // The plan service names the open tickets, and without them nothing may be freed.
                 return Err(format!(
@@ -246,6 +259,7 @@ impl ForgeConfig {
                 repository: entry.repository,
                 plan,
                 landing_workflow,
+                runs_queue: entry.runs_queue,
                 readers: entry.readers,
                 fills_build_store: entry.fills_build_store,
             };
@@ -265,6 +279,14 @@ impl ForgeConfig {
         self.build_store
             .as_ref()
             .ok_or_else(super::build_cache::unbuilt)
+    }
+
+    /// The projects whose line the worker composes and tests.
+    pub fn queue_projects(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.projects
+            .iter()
+            .filter(|(_, p)| p.runs_queue)
+            .map(|(id, _)| *id)
     }
 
     /// The projects whose trunk fills their tenant's build store.

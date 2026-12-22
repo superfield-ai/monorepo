@@ -692,11 +692,11 @@ pub fn tenant_totals(c: &mut Connection, tenant_id: &str) -> Result<Vec<Total>, 
 // Approach: the queue files an ordinary service request whose agent is the entering agent. So admission, the 402 gate
 //           and `requests::record_completion_usage` are the ones every request has, and one filed run is one unit.
 //           The system actor is on the audit row, written in the transaction that admits the request.
-// Status: implemented, compile only, untested. No caller: the queue's runner is not built.
+// Status: implemented, compile only, untested. `requests::admit` calls it for the queue's thread (`forge_queue.rs`), and
+//         for no one else.
 /// Record that the queue filed `request_id`, on the caller's open transaction. An error means the caller must roll
 /// back. It refuses a request that would bill another tenant or name another agent, one that pins no price, and one
 /// whose agent is retired.
-#[allow(dead_code)]
 pub fn audit_queue_filing(
     c: &mut Connection,
     filing: &QueueFiling,

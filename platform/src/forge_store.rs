@@ -6,15 +6,16 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use melt_core::ActorKind;
-use melt_pg::{Connection, PgError, Pool};
+use melt_pg::{PgError, Pool};
 use serde_json::json;
 use superfield_platform::forge::build_store::{live_set, StoreSource};
 use superfield_platform::forge::code::{CodeReader, GitCodeReader};
 use superfield_platform::forge::config::ForgeConfig;
-use superfield_platform::forge::{ForgeError, ProjectRef, RepoRef, ReposRoot};
+use superfield_platform::forge::{ForgeError, ReposRoot};
 use uuid::Uuid;
 
 use crate::billing;
+use crate::forge_worker::configured_project;
 use crate::registry::AuditRow;
 
 /// Who frees a store's entries.
@@ -49,47 +50,9 @@ fn connection(pool: &Pool) -> Result<melt_pg::Pooled, String> {
     pool.get(Duration::from_secs(5)).map_err(|e| e.to_string())
 }
 
-/// The project's tenant, and the repository its configuration names when that is still the project's.
-fn source(
-    c: &mut Connection,
-    forge: &ForgeConfig,
-    id: Uuid,
-) -> Result<(ProjectRef, RepoRef), String> {
-    let found = c
-        .query(
-            "select tenant_id::text from projects where project_id = $1::uuid",
-            &[Some(&id.to_string())],
-        )
-        .map_err(|e| e.to_string())?;
-    let tenant = found
-        .rows
-        .first()
-        .and_then(|row| Uuid::parse_str(row[0].as_deref()?).ok())
-        .ok_or("no such project")?;
-    let project = ProjectRef {
-        tenant,
-        project: id,
-    };
-    let name = forge.repository(&project).map_err(|e| e.to_string())?;
-    let held = c
-        .query(
-            "select 1 from repos where project_id = $1::uuid and tenant_id = $2::uuid and name = $3",
-            &[Some(&id.to_string()), Some(&tenant.to_string()), Some(name)],
-        )
-        .map_err(|e| e.to_string())?;
-    if held.rows.is_empty() {
-        return Err(format!("{name} is not a repository of the project"));
-    }
-    let repo = RepoRef {
-        tenant,
-        name: name.to_string(),
-    };
-    Ok((project, repo))
-}
-
 fn sweep(pool: &Pool, forge: &ForgeConfig, code: &GitCodeReader, id: Uuid) -> Result<(), String> {
     let said = |e: ForgeError| e.to_string();
-    let (project, repo) = source(&mut *connection(pool)?, forge, id)?;
+    let (project, repo) = configured_project(&mut *connection(pool)?, forge, id)?;
     let store = forge.build_store().map_err(said)?.tenant(project.tenant);
     let trunk = code.trunk(&repo).map_err(said)?;
     store

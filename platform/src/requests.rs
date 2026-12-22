@@ -35,6 +35,8 @@ use melt_quic::{Call, TraceContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use superfield_platform::forge::config::ForgeConfig;
+use superfield_platform::forge::members::{QueueFiling, QUEUE_KEY_PREFIX};
 
 use crate::dave::{self, Answer};
 use crate::defeat::{self, Hook};
@@ -549,6 +551,10 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         Some(k) if valid_key(k) => k.to_string(),
         Some(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_idempotency_key"),
     };
+    // The merge queue's runs own these keys. A member that took one first would stand in the queue's way.
+    if api.forge && key.starts_with(QUEUE_KEY_PREFIX) {
+        return refuse(StatusCode::BAD_REQUEST, "reserved_idempotency_key");
+    }
     let trace = dave::trace_of(&req);
     // Always false in the shipped build (`defeat.rs`): a body tenant is then an unknown field.
     let trust_body_tenant = defeat::on(Hook::TrustBodyTenant);
@@ -1158,7 +1164,7 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
 /// The digest a run of `sub`'s registered workflow pins. `None` when the admission will answer without one: a retry, or a
 /// request it refuses for a reason of its own.
 fn resolve_workflow(
-    forge: &superfield_platform::forge::config::ForgeConfig,
+    forge: &ForgeConfig,
     pool: &melt_pg::Pool,
     root: &Path,
     sub: &Submission,
@@ -1217,219 +1223,262 @@ fn resolve_workflow(
     Ok(Some(resolved.manifest.as_str().to_string()))
 }
 
-/// Record the request, or answer the record a retry of it finds. Refuses a SHA the tenant's remote does not reach.
+/// What an admission needs of the worker.
+#[derive(Clone)]
+pub(crate) struct Admitter {
+    pub root: std::path::PathBuf,
+    pub blueprint: Option<Arc<crate::blueprint::Release>>,
+    pub forge: Option<Arc<ForgeConfig>>,
+}
+
+/// Who the merge queue files a run for, and what it is about.
+pub(crate) struct QueueRun<'a> {
+    pub filing: &'a QueueFiling,
+    pub ticket: &'a str,
+}
+
 async fn submit_op(
     config: &Config,
     pool: &melt_pg::Pool,
-    mut sub: Submission,
+    sub: Submission,
 ) -> Result<Answer, Answer> {
-    let (pool, root) = (pool.clone(), config.root.clone());
-    let blueprint = config.blueprint.clone();
-    let forge = config.forge.clone();
-    dave::blocking(move || {
-        if let Some(version) = sub.workflow_version.clone() {
-            let Some(forge) = &forge else {
-                return Err((400, json!({ "error": "unknown_field" })));
-            };
-            sub.workflow_digest = resolve_workflow(forge, &pool, &root, &sub, &version)?;
-        }
-        let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        // The tenant comes from the authenticated agent. Only an armed defeat hook takes it from the body.
-        let tenant = match &sub.tenant_override {
-            Some(t) if defeat::on(Hook::TrustBodyTenant) => t.clone(),
-            _ => dave::tenant(&mut c, &sub.agent)?,
+    let pool = pool.clone();
+    let admitter = Admitter {
+        root: config.root.clone(),
+        blueprint: config.blueprint.clone(),
+        forge: config.forge.clone(),
+    };
+    dave::blocking(move || admit(&admitter, &pool, sub, None)).await
+}
+
+/// Record the request, or answer the record a retry of it finds. Refuses a SHA the tenant's remote does not reach.
+///
+/// `queue` is set only by the merge queue's own thread (`forge_queue.rs`). The request then commits with the audit row
+/// that names the queue, or not at all. Every other check is the one a member's request has.
+pub(crate) fn admit(
+    admitter: &Admitter,
+    pool: &melt_pg::Pool,
+    mut sub: Submission,
+    queue: Option<&QueueRun<'_>>,
+) -> Result<Answer, Answer> {
+    let Admitter {
+        root,
+        blueprint,
+        forge,
+    } = admitter;
+    if let Some(version) = sub.workflow_version.clone() {
+        let Some(forge) = forge else {
+            return Err((400, json!({ "error": "unknown_field" })));
         };
-        // Verify caller grants: caller in tenant and scopes have agent:self if scopes provided
-        if !sub.caller_scopes.is_empty()
-            && !sub.caller_scopes.iter().any(|s| s == crate::edge::SCOPE_AGENT_SELF)
-        {
-            return Err((403, json!({ "error": "caller_grant_missing" })));
-        }
-        let digest = sub.digest();
-        // A retry answers the stored record. Nothing is checked again, and nothing is recorded again.
-        if let Some(mut doc) = by_key(&mut c, &tenant, &sub.idempotency_key, &digest)? {
-            doc["replayed"] = true.into();
-            return Ok((200, doc));
-        }
-        if !repository_exists(&mut c, &tenant, &sub.repository)? {
-            return Err(dave::not_found());
-        }
-        if !defeat::on(Hook::SkipServiceEnablement)
-            && !service_enabled(&mut c, &tenant, &sub.repository, sub.kind)?
-        {
-            return Err((403, json!({ "error": "service_disabled" })));
-        }
-        // A Blueprint audit pins the configured release and its profile's version. An unknown Blueprint profile,
-        // or one with no release to run, is refused here, before any snapshot or payment work (`blueprint.rs`).
-        let (tool_version, policy_version) =
-            match crate::blueprint::pins(sub.kind, &sub.param, blueprint.as_deref())? {
-                Some(pinned) => pinned,
-                None => (
-                    sub.kind.tool_version().to_string(),
-                    sub.kind.policy_version().to_string(),
-                ),
-            };
-        let repo = root
-            .join("repos")
-            .join(&tenant)
-            .join(format!("{}.git", sub.repository));
-        if !holds_commit(&repo, &sub.commit_sha) {
-            return Err((422, json!({ "error": "commit_not_on_superfield_remote" })));
-        }
+        sub.workflow_digest = resolve_workflow(forge, pool, root, &sub, &version)?;
+    }
+    let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
+    // The tenant comes from the authenticated agent. Only an armed defeat hook takes it from the body.
+    let tenant = match &sub.tenant_override {
+        Some(t) if defeat::on(Hook::TrustBodyTenant) => t.clone(),
+        _ => dave::tenant(&mut c, &sub.agent)?,
+    };
+    // Verify caller grants: caller in tenant and scopes have agent:self if scopes provided
+    if !sub.caller_scopes.is_empty()
+        && !sub
+            .caller_scopes
+            .iter()
+            .any(|s| s == crate::edge::SCOPE_AGENT_SELF)
+    {
+        return Err((403, json!({ "error": "caller_grant_missing" })));
+    }
+    let digest = sub.digest();
+    // A retry answers the stored record. Nothing is checked again, and nothing is recorded again.
+    if let Some(mut doc) = by_key(&mut c, &tenant, &sub.idempotency_key, &digest)? {
+        doc["replayed"] = true.into();
+        return Ok((200, doc));
+    }
+    if !repository_exists(&mut c, &tenant, &sub.repository)? {
+        return Err(dave::not_found());
+    }
+    if !defeat::on(Hook::SkipServiceEnablement)
+        && !service_enabled(&mut c, &tenant, &sub.repository, sub.kind)?
+    {
+        return Err((403, json!({ "error": "service_disabled" })));
+    }
+    // A Blueprint audit pins the configured release and its profile's version. An unknown Blueprint profile,
+    // or one with no release to run, is refused here, before any snapshot or payment work (`blueprint.rs`).
+    let (tool_version, policy_version) =
+        match crate::blueprint::pins(sub.kind, &sub.param, blueprint.as_deref())? {
+            Some(pinned) => pinned,
+            None => (
+                sub.kind.tool_version().to_string(),
+                sub.kind.policy_version().to_string(),
+            ),
+        };
+    let repo = root
+        .join("repos")
+        .join(&tenant)
+        .join(format!("{}.git", sub.repository));
+    if !holds_commit(&repo, &sub.commit_sha) {
+        return Err((422, json!({ "error": "commit_not_on_superfield_remote" })));
+    }
 
-        // The checks above answered differently a moment ago, so the workflow was never resolved. Nothing is recorded.
-        if sub.workflow_version.is_some() && sub.workflow_digest.is_none() {
-            return Err((409, json!({ "error": "forge_workflow_not_resolved", "retryable": true })));
-        }
+    // The checks above answered differently a moment ago, so the workflow was never resolved. Nothing is recorded.
+    if sub.workflow_version.is_some() && sub.workflow_digest.is_none() {
+        return Err((
+            409,
+            json!({ "error": "forge_workflow_not_resolved", "retryable": true }),
+        ));
+    }
 
-        let id = uuid::Uuid::new_v4().to_string();
-        // The quota count, the payment gate's reservation, and the record commit in one transaction. The
-        // reservation takes a per-tenant lock (`payments::reserve`), so parallel submits of one tenant are counted
-        // and charged one after another, and a submit that loses the idempotency race rolls its reservation back.
-        c.batch_execute("begin").map_err(dave::pg)?;
-        // The snapshot this admission materialized, if it got that far. A submit that is not recorded removes it.
-        let mut materialized: Option<String> = None;
-        let admitted = (|| -> Result<bool, Answer> {
-            // Bounded concurrent work quota check
-            let max_concurrent = crate::quota::tenant_concurrent_request_limit();
-            let r_count = c
-                .query(
-                    &format!(
-                        "select count(*)::text from service_requests where tenant_id = $1::uuid
+    let id = uuid::Uuid::new_v4().to_string();
+    // The quota count, the payment gate's reservation, and the record commit in one transaction. The
+    // reservation takes a per-tenant lock (`payments::reserve`), so parallel submits of one tenant are counted
+    // and charged one after another, and a submit that loses the idempotency race rolls its reservation back.
+    c.batch_execute("begin").map_err(dave::pg)?;
+    // The snapshot this admission materialized, if it got that far. A submit that is not recorded removes it.
+    let mut materialized: Option<String> = None;
+    let admitted = (|| -> Result<bool, Answer> {
+        // Bounded concurrent work quota check
+        let max_concurrent = crate::quota::tenant_concurrent_request_limit();
+        let r_count = c
+            .query(
+                &format!(
+                    "select count(*)::text from service_requests where tenant_id = $1::uuid
                          and status in {}",
-                        crate::payments::ACTIVE_REQUEST_STATES
-                    ),
-                    &[Some(&tenant)],
+                    crate::payments::ACTIVE_REQUEST_STATES
+                ),
+                &[Some(&tenant)],
+            )
+            .map_err(dave::pg)?;
+        let active_count: u64 = r_count
+            .rows
+            .first()
+            .and_then(|row| row[0].as_deref())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if active_count >= max_concurrent {
+            return Err((
+                429,
+                json!({
+                    "error": "quota_exceeded",
+                    "limit": "concurrent_requests"
+                }),
+            ));
+        }
+
+        // 402 payment admission gate and price version pinning. With no price version loaded, or none for this
+        // service, the request is refused before anything is written: a billable request never runs unbilled.
+        let usage_identity = format!("usage:{id}");
+        let price_version = if defeat::on(Hook::SkipPaymentGate) {
+            None
+        } else {
+            let billable_service = sub.kind.billable_service();
+            let default_unit = sub.kind.billable_unit();
+            let not_priced = |unit: &str| {
+                (
+                    503,
+                    json!({
+                        "error": "service_not_priced",
+                        "service": billable_service,
+                        "unit": unit,
+                    }),
                 )
+            };
+            let max_v = c
+                .query("select max(version)::text from price_versions", &[])
                 .map_err(dave::pg)?;
-            let active_count: u64 = r_count
+            let Some(pv) = max_v
                 .rows
                 .first()
-                .and_then(|row| row[0].as_deref())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            if active_count >= max_concurrent {
-                return Err((
-                    429,
-                    json!({
-                        "error": "quota_exceeded",
-                        "limit": "concurrent_requests"
-                    }),
-                ));
-            }
-
-            // 402 payment admission gate and price version pinning. With no price version loaded, or none for this
-            // service, the request is refused before anything is written: a billable request never runs unbilled.
-            let usage_identity = format!("usage:{id}");
-            let price_version = if defeat::on(Hook::SkipPaymentGate) {
-                None
-            } else {
-                let billable_service = sub.kind.billable_service();
-                let default_unit = sub.kind.billable_unit();
-                let not_priced = |unit: &str| {
-                    (
-                        503,
-                        json!({
-                            "error": "service_not_priced",
-                            "service": billable_service,
-                            "unit": unit,
-                        }),
-                    )
-                };
-                let max_v = c
-                    .query("select max(version)::text from price_versions", &[])
-                    .map_err(dave::pg)?;
-                let Some(pv) = max_v
-                    .rows
-                    .first()
-                    .and_then(|r| r[0].as_deref())
-                    .and_then(|s| s.parse::<u32>().ok())
-                else {
-                    return Err(not_priced(default_unit));
-                };
-                let p_query = c
-                    .query(
-                        "select unit from prices
+                .and_then(|r| r[0].as_deref())
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                return Err(not_priced(default_unit));
+            };
+            let p_query = c
+                .query(
+                    "select unit from prices
                          where price_version = $1 and service = $2
                          order by (unit = $3) desc limit 1",
-                        &[Some(&pv.to_string()), Some(billable_service), Some(default_unit)],
-                    )
-                    .map_err(dave::pg)?;
-                let Some(unit) = p_query.rows.first().and_then(|r| r[0].clone()) else {
-                    return Err(not_priced(default_unit));
-                };
-
-                let origin = if sub.origin.is_empty() {
-                    "http://127.0.0.1".to_string()
-                } else {
-                    sub.origin.clone()
-                };
-                match crate::payments::reserve(
-                    &mut c,
-                    &origin,
-                    &tenant,
-                    billable_service,
-                    &unit,
-                    &usage_identity,
-                    crate::payments::Hold::Request(&id),
-                ) {
-                    Ok(crate::payments::Reserved::Held(_)) => {}
-                    Ok(crate::payments::Reserved::PaymentRequired(p)) => {
-                        return Err((402, p.body()));
-                    }
-                    Err(crate::payments::PaymentError::Billing(
-                        crate::billing::BillingError::NotPriced { .. },
-                    )) => return Err(not_priced(&unit)),
-                    Err(e) => return Err(dave::pg(e)),
-                }
-                Some(pv)
+                    &[
+                        Some(&pv.to_string()),
+                        Some(billable_service),
+                        Some(default_unit),
+                    ],
+                )
+                .map_err(dave::pg)?;
+            let Some(unit) = p_query.rows.first().and_then(|r| r[0].clone()) else {
+                return Err(not_priced(default_unit));
             };
 
-            let mut params = serde_json::Map::from_iter([(
-                sub.kind.param().to_string(),
-                Value::from(sub.param.as_str()),
-            )]);
-            // A CI request pins its workflow and the sandbox Platform selects for CI today (`ci_runs.rs`).
-            if let Some(w) = &sub.workflow_digest {
-                params.insert(crate::ci_runs::WORKFLOW_FIELD.into(), w.as_str().into());
-                params.insert("sandbox".into(), crate::ci_runs::SANDBOX.into());
-            }
-            // The flowd adapter runs this version (`ctl/crates/ci/src/platform_executor.rs`), and flowd's receipt must
-            // still name the digest above.
-            if let Some(version) = &sub.workflow_version {
-                params.insert(
-                    crate::ci_runs::WORKFLOW_VERSION_FIELD.into(),
-                    version.as_str().into(),
-                );
-            }
-            let params = Value::Object(params).to_string();
-
-            let project_id: Option<String> = c
-                .query(
-                    "select project_id::text from repos where tenant_id = $1::uuid and name = $2",
-                    &[Some(&tenant), Some(&sub.repository)],
-                )
-                .map_err(dave::pg)?
-                .rows
-                .first()
-                .and_then(|row| row[0].clone());
-
-            // Materialize or durably pin an authorized immutable source snapshot before accepting executable work.
-            // The concurrency quota above bounds how many live requests hold one. A request that ends by a cancel
-            // releases its snapshot (`release_due_snapshots`), and a submit that is not recorded removes it below.
-            let snap_manifest = pin_and_materialize_snapshot(
-                &root,
+            let origin = if sub.origin.is_empty() {
+                "http://127.0.0.1".to_string()
+            } else {
+                sub.origin.clone()
+            };
+            match crate::payments::reserve(
+                &mut c,
+                &origin,
                 &tenant,
-                project_id.as_deref(),
-                &sub.repository,
-                &sub.commit_sha,
-            )?;
-            materialized = Some(snap_manifest.snapshot_id.clone());
+                billable_service,
+                &unit,
+                &usage_identity,
+                crate::payments::Hold::Request(&id),
+            ) {
+                Ok(crate::payments::Reserved::Held(_)) => {}
+                Ok(crate::payments::Reserved::PaymentRequired(p)) => {
+                    return Err((402, p.body()));
+                }
+                Err(crate::payments::PaymentError::Billing(
+                    crate::billing::BillingError::NotPriced { .. },
+                )) => return Err(not_priced(&unit)),
+                Err(e) => return Err(dave::pg(e)),
+            }
+            Some(pv)
+        };
 
-            let content_manifest_json = serde_json::to_string(&snap_manifest.files)
-                .unwrap_or_else(|_| "[]".to_string());
-            let total_size_str = snap_manifest.size_bytes.to_string();
-            c.query(
+        let mut params = serde_json::Map::from_iter([(
+            sub.kind.param().to_string(),
+            Value::from(sub.param.as_str()),
+        )]);
+        // A CI request pins its workflow and the sandbox Platform selects for CI today (`ci_runs.rs`).
+        if let Some(w) = &sub.workflow_digest {
+            params.insert(crate::ci_runs::WORKFLOW_FIELD.into(), w.as_str().into());
+            params.insert("sandbox".into(), crate::ci_runs::SANDBOX.into());
+        }
+        // The flowd adapter runs this version (`ctl/crates/ci/src/platform_executor.rs`), and flowd's receipt must
+        // still name the digest above.
+        if let Some(version) = &sub.workflow_version {
+            params.insert(
+                crate::ci_runs::WORKFLOW_VERSION_FIELD.into(),
+                version.as_str().into(),
+            );
+        }
+        let params = Value::Object(params).to_string();
+
+        let project_id: Option<String> = c
+            .query(
+                "select project_id::text from repos where tenant_id = $1::uuid and name = $2",
+                &[Some(&tenant), Some(&sub.repository)],
+            )
+            .map_err(dave::pg)?
+            .rows
+            .first()
+            .and_then(|row| row[0].clone());
+
+        // Materialize or durably pin an authorized immutable source snapshot before accepting executable work.
+        // The concurrency quota above bounds how many live requests hold one. A request that ends by a cancel
+        // releases its snapshot (`release_due_snapshots`), and a submit that is not recorded removes it below.
+        let snap_manifest = pin_and_materialize_snapshot(
+            root,
+            &tenant,
+            project_id.as_deref(),
+            &sub.repository,
+            &sub.commit_sha,
+        )?;
+        materialized = Some(snap_manifest.snapshot_id.clone());
+
+        let content_manifest_json =
+            serde_json::to_string(&snap_manifest.files).unwrap_or_else(|_| "[]".to_string());
+        let total_size_str = snap_manifest.size_bytes.to_string();
+        c.query(
                 "insert into source_snapshots (snapshot_id, tenant_id, project_id, repository, commit_sha,
                     tree_sha, manifest_digest, content_manifest, pinned_ref, size_bytes, status)
                  values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9, $10, 'materialized')
@@ -1449,10 +1498,10 @@ async fn submit_op(
             )
             .map_err(dave::pg)?;
 
-            let pv_str = price_version.map(|v| v.to_string());
-            // The record and its dispatch identity commit together. A request is never admitted without the one
-            // executor operation ID every later attempt uses (`dispatch.rs`).
-            let inserted = c
+        let pv_str = price_version.map(|v| v.to_string());
+        // The record and its dispatch identity commit together. A request is never admitted without the one
+        // executor operation ID every later attempt uses (`dispatch.rs`).
+        let inserted = c
                 .query(
                     "insert into service_requests (request_id, tenant_id, agent_id, idempotency_key, kind,
                         repository, commit_sha, params, request_digest, policy_version, request_version, project_id,
@@ -1479,65 +1528,74 @@ async fn submit_op(
                     ],
                 )
                 .map_err(dave::pg)?;
-            if inserted.rows.is_empty() {
-                return Ok(false);
-            }
-            crate::dispatch::admit(
-                &mut c,
-                &crate::dispatch::Admission {
-                    request_id: &id,
-                    tenant_id: &tenant,
-                    tool_version: &tool_version,
-                    policy_version: &policy_version,
-                    commit_sha: &sub.commit_sha,
-                    snapshot_id: &snap_manifest.snapshot_id,
-                    manifest_digest: &snap_manifest.manifest_digest,
-                },
-            )?;
-            Ok(true)
-        })();
-        // A submit that records nothing rolls back its `source_snapshots` row, so nothing would ever release the
-        // snapshot directory and pin ref it made. Remove them here.
-        let orphaned = |recorded: bool| {
-            if !recorded {
-                if let Some(snapshot_id) = &materialized {
-                    remove_snapshot_files(&root, &tenant, &sub.repository, snapshot_id);
-                }
-            }
-        };
-        let is_new = match admitted {
-            Ok(is_new) => {
-                let ended = c.batch_execute(if is_new { "commit" } else { "rollback" });
-                orphaned(is_new && ended.is_ok());
-                ended.map_err(dave::pg)?;
-                is_new
-            }
-            // A 402 wrote only the tenant's billing page link, which its answer names, so it commits. It holds no
-            // reservation: `payments::reserve` reserves only when it admits.
-            Err(e) if e.0 == 402 => {
-                c.batch_execute("commit").map_err(dave::pg)?;
-                orphaned(false);
-                return Err(e);
-            }
-            Err(e) => {
-                let _ = c.batch_execute("rollback");
-                orphaned(false);
-                return Err(e);
-            }
-        };
-        if is_new {
-            let mut doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
-                .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
-            doc["replayed"] = false.into();
-            return Ok((201, doc));
+        if inserted.rows.is_empty() {
+            return Ok(false);
         }
-        // Another request with this key was recorded first. Its record is the one that counts.
-        let mut doc = by_key(&mut c, &tenant, &sub.idempotency_key, &digest)?
+        crate::dispatch::admit(
+            &mut c,
+            &crate::dispatch::Admission {
+                request_id: &id,
+                tenant_id: &tenant,
+                tool_version: &tool_version,
+                policy_version: &policy_version,
+                commit_sha: &sub.commit_sha,
+                snapshot_id: &snap_manifest.snapshot_id,
+                manifest_digest: &snap_manifest.manifest_digest,
+            },
+        )?;
+        if let Some(run) = queue {
+            let request_id = uuid::Uuid::parse_str(&id).map_err(dave::pg)?;
+            crate::billing::audit_queue_filing(
+                &mut c,
+                run.filing,
+                &request_id,
+                run.ticket,
+                &sub.commit_sha,
+            )
+            .map_err(dave::pg)?;
+        }
+        Ok(true)
+    })();
+    // A submit that records nothing rolls back its `source_snapshots` row, so nothing would ever release the
+    // snapshot directory and pin ref it made. Remove them here.
+    let orphaned = |recorded: bool| {
+        if !recorded {
+            if let Some(snapshot_id) = &materialized {
+                remove_snapshot_files(root, &tenant, &sub.repository, snapshot_id);
+            }
+        }
+    };
+    let is_new = match admitted {
+        Ok(is_new) => {
+            let ended = c.batch_execute(if is_new { "commit" } else { "rollback" });
+            orphaned(is_new && ended.is_ok());
+            ended.map_err(dave::pg)?;
+            is_new
+        }
+        // A 402 wrote only the tenant's billing page link, which its answer names, so it commits. It holds no
+        // reservation: `payments::reserve` reserves only when it admits.
+        Err(e) if e.0 == 402 => {
+            c.batch_execute("commit").map_err(dave::pg)?;
+            orphaned(false);
+            return Err(e);
+        }
+        Err(e) => {
+            let _ = c.batch_execute("rollback");
+            orphaned(false);
+            return Err(e);
+        }
+    };
+    if is_new {
+        let mut doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
             .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
-        doc["replayed"] = true.into();
-        Ok((200, doc))
-    })
-    .await
+        doc["replayed"] = false.into();
+        return Ok((201, doc));
+    }
+    // Another request with this key was recorded first. Its record is the one that counts.
+    let mut doc = by_key(&mut c, &tenant, &sub.idempotency_key, &digest)?
+        .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
+    doc["replayed"] = true.into();
+    Ok((200, doc))
 }
 
 async fn cancel_op(
