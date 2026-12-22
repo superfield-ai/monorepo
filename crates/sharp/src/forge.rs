@@ -889,7 +889,8 @@ pub fn require_compile_gate(
         // The gate runs one command. A root `Cargo.toml` wins over a root `tsconfig.json`.
         Some((command, _)) if gitlib::tree_lookup(&repo, tree, marker)?.is_some() => {
             return no_gate(&format!(
-                "the tree has a {marker}, and the gate runs `{}` in its place",
+                "the tree has a {marker}, and the one gate detected for it is `{}`. A mixed project names its own \
+                 command in trunk's `.sharp/policy.toml`",
                 command.join(" ")
             ))
         }

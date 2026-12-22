@@ -123,7 +123,10 @@ fn a_tree_the_gate_cannot_prove_is_a_named_refusal() {
         &[("Cargo.toml", "[workspace]\n"), ("tsconfig.json", TSCONFIG)],
         ts,
     );
-    assert!(mixed.contains("cargo check"), "{mixed}");
+    assert!(
+        mixed.contains("cargo check") && mixed.contains(".sharp/policy.toml"),
+        "{mixed}"
+    );
     let policy = "[gate]\ncommand = \"true\"\n";
     let own = why(
         &[("tsconfig.json", TSCONFIG), (".sharp/policy.toml", policy)],
