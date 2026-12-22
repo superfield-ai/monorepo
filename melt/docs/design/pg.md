@@ -56,7 +56,7 @@ No error names a password value, and `ConnectOptions`' `Debug` shows the passwor
 
 ## Testing through the broker
 
-An app tests its database access in the default mode, through a real broker, with `melt_test::ccsd::BrokeredPg`. It is behind melt-test's `ccsd-broker` feature, which is test-only: turn it on in a dev-dependency, never in a normal one, so no binary links CCSD (`scripts/product-deps.toml`).
+An app tests its database access in the default mode, through a real broker, with `melt_test::ccsd::BrokeredPg`. It is behind melt-test's `ccsd-broker` feature, which is test-only: turn it on in a dev-dependency, never in a normal one, so no app binary links CCSD (`scripts/product-deps.toml`).
 
 ```toml
 [dev-dependencies]

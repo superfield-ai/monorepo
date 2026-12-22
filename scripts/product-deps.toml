@@ -46,7 +46,11 @@ sharp = "sharp"
 # melt-test links ccsd-core for tests only: its `ccsd` module, behind the optional `ccsd-broker` feature, puts the real
 # CCSD Postgres broker in front of melt-runtime's testpg (feature melt-test-brokered-testpg-helper). A consumer turns
 # the feature on in a dev-dependency only, as melt-pg, melt-cli and Platform do. With it off, melt-test links no ccsd
-# crate, so no melt library or binary links ccsd-core (`cargo tree -p melt-cli -e normal` names none).
+# crate.
+# melt-cli links ccsd-core and ccsd-audit for the `melt cred` command, which runs CCSD's own programs inside the `melt`
+# program (owner decision, 21 December 2026, melt/docs/decisions.md; feature melt-cred-command-passes-through-to-ccsd).
+# No other Melt crate links ccsd-core, and melt-cred links only ccsd-protocol. This file compares products, not crates,
+# so the test melt/crates/melt-cli/tests/cred_link_boundary.rs holds that rule.
 # melt may link the flow crates, forge-flow and forge-flow-model (owner decision, 10 November 2026). melt-flow is the
 # first to do so (feature melt-flow-product-worker-host). The allow row below already names product flow, so it is unchanged.
 # melt may link contextctl (owner decision, 10 November 2026). melt-flow's dev-dependency on it, default features off,
