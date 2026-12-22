@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
 /// How much one socket read asks for. A TLS record holds at most 16 KiB.
 const READ_CHUNK: usize = 16 * 1024;
+/// The shortest and longest pause while a pipeline can neither write nor read.
+const PUMP_NAP: (Duration, Duration) = (Duration::from_micros(20), Duration::from_millis(1));
 
 #[derive(Debug)]
 pub enum PgError {
@@ -535,6 +537,82 @@ impl Connection {
         }
         self.send(&extended(sql, params)?)?;
         self.collect(false)
+    }
+
+    /// Run one statement once for each parameter list in `rows`, in one round trip. Each list gets its own Parse,
+    /// Bind, Describe, Execute and Sync, so each run is its own transaction: it commits or fails on its own. Returns one
+    /// result for each list, in order. A refused run does not stop the ones after it, and the connection stays usable.
+    ///
+    /// The outer error means the call as a whole failed. Before anything is sent, that is a NUL byte in `sql`, a list
+    /// that cannot be encoded, or a transaction that is already open. After that it is an I/O or framing failure, which
+    /// breaks the connection and leaves unknown which runs committed.
+    pub fn query_pipelined<'p, P: AsRef<[Option<&'p str>]>>(
+        &mut self,
+        sql: &str,
+        rows: &[P],
+    ) -> Result<Vec<Result<Rows, PgError>>, PgError> {
+        no_nul(sql)?;
+        if self.tx_status != b'I' {
+            return Err(PgError::Protocol(
+                "a pipeline cannot run inside an open transaction".into(),
+            ));
+        }
+        let mut out = BytesMut::new();
+        for params in rows {
+            let params = params.as_ref();
+            if params.len() > i16::MAX as usize {
+                return Err(PgError::Protocol("too many parameters".into()));
+            }
+            out.extend_from_slice(&extended(sql, params)?);
+        }
+        self.send_while_reading(&out)?;
+        rows.iter()
+            .map(|_| match self.collect(false) {
+                Err(e) if self.broken => Err(e),
+                result => Ok(result),
+            })
+            .collect()
+    }
+
+    /// Write all of `out`, keeping every byte that arrives meanwhile in the inbox. A server stops reading requests while
+    /// its replies are not read, so a write that does not read can deadlock once both directions outgrow the socket
+    /// buffers. The socket's timeout bounds how long neither direction may move.
+    fn send_while_reading(&mut self, out: &[u8]) -> Result<(), PgError> {
+        let idle_limit = self.stream.read_timeout()?;
+        let sent = self
+            .stream
+            .set_nonblocking(true)
+            .and_then(|()| self.pump(out, idle_limit));
+        let restored = self.stream.set_nonblocking(false);
+        sent.and(restored).map_err(|e| {
+            self.broken = true;
+            e.into()
+        })
+    }
+
+    fn pump(&mut self, out: &[u8], idle_limit: Option<Duration>) -> io::Result<()> {
+        let mut at = 0;
+        let mut nap = PUMP_NAP.0;
+        let mut quiet_since = Instant::now();
+        while at < out.len() || self.stream.wants_write() {
+            let (taken, sent) = self.stream.try_write(&out[at..])?;
+            at += taken;
+            let received = self.stream.try_read(&mut self.inbox)?;
+            if sent || received {
+                nap = PUMP_NAP.0;
+                quiet_since = Instant::now();
+                continue;
+            }
+            if idle_limit.is_some_and(|limit| quiet_since.elapsed() >= limit) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the server neither read nor replied",
+                ));
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(PUMP_NAP.1);
+        }
+        Ok(())
     }
 
     /// Run SQL with no parameters. It may hold several statements. Returns the last result.
@@ -1076,6 +1154,96 @@ mod tests {
         assert!(no_nul("select\0 1").is_err());
         assert!(no_nul("select 1").is_ok());
         assert!(extended("select\0 1", &[]).is_err());
+    }
+
+    /// Read one frontend message: its tag and body.
+    fn frontend_message(server: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 5];
+        server.read_exact(&mut head).expect("a frontend message");
+        let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        server.read_exact(&mut body).unwrap();
+        (head[0], body)
+    }
+
+    #[test]
+    fn a_pipeline_sends_every_statement_before_it_waits_and_never_puts_a_value_in_the_sql() {
+        let (mut client, mut server) = fake_connection();
+        // A client that waits for a reply between statements never sends the third Sync: the read times out and the
+        // server hangs up, so the test fails instead of hanging.
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let fake = std::thread::spawn(move || {
+            let mut messages = Vec::new();
+            let mut syncs = 0;
+            while syncs < 3 {
+                let (tag, body) = frontend_message(&mut server);
+                syncs += usize::from(tag == b'S');
+                messages.push((tag, body));
+            }
+            for _ in 0..3 {
+                server.write_all(&frame(b'C', b"INSERT 0 1\0")).unwrap();
+                server.write_all(&frame(b'Z', b"I")).unwrap();
+            }
+            messages
+        });
+        let sql = "insert into t (v) values ($1)";
+        let hostile = "'; drop table t; -- \"select 1\"";
+        let results = client
+            .query_pipelined(sql, &[[Some("a")], [Some(hostile)], [None]])
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results
+            .iter()
+            .all(|r| r.as_ref().unwrap().affected() == Some(1)));
+
+        let messages = fake.join().unwrap();
+        let tags: Vec<u8> = messages.iter().map(|m| m.0).collect();
+        assert_eq!(tags, b"PBDESPBDESPBDES");
+        let parses: Vec<&Vec<u8>> = messages
+            .iter()
+            .filter(|m| m.0 == b'P')
+            .map(|m| &m.1)
+            .collect();
+        let mut expected = b"\0".to_vec();
+        expected.extend(sql.as_bytes());
+        expected.extend([0, 0, 0]);
+        assert!(parses.iter().all(|p| **p == expected), "{parses:?}");
+        let second_bind = &messages.iter().filter(|m| m.0 == b'B').nth(1).unwrap().1;
+        assert!(contains(second_bind, hostile.as_bytes()));
+    }
+
+    #[test]
+    fn a_pipeline_inside_an_open_transaction_is_refused_and_sends_nothing() {
+        for status in *b"TE" {
+            let (mut client, mut server) = fake_connection();
+            client.tx_status = status;
+            let e = client
+                .query_pipelined("select $1", &[[Some("a")]])
+                .unwrap_err();
+            assert!(matches!(e, PgError::Protocol(_)), "{e}");
+            assert!(!client.is_broken());
+            server.set_nonblocking(true).unwrap();
+            let mut byte = [0u8; 1];
+            assert_eq!(
+                server.read(&mut byte).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "nothing was sent"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pipeline_whose_server_hangs_up_fails_whole_and_breaks_the_connection() {
+        let (mut client, mut server) = fake_connection();
+        server.write_all(&frame(b'C', b"INSERT 0 1\0")).unwrap();
+        server.write_all(&frame(b'Z', b"I")).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(client
+            .query_pipelined("select $1", &[[Some("a")], [Some("b")]])
+            .is_err());
+        assert!(client.is_broken());
     }
 
     /// A private socket directory under `TMPDIR`, removed on drop.

@@ -4,6 +4,7 @@
 //! There is no fallback to the system roots and no way to turn verification off. A server that does not offer TLS is an
 //! error, never a silent downgrade to plain text.
 
+use bytes::BytesMut;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -98,6 +99,86 @@ impl Stream {
         self.tcp().set_read_timeout(d)
     }
 
+    pub(crate) fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.tcp().set_nonblocking(on)
+    }
+
+    /// True while TLS records wait to reach the socket.
+    pub(crate) fn wants_write(&self) -> bool {
+        match self {
+            Stream::Plain(_) => false,
+            Stream::Tls(s) => s.conn.wants_write(),
+        }
+    }
+
+    /// On a nonblocking socket, write what goes now. Returns how many bytes of `data` were taken, and whether anything
+    /// moved. TLS holds taken bytes in its own buffer until the socket accepts them.
+    pub(crate) fn try_write(&mut self, data: &[u8]) -> io::Result<(usize, bool)> {
+        match self {
+            Stream::Plain(s) => {
+                if data.is_empty() {
+                    return Ok((0, false));
+                }
+                match s.write(data) {
+                    Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => Ok((n, true)),
+                    Err(e) if not_now(&e) => Ok((0, false)),
+                    Err(e) => Err(e),
+                }
+            }
+            Stream::Tls(s) => {
+                let taken = s.conn.writer().write(data)?;
+                let mut moved = taken > 0;
+                while s.conn.wants_write() {
+                    match s.conn.write_tls(&mut s.sock) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(_) => moved = true,
+                        Err(e) if not_now(&e) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok((taken, moved))
+            }
+        }
+    }
+
+    /// On a nonblocking socket, append what has arrived to `into`. Returns whether anything did. A closed peer is
+    /// `UnexpectedEof`.
+    pub(crate) fn try_read(&mut self, into: &mut BytesMut) -> io::Result<bool> {
+        let before = into.len();
+        let mut chunk = [0u8; 16 * 1024];
+        match self {
+            Stream::Plain(s) => match s.read(&mut chunk) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => into.extend_from_slice(&chunk[..n]),
+                Err(e) if not_now(&e) => {}
+                Err(e) => return Err(e),
+            },
+            Stream::Tls(s) => {
+                match s.conn.read_tls(&mut s.sock) {
+                    // The end of the stream. The reader below reports it once the plaintext is drained.
+                    Ok(0) => {}
+                    Ok(_) => {
+                        s.conn
+                            .process_new_packets()
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    }
+                    Err(e) if not_now(&e) => {}
+                    Err(e) => return Err(e),
+                }
+                loop {
+                    match s.conn.reader().read(&mut chunk) {
+                        Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                        Ok(n) => into.extend_from_slice(&chunk[..n]),
+                        Err(e) if not_now(&e) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Ok(into.len() > before)
+    }
+
     pub(crate) fn peer_closed(&self) -> bool {
         let socket = self.tcp();
         let Ok(old_timeout) = socket.read_timeout() else {
@@ -144,6 +225,14 @@ impl Stream {
         let conn = ClientConnection::new(cfg.config.clone(), name).map_err(io::Error::other)?;
         Ok(Stream::Tls(Box::new(StreamOwned::new(conn, sock))))
     }
+}
+
+/// A nonblocking call that could do nothing yet.
+fn not_now(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 impl Read for Stream {

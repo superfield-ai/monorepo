@@ -175,3 +175,35 @@ fn a_trusted_certificate_can_be_loaded_alongside_extra_text() {
         "the config prints without secrets"
     );
 }
+
+#[test]
+fn a_pipeline_over_tls_survives_a_refused_statement_and_outgrows_the_socket_buffers() {
+    let pg = start();
+    let ca = pg.enable_tls().unwrap();
+    let tls = TlsConfig::from_ca_pem(ca.as_bytes()).unwrap();
+    let mut c = Connection::connect_tls(&opts(&pg), &tls).unwrap();
+
+    let results = c
+        .query_pipelined("select $1::int", &[[Some("1")], [Some("no")], [Some("3")]])
+        .unwrap();
+    assert_eq!(
+        results[0].as_ref().unwrap().rows[0][0].as_deref(),
+        Some("1")
+    );
+    assert_eq!(results[1].as_ref().unwrap_err().sqlstate(), Some("22P02"));
+    assert_eq!(
+        results[2].as_ref().unwrap().rows[0][0].as_deref(),
+        Some("3")
+    );
+
+    // 1000 is melt-data's `MAX_READ_MANY`. Requests and refusals each carry the 16 KiB value.
+    let big = "x".repeat(16 * 1024);
+    let rows = vec![[Some(big.as_str())]; 1000];
+    let results = c.query_pipelined("select $1::int", &rows).unwrap();
+    assert_eq!(results.len(), 1000);
+    assert!(results
+        .iter()
+        .all(|r| r.as_ref().is_err_and(|e| e.sqlstate() == Some("22P02"))));
+    // The connection is usable, and blocking again.
+    assert_eq!(ssl_in_use(&mut c), "true");
+}

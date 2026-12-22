@@ -170,3 +170,78 @@ fn three_roles_on_three_databases() {
         .expect("cross-database login must fail");
     assert_eq!(e.sqlstate(), Some("42501"), "{e}");
 }
+
+#[test]
+fn a_pipeline_commits_each_statement_on_its_own_and_survives_a_refused_one() {
+    let pg = shared().scope();
+    let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
+    let mut c = pool.get(Duration::from_secs(5)).unwrap();
+    c.batch_execute("create temp table piped (n int, v text)")
+        .unwrap();
+    let hostile = "it's; drop table piped; -- \"select 1\" \\ \n é";
+    let rows: [[Option<&str>; 2]; 4] = [
+        [Some("1"), Some(hostile)],
+        [Some("not a number"), Some("refused")],
+        [Some("3"), None],
+        [Some("4"), Some("four")],
+    ];
+    let results = c
+        .query_pipelined("insert into piped values ($1::int, $2)", &rows)
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    for (i, result) in results.iter().enumerate() {
+        match result {
+            Err(e) if i == 1 => assert_eq!(e.sqlstate(), Some("22P02"), "{e}"),
+            Ok(r) if i != 1 => assert_eq!(r.affected(), Some(1)),
+            other => panic!("position {i}: {other:?}"),
+        }
+    }
+    // The same connection runs the next query, and every accepted row is stored under its own transaction.
+    let stored = c
+        .query("select n::text, v, xmin::text from piped order by n", &[])
+        .unwrap()
+        .rows;
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[0][1].as_deref(), Some(hostile), "byte for byte");
+    assert_eq!(stored[1][1], None);
+    let mut xmins: Vec<_> = stored.iter().map(|r| r[2].clone()).collect();
+    xmins.dedup();
+    assert_eq!(xmins.len(), 3, "each statement is its own transaction");
+
+    assert!(c
+        .query_pipelined::<[Option<&str>; 0]>("select 1", &[])
+        .unwrap()
+        .is_empty());
+
+    c.batch_execute("begin").unwrap();
+    assert!(c
+        .query_pipelined("insert into piped values ($1::int, $2)", &rows)
+        .is_err());
+    c.batch_execute("rollback").unwrap();
+    assert_eq!(
+        c.query("select count(*)::text from piped", &[])
+            .unwrap()
+            .rows[0][0]
+            .as_deref(),
+        Some("3")
+    );
+}
+
+/// 1000 is melt-data's `MAX_READ_MANY`. Each request and each refusal carries its 16 KiB value, so both directions far
+/// outgrow the socket buffers.
+#[test]
+fn a_pipeline_larger_than_the_socket_buffers_in_both_directions_completes() {
+    let pg = shared().scope();
+    let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
+    let mut c = pool.get(Duration::from_secs(5)).unwrap();
+    let big = "x".repeat(16 * 1024);
+    let rows = vec![[Some(big.as_str())]; 1000];
+    let results = c.query_pipelined("select $1::int", &rows).unwrap();
+    assert_eq!(results.len(), 1000);
+    for result in results {
+        let e = result.unwrap_err();
+        assert_eq!(e.sqlstate(), Some("22P02"));
+        assert!(e.to_string().len() > big.len(), "a large reply");
+    }
+    assert!(c.query("select 1", &[]).is_ok());
+}
