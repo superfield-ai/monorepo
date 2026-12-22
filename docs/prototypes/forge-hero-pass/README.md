@@ -8,7 +8,7 @@ This is a compile-only architecture proposal for [the forge prototype plan](../f
 - The second pass takes its scope from section 6 of the plan. Each breadcrumb names one of those features, with the section in parentheses.
 - Those feature ids exist in the plan document only. None is filed in the plan store, except `flowd-protected-install-on-hosted-platform`.
 - The live plan was only read. No canonical document was edited.
-- The Platform executable declared none of this in the pass. Built after it: `platform/src/forge_routes.rs` and `platform/src/forge_worker.rs` serve the library's forge when `PLATFORM_FORGE_CONFIG` is set. The variable is unset by default. No table and no hook was added.
+- The Platform executable declared none of this in the pass. Built after it: `platform/src/forge_routes.rs` and `platform/src/forge_worker.rs` serve the library's forge when `PLATFORM_FORGE_CONFIG` is set. The variable is unset by default. No table was added. Built later still: the existing `pre-receive` hook asks the trunk rule for a repository the configuration names, workflows are registered through ctl, and a landing waits on a verified receipt.
 
 ## Shape
 
@@ -25,7 +25,7 @@ This is a compile-only architecture proposal for [the forge prototype plan](../f
 | ctl      | `ctl/crates/rustc-cache/src/live_refs.rs`     | Entries sorted by reference, and who may write the store                                                                    |
 | Platform | `platform/src/forge/`                         | `code`, `workflows`, `ci`, `members`, `tickets`, `plan_client`, `queue`, `ci_memory`, `build_cache`, `pages`, `api`, `flow` |
 
-Comment-only breadcrumbs sit in `platform/src/refs.rs`, `platform/src/api_catalog.rs`, `ctl/crates/core/src/lanes.rs`, `ctl/crates/sandbox/src/backend.rs` and `ctl/crates/sandbox/src/protected_runner.rs`.
+Comment-only breadcrumbs sit in `ctl/crates/core/src/lanes.rs`, `ctl/crates/sandbox/src/backend.rs` and `ctl/crates/sandbox/src/protected_runner.rs`.
 
 Pre-existing code changed in three small ways. Ten library roots gained `pub mod` lines and comments. `Repo::with_objects_in_memory` was added to `crates/sharp/src/gitlib.rs`. Platform gained a dependency on `sharp` with default features (owner decision 8).
 
@@ -65,10 +65,10 @@ The walk reaches FastEnv through Melt. It does not reach ctl in code, or `melt_f
 
 ## Unsupported paths
 
-These have no value, so what needs them cannot run:
+These cannot be had today, so what needs them does not run:
 
-- `ci::ProtectedGreen`. `MergeEngine::land`, `MergeQueue::admit` and `RefMover::QueueLanding` need it.
-- `ci_memory::ProtectedReuse` in Platform.
+- `ci::ProtectedGreen`. `MergeEngine::land`, `MergeQueue::admit` and `RefMover::QueueLanding` need it. Only `ProtectedGreen::prove` makes one, from a protected flowd's receipt, and no host has a protected flowd.
+- `ci_memory::ProtectedReuse` in Platform. It has no value.
 
 These refuse on every call:
 
@@ -90,9 +90,11 @@ Known limits of the code that does work:
 
 Text outside this pass is now stale on that point: `crates/sharp/README.md`, a comment in `crates/sharp/Cargo.toml`, and the orphan code table of `docs/engineering-strategy.md`.
 
-**No call resolves a manifest digest.** The forge cannot file a run by registered workflow until one does.
+**A manifest digest is resolved per commit.** The pass found no call for it. ctl added `resolve-workflow`, and `platform/src/requests.rs` uses it.
 
-**A trunk rule needs an answer for an empty repository.** Under the rule as written nobody can make the first push.
+**The first push creates trunk.** The pass left this open. `trunk_rule` now lets a push create a trunk that does not exist yet and nothing more. `platform/docs/architecture.md` ("Protected refs", rule 1) already lands such a push.
+
+**ctl's trunk and the remote's trunk are two refs.** ctl composes and lands in its own checkout. A landing also needs the candidate on the Superfield remote, and nothing pushes it there.
 
 **The store records no commit and no ticket.** `forge-rustc-cache` logs a crate name and a process id. Freeing by reference and bytes per ticket both need more.
 
@@ -106,15 +108,15 @@ Text outside this pass is now stale on that point: `crates/sharp/README.md`, a c
 
 | Blocker                                                                                                                                                                                                                                                                                             | Owner        |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| Nothing of the forge verbs is tested on their final code. An answer reaches Sharp only through `forgectl-hosted-plan --sharp`. `forgectl queue-split` still merges with plain Git. Nothing calls `prepare_plain_push` when Platform creates a repository, and Sharp refuses a repository without it | Sharp        |
+| Nothing of the forge verbs is tested on their final code. An answer reaches Sharp only through `forgectl-hosted-plan --sharp`. `forgectl queue-split` still merges with plain Git. | Sharp        |
 | Nothing of the hosted plan and its queue is tested. Shared records are opt-in. The batched policy refuses                                                                                                                                                                                           | ctl          |
 | Two `queue-add` commands at once can lose a ticket on an unshared plan (`ctl/crates/core/src/plan/sidecar.rs:1005`)                                                                                                                                                                                 | ctl          |
-| Registration and shadow reuse are untested. The ctl adapter exposes neither over HTTP                                                                                                                                                                                                               | ctl          |
+| Registration and shadow reuse are untested. The ctl adapter exposes both over HTTP in its own branch                                                                                                                                                                                                               | ctl          |
 | `flowd-protected-install-on-hosted-platform` waits on a dedicated CI host                                                                                                                                                                                                                           | ctl, owner   |
 | No CI parity proof, no reflink observed inside a job, no complete step read record                                                                                                                                                                                                                  | FastEnv      |
 | No caller supplies a job host to a Melt flow. No route serves the drawn page                                                                                                                                                                                                                        | Melt         |
 | melt-flow has no named consumer (`melt/crates/melt-flow/Cargo.toml`)                                                                                                                                                                                                                                | owner        |
-| The hook, the queue's billing and a storage price                                                                                                                                                                                                                                                   | Platform     |
+| The queue's billing and a storage price                                                                                                                                                                                                                                                   | Platform     |
 | The canon edits of the plan's section 7                                                                                                                                                                                                                                                             | each feature |
 
 ## Retained versus throwaway
