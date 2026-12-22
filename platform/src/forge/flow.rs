@@ -1,7 +1,8 @@
 //! The one flow (forge plan §4.9), wired through every seam of this module.
 //!
 //! Throwaway synthesis. [`walk`] asks each seam in the order the plan gives and records what it answered. It is
-//! not a request handler, and nothing in the Platform executable calls it. Each record is one of four things: real
+//! not a request handler, and nothing in the Platform executable calls it. The executable uses only [`UNBUILT`], for the
+//! refusal of each seam that has no implementation. Each record is one of four things: real
 //! work a seam did, a named refusal, a value a reviewer assumed in place of a refused answer, or a step that could
 //! not be reached. Work done on an assumed value is marked, because it proves nothing about the real one.
 //!
@@ -23,7 +24,10 @@ use super::queue::{
     self, Candidate, Composed, Landed, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy,
     QueuedCandidate,
 };
-use super::tickets::{self, Criterion, OpenTicket, PlanStore, Template, Ticket, TicketState, WriteSet};
+use super::tickets::{
+    self, Criterion, CriterionAt, OpenTicket, PlanStore, Template, Ticket, TicketAt, TicketDetail,
+    TicketState, WriteSet,
+};
 use super::workflows::{self, RegisteredWorkflow, WorkflowDigest, WorkflowRegistry};
 use super::{ForgeError, ProjectRef, RepoRef, ReposRoot};
 use melt_runtime::forge_jobs::ForgeJobRole;
@@ -88,12 +92,12 @@ impl PlanStore for Unbuilt {
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
+        _: TicketAt<'_>,
         _: &BTreeMap<String, String>,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
     }
-    fn close(&self, _: &Command, _: &ProjectRef, _: &Ticket) -> Result<(), ForgeError> {
+    fn close(&self, _: &Command, _: &ProjectRef, _: TicketAt<'_>) -> Result<(), ForgeError> {
         Err(tickets::unbuilt())
     }
     fn read(&self, _: &ProjectRef, _: &str) -> Result<Ticket, ForgeError> {
@@ -102,12 +106,15 @@ impl PlanStore for Unbuilt {
     fn criteria(&self, _: &ProjectRef, _: &str) -> Result<Vec<Criterion>, ForgeError> {
         Err(tickets::unbuilt())
     }
+    fn detail(&self, _: &ProjectRef, _: &str) -> Result<TicketDetail, ForgeError> {
+        Err(tickets::unbuilt())
+    }
     fn complete_criterion(
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
-        _: &Criterion,
+        _: TicketAt<'_>,
+        _: CriterionAt<'_>,
         _: &str,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
@@ -116,8 +123,8 @@ impl PlanStore for Unbuilt {
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
-        _: &Criterion,
+        _: TicketAt<'_>,
+        _: CriterionAt<'_>,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
     }
@@ -125,8 +132,8 @@ impl PlanStore for Unbuilt {
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
-        _: &Criterion,
+        _: TicketAt<'_>,
+        _: CriterionAt<'_>,
         _: &str,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
@@ -135,7 +142,7 @@ impl PlanStore for Unbuilt {
         &self,
         _: &Command,
         _: &ProjectRef,
-        _: &Ticket,
+        _: TicketAt<'_>,
         _: &str,
     ) -> Result<Ticket, ForgeError> {
         Err(tickets::unbuilt())
@@ -158,7 +165,14 @@ impl MergeQueue for Unbuilt {
     fn park(&self, _: &ProjectRef, _: &Question) -> Result<(), ForgeError> {
         Err(queue::unbuilt())
     }
-    fn answer(&self, _: &Command, _: &ProjectRef, _: &Question, _: &str) -> Result<(), ForgeError> {
+    fn answer(
+        &self,
+        _: &Command,
+        _: &ProjectRef,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<(), ForgeError> {
         Err(queue::unbuilt())
     }
     fn question(&self, _: &ProjectRef, _: &str) -> Result<Option<Question>, ForgeError> {
@@ -427,8 +441,14 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
 
     // 1. An agent pushes a branch with plain Git. The push itself is Git ingress, which exists. Here the forge
     //    only reads what was pushed.
-    let branches = seams.code.branches(&input.repo, code::MAX_ROWS);
-    let commits = seams.code.commits(&input.repo, &input.branch, 20);
+    let branches = seams
+        .code
+        .branches(&input.repo, None, code::MAX_ROWS)
+        .map(|listing| listing.rows);
+    let commits = seams
+        .code
+        .commits(&input.repo, &input.branch, None, 20)
+        .map(|listing| listing.rows);
     t.ask(
         Step::Push,
         "code::CodeReader::branches",
@@ -967,13 +987,14 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
     //    The pages show answers only. An assumed value or a forecast never reaches a page.
     let human = Member::Browser {
         tenant,
-        role: BrowserRole::ProjectReader,
+        // Only the forge configuration grants the reader role (`config.rs`), and this walk has none.
+        role: BrowserRole::Billing,
     };
     t.ask(
         Step::Pages,
         "members::require_project_reader",
         false,
-        members::require_project_reader(&human),
+        members::require_project_reader(&human, &input.project),
         |()| "the browser may read this project".to_string(),
     );
     t.work(

@@ -87,8 +87,8 @@ ring = "0.17"
 # The TLS client settings that trust one private authority (`trust.rs`), for `sf` and the acceptance tests.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # The forge's merge engine (`src/forge/queue.rs`). Owner decision 8 of docs/prototypes/forge-prototype-plan.md,
-# 22 December 2026: Platform links Sharp directly, and `scripts/product-deps.toml` allows it. Only the isolated
-# library uses it.
+# 22 December 2026: Platform links Sharp directly, and `scripts/product-deps.toml` allows it. The executable
+# reaches it through the library, and only when `PLATFORM_FORGE_CONFIG` turns the forge on.
 sharp = { path = "../crates/sharp" }
 serde ={ version = "1", features = ["derive"] }
 serde_json = "1"

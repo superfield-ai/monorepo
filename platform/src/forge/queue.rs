@@ -18,9 +18,9 @@ use super::{Component, ForgeError, ProjectRef, RepoRef, ReposRoot, Unsupported};
 //           plan's queue calls (`plan_client`). Platform keeps the order it is told and computes with it.
 //           ctl also composes the candidate and lands it, on a pass in flowd's own ledger. Platform lands
 //           nothing without a protected receipt either (decision 2), so `admit` takes a `ProtectedGreen` too.
-// Status: implemented in the isolated library, compile only, untested, not wired. ctl's program
-//         `forgectl-hosted-plan` answers the client. Nothing starts it or builds a client, so `flow::Unbuilt`
-//         refuses. `admit` cannot be called: `ProtectedGreen` has no value.
+// Status: implemented, compile only, untested. `src/forge_worker.rs` serves `enter`, `leave`, `line`, `answer`,
+//         `question`, `candidate` and the policy when the forge is on. No route parks, composes or admits: those are
+//         the queue's own steps, and nothing runs them yet. `admit` cannot be called: `ProtectedGreen` has no value.
 //         `QueuePolicy` has one value because batching arrives after the serial queue.
 /// A project's queue policy. Serial only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,9 +90,9 @@ pub fn filing_for(tenant: Uuid, entry: &QueueEntry) -> Result<QueueFiling, Forge
 // Approach: a question is Sharp's open term under the ticket's name. The queue parks the ticket with it. The
 //           answer is a blob the agent pushed, kept by term so the next ticket that meets the same term does not
 //           ask again (`sharp-forge-server-resolutions`).
-// Status: `CandidateForecast::possible_questions` is implemented in the isolated library, untested, not wired.
-//         It lists text conflicts, which Sharp's ladder may still settle. `park`, `answer` and `question` are
-//         implemented in `plan_client`, compile only, untested, not wired.
+// Status: `CandidateForecast::possible_questions` is implemented, untested, not wired. It lists text conflicts, which
+//         Sharp's ladder may still settle. `answer` and `question` have routes (`src/forge_worker.rs`), compile only,
+//         untested. Nothing calls `park`, so a question exists only when ctl's own compose step parked a ticket.
 /// A conflict that needs an answer from one ticket's agent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Question {
@@ -121,7 +121,8 @@ pub trait MergeQueue {
         &self,
         by: &Command,
         project: &ProjectRef,
-        question: &Question,
+        ticket: &str,
+        term: &str,
         resolution_blob_oid: &str,
     ) -> Result<(), ForgeError>;
     /// The open question of a parked ticket.
@@ -161,8 +162,8 @@ pub trait MergeQueue {
 //         question, and lands a green candidate by compare-and-swap.
 // Approach: Platform owns this trait, so the forge does not depend on which Sharp verbs are in a build.
 //           `SharpEngine` is the Sharp-backed implementation, over `sharp::forge` in Sharp's default build.
-// Status: `write_set` and `forecast` are implemented in the isolated library, untested, not wired. They read a bare
-//         repository and write nothing. `compose` calls Sharp's gate in the sandbox and refuses
+// Status: `write_set` is implemented and served (`src/forge_worker.rs`), compile only, untested. `forecast` is
+//         implemented and not wired. Both read a bare repository and write nothing. `compose` calls Sharp's gate in the sandbox and refuses
 //         a repository without the push guard. Call it from a blocking thread. `land` cannot run: it takes a
 //         `ProtectedGreen`, which has no value.
 /// A text-only forecast of a candidate. It is not a candidate: nothing was compiled, and no commit exists.

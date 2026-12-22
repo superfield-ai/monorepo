@@ -14,7 +14,7 @@ use super::{Component, ForgeError, ProjectRef, Unsupported};
 //           because it links no ctl crate. This digest is not the `workflow_digest` of `POST /v1/ci/runs`: that
 //           one names a flowd manifest, which holds the commit, so it changes with every commit
 //           (`ci::ManifestDigest`).
-// Status: `RegisteredWorkflow::propose` is implemented in the isolated library, untested, not wired. Every
+// Status: `RegisteredWorkflow::propose` is implemented in the library, untested, not wired. Every
 //         `WorkflowRegistry` call refuses. flowd's policy file, edited by an operator, is still the only pin.
 /// A workflow version's name: `sha256:` and 64 lowercase hex characters, over the flow file's bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

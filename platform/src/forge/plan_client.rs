@@ -25,12 +25,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::members::Command;
 use super::ci::ProtectedGreen;
+use super::members::Command;
 use super::queue::{
     Composed, Landed, MergeQueue, Question, QueueEntry, QueuePolicy, QueuedCandidate,
 };
-use super::tickets::{Criterion, OpenTicket, PlanStore, Ticket, TicketState, Withdrawal};
+use super::tickets::{
+    Criterion, CriterionAt, OpenTicket, PlanStore, Ticket, TicketAt, TicketDetail, TicketState,
+    Withdrawal,
+};
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
 /// The contract's name. A copy of `forge_core::hosted_plan::HOSTED_PLAN_SCHEMA`.
@@ -44,9 +47,12 @@ const MAX_REPLY: u64 = 4 * 1024 * 1024;
 // Approach: one client implements both `PlanStore` and `MergeQueue`. The base URL must be an http loopback
 //           address, because the client sends no credential. A write's `call_id` is the agent and the command's
 //           own idempotency key, so a repeat is the same call.
-// Status: implemented in the isolated library, compile only, untested, not wired. Nothing builds one, and no setting names a base
-//         URL. ctl's program `forgectl-hosted-plan` answers it (`ctl/crates/hosted-plan`).
+// Status: implemented, compile only, untested. `config.rs` builds one per project from `PLATFORM_FORGE_CONFIG`, and
+//         `src/forge_worker.rs` calls it. ctl's program `forgectl-hosted-plan` answers it
+//         (`ctl/crates/hosted-plan`). Platform starts no such program: it needs a checkout with a plan store, which
+//         only the operator can name.
 /// The client. It holds no policy.
+#[derive(Debug)]
 pub struct HostedPlanClient {
     base: String,
     agent: ureq::Agent,
@@ -66,6 +72,13 @@ struct WireTicket {
 /// The part of a `read-ticket` reply that lists the criteria.
 #[derive(Deserialize)]
 struct WireCriteria {
+    criteria: Vec<Criterion>,
+}
+
+/// The part of a `read-ticket` reply that holds the ticket's text.
+#[derive(Deserialize)]
+struct WireDetail {
+    fields: BTreeMap<String, String>,
     criteria: Vec<Criterion>,
 }
 
@@ -189,9 +202,21 @@ impl HostedPlanClient {
             )
             .because(format!("{}: {}", text("error"), text("detail")))
             .into()),
+            // The configuration sends this project to a program that serves another one.
+            404 if doc["error"] == "unknown_project" => Err(ForgeError::failed(
+                "forge_plan_service_serves_another_project",
+                text("detail"),
+            )),
+            // Only a body with a stable name is the adapter's own refusal.
+            400..=499 if doc["error"].is_string() => Err(ForgeError::Refused {
+                status,
+                code: text("error"),
+                detail: text("detail"),
+                retryable: doc["retryable"] == true,
+            }),
             400..=499 => Err(ForgeError::failed(
                 "forge_plan_call_refused",
-                format!("{status} {}: {}", text("error"), text("detail")),
+                format!("the adapter answered {status} with no reason"),
             )),
             _ => Err(lost(format!("the adapter answered {status}"))),
         }
@@ -264,7 +289,7 @@ impl PlanStore for HostedPlanClient {
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
+        ticket: TicketAt<'_>,
         fields: &BTreeMap<String, String>,
     ) -> Result<Ticket, ForgeError> {
         let reply = self.write_call(
@@ -281,7 +306,12 @@ impl PlanStore for HostedPlanClient {
         ticket_in(&reply)
     }
 
-    fn close(&self, by: &Command, project: &ProjectRef, ticket: &Ticket) -> Result<(), ForgeError> {
+    fn close(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: TicketAt<'_>,
+    ) -> Result<(), ForgeError> {
         let reply = self.write_call(
             by,
             project,
@@ -305,12 +335,22 @@ impl PlanStore for HostedPlanClient {
         Ok(part::<WireCriteria>(&reply, "ticket", "ticket")?.criteria)
     }
 
+    fn detail(&self, project: &ProjectRef, id: &str) -> Result<TicketDetail, ForgeError> {
+        let reply = self.read_call(project, json!({ "call": "read-ticket", "ticket": id }))?;
+        let text = part::<WireDetail>(&reply, "ticket", "ticket")?;
+        Ok(TicketDetail {
+            ticket: ticket_in(&reply)?,
+            fields: text.fields,
+            criteria: text.criteria,
+        })
+    }
+
     fn complete_criterion(
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
-        criterion: &Criterion,
+        ticket: TicketAt<'_>,
+        criterion: CriterionAt<'_>,
         evidence: &str,
     ) -> Result<Ticket, ForgeError> {
         let reply = self.write_call(
@@ -333,8 +373,8 @@ impl PlanStore for HostedPlanClient {
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
-        criterion: &Criterion,
+        ticket: TicketAt<'_>,
+        criterion: CriterionAt<'_>,
     ) -> Result<Ticket, ForgeError> {
         let reply = self.write_call(
             by,
@@ -355,8 +395,8 @@ impl PlanStore for HostedPlanClient {
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
-        criterion: &Criterion,
+        ticket: TicketAt<'_>,
+        criterion: CriterionAt<'_>,
         evidence: &str,
     ) -> Result<Ticket, ForgeError> {
         let reply = self.write_call(
@@ -379,7 +419,7 @@ impl PlanStore for HostedPlanClient {
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
+        ticket: TicketAt<'_>,
         reason: &str,
     ) -> Result<Ticket, ForgeError> {
         let reply = self.write_call(
@@ -478,7 +518,8 @@ impl MergeQueue for HostedPlanClient {
         &self,
         by: &Command,
         project: &ProjectRef,
-        question: &Question,
+        ticket: &str,
+        term: &str,
         resolution_blob_oid: &str,
     ) -> Result<(), ForgeError> {
         let reply = self.write_call(
@@ -486,8 +527,8 @@ impl MergeQueue for HostedPlanClient {
             project,
             json!({
                 "call": "answer-question",
-                "ticket": question.ticket,
-                "term": question.term,
+                "ticket": ticket,
+                "term": term,
                 "resolution_blob": resolution_blob_oid,
                 "member": by.agent_id().to_string(),
             }),
@@ -496,7 +537,10 @@ impl MergeQueue for HostedPlanClient {
     }
 
     fn question(&self, project: &ProjectRef, ticket: &str) -> Result<Option<Question>, ForgeError> {
-        let reply = self.read_call(project, json!({ "call": "read-question", "ticket": ticket }))?;
+        let reply = self.read_call(
+            project,
+            json!({ "call": "read-question", "ticket": ticket }),
+        )?;
         part(&reply, "question", "question")
     }
 

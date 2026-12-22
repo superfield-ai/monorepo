@@ -5,11 +5,11 @@
 //       platform-forge-tickets, platform-forge-serial-queue, platform-forge-questions, platform-forge-build-store
 // Intent: every page reads from the public API, the API holds more than the pages show, and each new operation joins
 //         the authorized catalog.
-// Approach: each row here would become a row of `OPERATIONS` in the executable's `api_catalog.rs`, with its real gate,
-//           when its route is built. A read is offered to members and, once the project reader role exists, to
-//           browsers. A command is offered to members only.
-// Status: a plan of names, not a catalog. No route serves the proposed paths, `api_catalog.rs` lists none of them,
-//         and `GET /v1/catalog` is unchanged. Rows marked `Exists` name a route the executable already serves.
+// Approach: this table is the one list. `src/forge_routes.rs` registers a route for every row but `Exists` and applies
+//           its scope. `src/forge_worker.rs` answers each id. `api_catalog.rs` lists the `Served` rows. A read is
+//           offered to members and to project readers. A command is offered to members only. To build a `Refused` row,
+//           give `forge_worker.rs` a real answer for its id and mark the row `Served`.
+// Status: implemented, compile only, untested. Every row but `Exists` is off until `PLATFORM_FORGE_CONFIG` is set.
 /// Whether an operation reads or commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -17,14 +17,21 @@ pub enum Effect {
     Command,
 }
 
-/// Whether the route is served today.
+/// What the executable does with an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
-    /// Served by the Platform executable today.
+    /// Served by the Platform executable whether the forge is on or off. Another module owns the route.
     Exists,
-    /// Named by the plan. No route serves it.
-    Proposed,
+    /// Served when the forge is on.
+    Served,
+    /// Routed when the forge is on, and answered with the named refusal of what is missing. The catalog leaves it out.
+    Refused,
 }
+
+/// The session scope that reads a repository.
+const GIT_READ: Option<&str> = Some("git:read");
+/// The session scope that changes one. A ticket in the queue is on its way to trunk.
+const GIT_WRITE: Option<&str> = Some("git:write");
 
 /// One operation of the forge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +40,17 @@ pub struct ForgeOp {
     pub area: &'static str,
     pub effect: Effect,
     pub method: &'static str,
+    /// The route's template. A `:name` segment is one path segment, percent-encoded when it holds a `/`.
     pub path: &'static str,
     pub standing: Standing,
-    /// The seam in this library that the route would call.
+    /// The seam in this library that the route calls.
     pub seam: &'static str,
+    /// The session scope an agent needs beside `agent:self`.
+    pub scope: Option<&'static str>,
+    /// The command's request body, by the name `api_catalog.rs` gives its schema.
+    pub body: Option<&'static str>,
+    /// One line for the catalog.
+    pub summary: &'static str,
 }
 
 const fn read(
@@ -44,6 +58,8 @@ const fn read(
     area: &'static str,
     path: &'static str,
     seam: &'static str,
+    scope: Option<&'static str>,
+    summary: &'static str,
 ) -> ForgeOp {
     ForgeOp {
         id,
@@ -51,8 +67,11 @@ const fn read(
         effect: Effect::Read,
         method: "GET",
         path,
-        standing: Standing::Proposed,
+        standing: Standing::Served,
         seam,
+        scope,
+        body: None,
+        summary,
     }
 }
 
@@ -61,6 +80,9 @@ const fn command(
     area: &'static str,
     path: &'static str,
     seam: &'static str,
+    scope: Option<&'static str>,
+    body: Option<&'static str>,
+    summary: &'static str,
 ) -> ForgeOp {
     ForgeOp {
         id,
@@ -68,8 +90,11 @@ const fn command(
         effect: Effect::Command,
         method: "POST",
         path,
-        standing: Standing::Proposed,
+        standing: Standing::Served,
         seam,
+        scope,
+        body,
+        summary,
     }
 }
 
@@ -78,7 +103,13 @@ const fn exists(mut op: ForgeOp) -> ForgeOp {
     op
 }
 
-/// The operations of plan section 4.10. Paths of proposed rows are a proposal.
+const fn refused(mut op: ForgeOp) -> ForgeOp {
+    op.standing = Standing::Refused;
+    op
+}
+
+/// The operations of plan section 4.10, and the criterion and withdrawal calls the plan service already takes. A
+/// candidate and a question are named by their ticket, because that is how the plan service finds them.
 pub const OPERATIONS: &[ForgeOp] = &[
     // Code. The only command is a Git push, which is not an API operation.
     read(
@@ -86,46 +117,77 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "code",
         "/v1/repos/:owner/:name/branches",
         "code::CodeReader::branches",
+        GIT_READ,
+        "A repository's branches. Pages with limit and after.",
     ),
     read(
         "code.commits",
         "code",
         "/v1/repos/:owner/:name/branches/:branch/commits",
         "code::CodeReader::commits",
+        GIT_READ,
+        "A branch's commits: short id and subject. Pages with limit and after.",
     ),
     // Workflows.
-    read(
+    refused(read(
         "workflows.list",
         "workflows",
         "/v1/projects/:id/workflows",
         "workflows::WorkflowRegistry::list",
-    ),
-    read(
+        None,
+        "A project's registered workflows.",
+    )),
+    refused(read(
         "workflows.read",
         "workflows",
         "/v1/projects/:id/workflows/:digest",
         "workflows::WorkflowRegistry::read",
-    ),
-    command(
+        None,
+        "One registered workflow.",
+    )),
+    refused(command(
         "workflows.register",
         "workflows",
         "/v1/projects/:id/workflows",
         "workflows::WorkflowRegistry::register",
-    ),
+        None,
+        None,
+        "Register one version of a workflow.",
+    )),
     // CI.
-    read("ci.runs", "ci", "/v1/ci/runs", "ci::CiRuns::list"),
-    exists(read("ci.run", "ci", "/v1/requests/:id", "ci::RunRow")),
+    read(
+        "ci.runs",
+        "ci",
+        "/v1/ci/runs",
+        "ci::RunRow",
+        GIT_READ,
+        "The CI runs of the project named by project_id, newest first. Pages with limit and after.",
+    ),
+    exists(read(
+        "ci.run",
+        "ci",
+        "/v1/requests/:id",
+        "ci::RunRow",
+        None,
+        "One service request.",
+    )),
     exists(command(
         "ci.submit",
         "ci",
         "/v1/ci/runs",
         "ci::CiRuns::file",
+        None,
+        None,
+        "Submit a CI run of a commit.",
     )),
     exists(command(
         "ci.cancel",
         "ci",
         "/v1/requests/:id/cancel",
-        "none: the executable serves it",
+        "none: requests.rs serves it",
+        None,
+        None,
+        "Cancel a service request.",
     )),
     // Tickets.
     read(
@@ -133,48 +195,104 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "tickets",
         "/v1/projects/:id/tickets",
         "tickets::PlanStore::open_tickets",
+        None,
+        "A project's open tickets, by id. Pages with limit and after.",
     ),
     read(
         "tickets.read",
         "tickets",
         "/v1/projects/:id/tickets/:ticket",
-        "tickets::PlanStore::read",
+        "tickets::PlanStore::detail",
+        None,
+        "One ticket with its fields and criteria.",
     ),
     read(
         "tickets.write_set",
         "tickets",
         "/v1/projects/:id/tickets/:ticket/write-set",
         "queue::MergeEngine::write_set",
+        GIT_READ,
+        "The paths a ticket's branch changes since it left trunk.",
     ),
     read(
         "tickets.overlaps",
         "tickets",
         "/v1/projects/:id/tickets/:ticket/overlaps",
         "tickets::overlaps",
+        GIT_READ,
+        "The other open tickets that write the same paths. A warning, never a refusal.",
     ),
     command(
         "tickets.open",
         "tickets",
         "/v1/projects/:id/tickets",
         "tickets::PlanStore::open",
+        None,
+        Some("forge.ticket.open"),
+        "Open a ticket for a pushed branch. Needs an Idempotency-Key header.",
     ),
     command(
         "tickets.edit",
         "tickets",
         "/v1/projects/:id/tickets/:ticket",
         "tickets::PlanStore::edit",
+        None,
+        Some("forge.ticket.edit"),
+        "Change a ticket's fields at the revision read. Needs an Idempotency-Key header.",
     ),
     command(
         "tickets.close",
         "tickets",
         "/v1/projects/:id/tickets/:ticket/close",
         "tickets::PlanStore::close",
+        None,
+        Some("forge.ticket.at"),
+        "Close a ticket whose work is on trunk. Needs an Idempotency-Key header.",
     ),
-    command(
+    refused(command(
         "tickets.apply_template",
         "tickets",
         "/v1/projects/:id/tickets/:ticket/template",
         "tickets::Template::check",
+        None,
+        None,
+        "Apply a project's template to a ticket.",
+    )),
+    command(
+        "tickets.complete_criterion",
+        "tickets",
+        "/v1/projects/:id/tickets/:ticket/criteria/complete",
+        "tickets::PlanStore::complete_criterion",
+        None,
+        Some("forge.criterion.evidence"),
+        "Tick one acceptance criterion with what proves it. Needs an Idempotency-Key header.",
+    ),
+    command(
+        "tickets.reopen_criterion",
+        "tickets",
+        "/v1/projects/:id/tickets/:ticket/criteria/reopen",
+        "tickets::PlanStore::reopen_criterion",
+        None,
+        Some("forge.criterion.at"),
+        "Put a ticked criterion back to open. Needs an Idempotency-Key header.",
+    ),
+    command(
+        "tickets.set_criterion_evidence",
+        "tickets",
+        "/v1/projects/:id/tickets/:ticket/criteria/evidence",
+        "tickets::PlanStore::set_criterion_evidence",
+        None,
+        Some("forge.criterion.evidence"),
+        "Attach or replace what proves a criterion. Needs an Idempotency-Key header.",
+    ),
+    command(
+        "tickets.request_withdrawal",
+        "tickets",
+        "/v1/projects/:id/tickets/:ticket/withdrawal",
+        "tickets::PlanStore::request_withdrawal",
+        None,
+        Some("forge.ticket.withdrawal"),
+        "Ask the owner to drop a ticket. Needs an Idempotency-Key header.",
     ),
     // Queue.
     read(
@@ -182,56 +300,87 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "queue",
         "/v1/projects/:id/queue",
         "queue::MergeQueue::line",
+        None,
+        "The project's merge queue in order, and its policy. Pages with limit and after.",
     ),
     read(
         "queue.candidate",
         "queue",
-        "/v1/projects/:id/queue/candidates/:oid",
-        "queue::MergeEngine::forecast",
+        "/v1/projects/:id/queue/candidates/:ticket",
+        "queue::MergeQueue::candidate",
+        None,
+        "The candidate the queue holds for a ticket.",
+    ),
+    read(
+        "queue.questions",
+        "queue",
+        "/v1/projects/:id/queue/questions",
+        "queue::MergeQueue::question",
+        None,
+        "The open questions of tickets outside the line. Pages with after.",
     ),
     read(
         "queue.question",
         "queue",
-        "/v1/projects/:id/queue/questions/:term",
-        "queue::Question",
+        "/v1/projects/:id/queue/questions/:ticket",
+        "queue::MergeQueue::question",
+        None,
+        "The open question of one ticket.",
     ),
     command(
         "queue.enter",
         "queue",
         "/v1/projects/:id/queue",
         "queue::MergeQueue::enter",
+        GIT_WRITE,
+        Some("forge.queue.enter"),
+        "Enter a ticket at the head of its branch. Needs an Idempotency-Key header.",
     ),
     command(
         "queue.leave",
         "queue",
         "/v1/projects/:id/queue/:ticket/leave",
         "queue::MergeQueue::leave",
+        GIT_WRITE,
+        None,
+        "Take a ticket out of the queue. Needs an Idempotency-Key header.",
     ),
     command(
         "queue.answer",
         "queue",
-        "/v1/projects/:id/queue/questions/:term/answer",
+        "/v1/projects/:id/queue/questions/:ticket/answer",
         "queue::MergeQueue::answer",
+        GIT_WRITE,
+        Some("forge.queue.answer"),
+        "Answer a ticket's question with a blob the agent pushed. Needs an Idempotency-Key header.",
     ),
     command(
         "queue.set_policy",
         "queue",
         "/v1/projects/:id/queue/policy",
         "queue::MergeQueue::set_policy",
+        GIT_WRITE,
+        Some("forge.queue.policy"),
+        "Set the project's queue policy. Needs an Idempotency-Key header.",
     ),
     // Cache.
-    read(
+    refused(read(
         "cache.stats",
         "cache",
         "/v1/cache",
         "build_cache::BuildStore::stats",
-    ),
-    command(
+        None,
+        "What the tenant's build store holds.",
+    )),
+    refused(command(
         "cache.set_budget",
         "cache",
         "/v1/cache/budget",
         "build_cache::BuildStore::set_budget",
-    ),
+        None,
+        None,
+        "Set the size of the tenant's build store.",
+    )),
 ];
 
 /// The operation with this id.
@@ -239,7 +388,19 @@ pub fn operation(id: &str) -> Option<&'static ForgeOp> {
     OPERATIONS.iter().find(|op| op.id == id)
 }
 
-/// Whether a browser could ever be offered `op`. A command never is (owner decision 6).
+/// Whether a browser with the project reader role may use `op`. A command never is (owner decision 6).
 pub fn offered_to_browser(op: &ForgeOp) -> bool {
     op.effect == Effect::Read
+}
+
+/// Whether `path` is a path of `op`'s template.
+pub fn covers(op: &ForgeOp, path: &str) -> bool {
+    let (mut template, mut actual) = (op.path.split('/'), path.split('/'));
+    loop {
+        match (template.next(), actual.next()) {
+            (None, None) => return true,
+            (Some(want), Some(got)) if want.starts_with(':') || want == got => {}
+            _ => return false,
+        }
+    }
 }

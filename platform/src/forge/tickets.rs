@@ -15,9 +15,10 @@ use super::{Component, ForgeError, ProjectRef, Unsupported};
 //           HTTP contract. Platform keeps no plan of its own.
 //           A criterion is ticked with evidence, by forgectl's checklist commands and nothing else. An agent
 //           asks for a withdrawal. Only the owner drops a ticket.
-// Status: implemented in the isolated library, compile only, untested, not wired. ctl's program
-//         `forgectl-hosted-plan` answers the client. Nothing starts it or builds a client, so `flow::Unbuilt`
-//         refuses every ticket call.
+// Status: implemented, compile only, untested. `src/forge_worker.rs` calls it for the ticket routes when the forge is
+//         on. An operator starts ctl's program `forgectl-hosted-plan`, one per project, and names its address in the
+//         forge configuration (`config.rs`). A project with no address refuses by name. `flow::Unbuilt` still
+//         refuses every ticket call of the review walk.
 /// The six states. Most are derived, not set by hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TicketState {
@@ -134,6 +135,13 @@ impl Template {
                 errors.push(format!("the field {:?} is missing", field.name));
             }
         }
+        errors.extend(self.check_named(fields));
+        errors
+    }
+
+    /// Everything wrong with the fields an edit names. An edit may leave any field out.
+    pub fn check_named(&self, fields: &BTreeMap<String, String>) -> Vec<String> {
+        let mut errors = Vec::new();
         for (name, value) in fields {
             if !self.fields.iter().any(|f| f.name == *name) {
                 errors.push(format!("the template has no field {name:?}"));
@@ -172,6 +180,38 @@ pub struct Ticket {
     pub withdrawal: Option<Withdrawal>,
 }
 
+/// One ticket at the revision its writer read. A write needs no more of a ticket than this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TicketAt<'a> {
+    pub id: &'a str,
+    pub revision: &'a str,
+}
+
+impl Ticket {
+    pub fn at(&self) -> TicketAt<'_> {
+        TicketAt {
+            id: &self.id,
+            revision: &self.revision,
+        }
+    }
+}
+
+/// The name of one acceptance criterion of a ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CriterionAt<'a> {
+    pub group: &'a str,
+    pub item: &'a str,
+}
+
+/// One ticket with everything the plan service tells about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketDetail {
+    pub ticket: Ticket,
+    /// The template's fields by name.
+    pub fields: BTreeMap<String, String>,
+    pub criteria: Vec<Criterion>,
+}
+
 /// An agent's request that the owner drop a ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Withdrawal {
@@ -201,35 +241,42 @@ pub trait PlanStore {
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
+        ticket: TicketAt<'_>,
         fields: &BTreeMap<String, String>,
     ) -> Result<Ticket, ForgeError>;
-    fn close(&self, by: &Command, project: &ProjectRef, ticket: &Ticket) -> Result<(), ForgeError>;
+    fn close(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: TicketAt<'_>,
+    ) -> Result<(), ForgeError>;
     fn read(&self, project: &ProjectRef, id: &str) -> Result<Ticket, ForgeError>;
     fn criteria(&self, project: &ProjectRef, id: &str) -> Result<Vec<Criterion>, ForgeError>;
+    /// A ticket with its fields and criteria, from one read.
+    fn detail(&self, project: &ProjectRef, id: &str) -> Result<TicketDetail, ForgeError>;
     /// Tick `criterion`. `evidence` says what proves it, and a blank one is refused.
     fn complete_criterion(
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
-        criterion: &Criterion,
+        ticket: TicketAt<'_>,
+        criterion: CriterionAt<'_>,
         evidence: &str,
     ) -> Result<Ticket, ForgeError>;
     fn reopen_criterion(
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
-        criterion: &Criterion,
+        ticket: TicketAt<'_>,
+        criterion: CriterionAt<'_>,
     ) -> Result<Ticket, ForgeError>;
     /// Attach or replace what proves `criterion`. It ticks nothing.
     fn set_criterion_evidence(
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
-        criterion: &Criterion,
+        ticket: TicketAt<'_>,
+        criterion: CriterionAt<'_>,
         evidence: &str,
     ) -> Result<Ticket, ForgeError>;
     /// Take the ticket out of the queue, give up its claim, and ask the owner to drop it.
@@ -237,7 +284,7 @@ pub trait PlanStore {
         &self,
         by: &Command,
         project: &ProjectRef,
-        ticket: &Ticket,
+        ticket: TicketAt<'_>,
         reason: &str,
     ) -> Result<Ticket, ForgeError>;
     /// Every ticket that is not merged and not closed.
@@ -248,7 +295,7 @@ pub trait PlanStore {
 // Intent: Platform computes a ticket's write set and warns when another open ticket writes the same paths.
 // Approach: a write set from pushed commits is exact, at path level (`queue::SharpEngine::write_set`). Reads are
 //           unknown for a plain push, so a warning uses writes only.
-// Status: implemented in the isolated library, untested, not wired.
+// Status: implemented, compile only, untested. `src/forge_worker.rs` serves both when the forge is on.
 /// The paths a ticket's commits change since they left trunk. Path level only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteSet {

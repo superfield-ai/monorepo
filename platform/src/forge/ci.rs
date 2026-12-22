@@ -63,8 +63,9 @@ pub struct RunRef {
 // Intent: list a project's workflows and runs with what a reader needs and no logs.
 // Approach: a row copies what `GET /v1/requests/<id>` already shows for a CI request (`ci_runs.rs`, rule 7). The
 //           rows live in the executable's `service_requests` table, which only the executable can query.
-// Status: refuses. The row shapes are here and no reader fills them. A row is a copy for display. It is never
-//         proof of green: only `ProtectedGreen` is, and nothing can build one here.
+// Status: the list is implemented, compile only, untested. `src/forge_worker.rs` (`runs`) reads the rows from
+//         `service_requests`, because only the executable can. `CiRuns::list` here still refuses. A row is a copy for
+//         display. It is never proof of green: only `ProtectedGreen` is, and nothing can build one here.
 /// What a run's row says about its result. A display copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunView {
@@ -74,6 +75,9 @@ pub enum RunView {
         summary: String,
     },
     Canceled,
+    /// A cancel is asked for and not yet confirmed.
+    Canceling,
+    /// The result is not known. A success with no stored receipt is one of these, never a green.
     Unknown,
     /// The request succeeded and a protected receipt is stored for it. The digest is the receipt's.
     GreenByReceipt {
@@ -89,6 +93,7 @@ impl RunView {
             RunView::Running => "running",
             RunView::Failed { .. } => "failed",
             RunView::Canceled => "canceled",
+            RunView::Canceling => "canceling",
             RunView::Unknown => "unknown",
             RunView::GreenByReceipt { .. } => "green",
         }
@@ -100,7 +105,8 @@ impl RunView {
 pub struct RunRow {
     pub run: RunRef,
     pub commit: CommitRow,
-    pub manifest: ManifestDigest,
+    /// The digest admission pinned. `None` when the stored request holds none.
+    pub manifest: Option<ManifestDigest>,
     pub view: RunView,
 }
 
@@ -113,7 +119,9 @@ pub struct RunRow {
 //           `queue::MergeEngine::land` and `code::trunk_rule` accept.
 // Status: unreachable. The type has no value on purpose, so no code in this library can claim a green, and every
 //         path that needs one cannot run until the verifier is the producer. No protected flowd is installed on
-//         any host yet.
+//         any host yet. The executable is another crate and links this one, so a struct with a private field made
+//         only by a verifier in this crate is a proof the executable cannot forge. The verifier (`ci_runs.rs`,
+//         `verify`) is still in the executable and has to move here for that.
 /// Proof that a run is green by a protected receipt. It has no value in this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtectedGreen {}

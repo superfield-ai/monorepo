@@ -14,7 +14,7 @@ use super::{Component, ForgeError, Unsupported};
 //           that names the run it reuses. What Platform can do is forecast, for a reader and for an estimate:
 //           which files differ by meaning (`sharp::forge::equal_by_meaning`, for compiled Rust tests only), and
 //           which of them the check could see. The forecast is computed from the same commits, and it is never sent to flowd as a claim.
-// Status: `forecast` is implemented in the isolated library, untested, not wired. `plan_check` always answers
+// Status: `forecast` is implemented in the library, untested, not wired. `plan_check` always answers
 //         `Rerun`: `ProtectedReuse` has no value, because no reuse receipt exists. Nothing calls either from a run.
 /// What kind of check a workflow step is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

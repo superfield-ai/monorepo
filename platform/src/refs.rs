@@ -136,9 +136,9 @@ fn is_zero(oid: &str) -> bool {
 
 // Plan: platform-forge-trunk-rule (docs/prototypes/forge-prototype-plan.md §4.1 "Trunk rule" and "Gap")
 // Intent: only a queue landing moves trunk, so a push to the default branch is refused even as a fast-forward.
-// Approach: the check below would ask `forge::code::trunk_rule` (`src/forge/code.rs`, isolated library) for the
+// Approach: the check below would ask `forge::code::trunk_rule` (`src/forge/code.rs`, library) for the
 //           default branch, and gain a refusal for it beside `Delete` and `Force`.
-// Status: not wired. The rule is written in the isolated library, and this hook is unchanged: a fast-forward push
+// Status: not wired. The rule is written in the library, and this hook is unchanged: a fast-forward push
 //         to a protected ref still lands ("Protected refs", rule 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
