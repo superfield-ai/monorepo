@@ -1,12 +1,23 @@
-//! Records the files a step opens under its source folder, with inotify.
+//! Records the files a step opens under its source folder, with inotify, and closes what inotify cannot see.
 //!
 //! Mechanism: the caller's process watches every directory of the source volume's data directory on the host. A job
 //! sees that directory through a bind mount, so an open inside the job is an open of the same inode, and the watch
 //! reports it. This needs no privilege, loads no BPF program (N-4) and changes neither the launcher nor the job.
 //!
-//! What it cannot see is a fact of every record, so every record names it as a [`ReadGap`]: a `stat`, a failed
-//! lookup, a file outside the source folder, the clock, the network. Such a record is incomplete, and an incomplete
-//! record means the check runs again. No code path here makes a complete record today.
+//! inotify reports no `stat`, no failed lookup and no file outside the folder. Those are not watched. They are pinned:
+//!
+//! - inside the folder, every such answer comes from the tree's names and metadata, so the record holds a digest of
+//!   the whole tree ([`super::source_tree`]);
+//! - outside it, the caller states what the job sees ([`StepInputs`]): a digest of the image, command and settings,
+//!   and the other mounts, which must be empty.
+//!
+//! What nothing can observe from outside is the clock, random numbers, the kernel's own files, file times and the
+//! order of a listing. Only a person can say that a step does not depend on them. Without that statement the record
+//! names the gap. The record is complete only when no gap is left, and an incomplete record means the check runs again.
+//!
+//! Two ways were rejected. A seccomp notification or a tracer reads the path from the job's memory, and another thread
+//! can change it after the read, so it can miss a file. Answering the call for the job would go around the job's own
+//! Landlock rules.
 //!
 //! The record can hold more than the step read. Any process that opens a source file during the step is in it.
 
@@ -21,7 +32,7 @@ use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ForgeCiUnsupported, StepReadSet};
+use super::{source_tree, ForgeCiUnsupported, StepReadSet};
 
 /// How many directories one record watches. Watches are a budget the whole user shares.
 const MAX_DIRS: usize = 65_536;
@@ -30,6 +41,8 @@ const READS: u32 = libc::IN_OPEN | libc::IN_ACCESS;
 const CHANGES: u32 = libc::IN_CREATE
     | libc::IN_DELETE
     | libc::IN_MODIFY
+    | libc::IN_CLOSE_WRITE
+    | libc::IN_ATTRIB
     | libc::IN_MOVED_FROM
     | libc::IN_MOVED_TO
     | libc::IN_DELETE_SELF
@@ -40,11 +53,14 @@ const LOST: u32 = libc::IN_IGNORED | libc::IN_UNMOUNT;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadGap {
-    /// A `stat`, a `readlink`, an existence check or a failed lookup. inotify reports none of them.
+    /// A `stat`, a `readlink`, an existence check or a failed lookup, because the tree holds an entry its digest
+    /// cannot describe.
     MetadataNotObserved,
-    /// A file of the image, a tool, or a file of another volume.
+    /// A file of the image, a tool, or a file of another volume. The caller did not pin them, or a mount it called
+    /// empty was not.
     OutsideSourceNotObserved,
-    /// The clock, the environment and random numbers.
+    /// The clock, random numbers, the kernel's own files, file times and listing order. Nobody declared that the
+    /// step does not depend on them.
     AmbientInputNotObserved,
     /// The job could reach the network.
     NetworkNotObserved,
@@ -58,6 +74,24 @@ pub enum ReadGap {
     PathNotText,
     /// The step was not seen to end, so it may still read.
     StepNotEnded,
+    /// A file the step opened could not be read again for its digest.
+    ContentsNotRead,
+}
+
+/// What the caller states about everything the step can see besides its source folder. The default states nothing, and
+/// then no record is complete.
+#[derive(Debug, Clone, Default)]
+pub struct StepInputs {
+    /// A digest over everything else that decides the step: the pinned image, the command, the environment, the limits
+    /// and the mount paths. `None` when any of them is not pinned.
+    pub outside: Option<String>,
+    /// The host folder of each writable mount. Each must be empty before the job starts.
+    pub empty_at_start: Vec<PathBuf>,
+    /// The host folder of each other read-only mount. Each must be empty from the start to the end.
+    pub empty_throughout: Vec<PathBuf>,
+    /// A person declared that the step does not depend on the clock, on random numbers, on the kernel's own files, on
+    /// file times or on listing order.
+    pub declared_deterministic: bool,
 }
 
 /// What the caller knows about the step when it ends the record.
@@ -73,11 +107,16 @@ pub struct StepEnd {
 struct Seen {
     paths: BTreeSet<String>,
     gaps: BTreeSet<ReadGap>,
+    shape: Option<String>,
+    contents: Option<String>,
 }
 
 /// A running record. Begin it before the job starts, and finish it after the job's exit was observed.
 pub struct StepReadRecorder {
     step_id: String,
+    inputs: StepInputs,
+    /// The stamp of each folder of `inputs.empty_throughout` at the start. `None` when a stated folder was not empty.
+    still: Option<Vec<String>>,
     stop: File,
     thread: Option<JoinHandle<Seen>>,
 }
@@ -86,11 +125,26 @@ impl StepReadRecorder {
     /// Watch `source`, the source volume's data directory on the host. A folder that cannot be watched whole is
     /// refused: there is no record then, and no record means the check runs again.
     pub fn begin(source: &Path, step_id: &str) -> Result<Self, ForgeCiUnsupported> {
+        Self::begin_with(source, step_id, StepInputs::default())
+    }
+
+    /// [`Self::begin`] for a step whose other inputs the caller pinned.
+    pub fn begin_with(
+        source: &Path,
+        step_id: &str,
+        inputs: StepInputs,
+    ) -> Result<Self, ForgeCiUnsupported> {
         let refuse = |what: &str, e: &dyn std::fmt::Display| {
             ForgeCiUnsupported::StepReadsNotStarted(format!("{what}: {e}"))
         };
         let mut watcher =
             Watcher::open(source).map_err(|e| refuse("the source folder cannot be watched", &e))?;
+        let still = empty_stamps(&inputs.empty_at_start)
+            .and_then(|_| empty_stamps(&inputs.empty_throughout));
+        let source = source.to_path_buf();
+        // Read after the watches are in place, so a change from here on is either reported or moves the stamp.
+        let before = source_tree::read(&source).ok();
+        watcher.drain(false);
         // SAFETY: eventfd takes no pointer, and a non-negative result is a descriptor only this code owns.
         let stop = unsafe {
             let fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
@@ -99,18 +153,19 @@ impl StepReadRecorder {
             }
             File::from(OwnedFd::from_raw_fd(fd))
         };
-        let wake = stop
-            .try_clone()
-            .map_err(|e| refuse("no stop signal", &e))?;
+        let wake = stop.try_clone().map_err(|e| refuse("no stop signal", &e))?;
         let thread = std::thread::Builder::new()
             .name("step-reads".to_string())
             .spawn(move || {
                 watcher.run(&wake);
+                watcher.close(&source, before);
                 watcher.seen
             })
             .map_err(|e| refuse("no recorder thread", &e))?;
         Ok(Self {
             step_id: step_id.to_string(),
+            inputs,
+            still,
             stop,
             thread: Some(thread),
         })
@@ -119,14 +174,23 @@ impl StepReadRecorder {
     /// Stop watching and give the record. Events the kernel queued before this call are in it.
     pub fn finish(mut self, end: StepEnd) -> StepReadSet {
         let mut seen = self.stop().unwrap_or_else(|| Seen {
-            paths: BTreeSet::new(),
             gaps: BTreeSet::from([ReadGap::WatchLost]),
+            ..Seen::default()
         });
-        seen.gaps.extend([
-            ReadGap::MetadataNotObserved,
-            ReadGap::OutsideSourceNotObserved,
-            ReadGap::AmbientInputNotObserved,
-        ]);
+        if seen.shape.is_none() {
+            seen.gaps.insert(ReadGap::MetadataNotObserved);
+        }
+        if seen.contents.is_none() {
+            seen.gaps.insert(ReadGap::ContentsNotRead);
+        }
+        let still =
+            self.still.is_some() && empty_stamps(&self.inputs.empty_throughout) == self.still;
+        if self.inputs.outside.is_none() || !still {
+            seen.gaps.insert(ReadGap::OutsideSourceNotObserved);
+        }
+        if !self.inputs.declared_deterministic {
+            seen.gaps.insert(ReadGap::AmbientInputNotObserved);
+        }
         if end.had_network {
             seen.gaps.insert(ReadGap::NetworkNotObserved);
         }
@@ -138,6 +202,10 @@ impl StepReadRecorder {
             paths: seen.paths.into_iter().collect(),
             complete: seen.gaps.is_empty(),
             gaps: seen.gaps.into_iter().collect(),
+            shape: seen.shape,
+            contents: seen.contents,
+            outside: self.inputs.outside.take(),
+            declared_deterministic: self.inputs.declared_deterministic,
         }
     }
 
@@ -153,6 +221,18 @@ impl Drop for StepReadRecorder {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The stamp of each folder, or `None` when one of them holds anything or cannot be read.
+fn empty_stamps(dirs: &[PathBuf]) -> Option<Vec<String>> {
+    dirs.iter()
+        .map(|dir| {
+            if std::fs::read_dir(dir).ok()?.next().is_some() {
+                return None;
+            }
+            source_tree::read(dir).ok().map(|t| t.stamp)
+        })
+        .collect()
 }
 
 struct Watcher {
@@ -191,9 +271,8 @@ impl Watcher {
                 )));
             }
             let dir = source.join(&rel);
-            let gone = |e: &io::Error| {
-                e.kind() == io::ErrorKind::NotFound && !rel.as_os_str().is_empty()
-            };
+            let gone =
+                |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !rel.as_os_str().is_empty();
             match self.add_watch(&dir, &rel) {
                 Ok(()) => {}
                 Err(e) if gone(&e) => {
@@ -265,6 +344,21 @@ impl Watcher {
                 return;
             }
         }
+    }
+
+    /// After the step: read the tree and the opened files again, and then take what changed meanwhile. The opens this
+    /// makes are not the step's.
+    fn close(&mut self, source: &Path, before: Option<source_tree::Tree>) {
+        self.drain(true);
+        let paths: Vec<String> = self.seen.paths.iter().cloned().collect();
+        self.seen.contents = source_tree::contents(source, &paths).ok();
+        if let (Some(before), Ok(after)) = (before, source_tree::read(source)) {
+            if before.stamp != after.stamp {
+                self.seen.gaps.insert(ReadGap::TreeChanged);
+            }
+            self.seen.shape = Some(after.shape);
+        }
+        self.drain(false);
     }
 
     /// Read every queued event. With `record` false an open is dropped, and a change still counts. False when the

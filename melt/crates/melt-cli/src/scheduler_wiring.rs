@@ -2430,6 +2430,7 @@ pub(crate) mod tests {
                 // As the real version 1 server on a delivering launcher: a prepare's `launch_env` reaches the job.
                 launch_env: true,
                 map_user: false,
+                makes_mount_points: false,
             })
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {

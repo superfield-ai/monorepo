@@ -14,7 +14,7 @@ use crate::native_job::SourceMount;
 mod reads;
 mod run;
 
-pub use reads::{StepReadRecord, StepReadRecords, StepReads};
+pub use reads::{MountDirs, StepReadRecord, StepReadRecords, StepReads};
 pub use run::{
     cache_restore, CacheRestore, ForgeJobRequest, ForgeJobs, ForgeStanding, ForgeVolume,
     ForgeVolumes, PlannedForgeJob, VolumeBudget,
@@ -27,8 +27,9 @@ pub use run::{
 //           role but the trunk warm build (plan §4.7, item 4: only trunk writes it). `ForgeJobs` starts it through
 //           `native_job::NativeJobs`, with the two mounts beside the ones `JobSpec` names.
 // Status: implemented, compile only, untested. `plan` still always refuses, because CI parity is not proven.
-//         `ForgeJobs::plan` accepts a job only as advisory. The live server must have proven the job's profile, and
-//         no server proves `native-worker` today. No job has been submitted.
+//         `ForgeJobs::plan` accepts a job only as advisory. The live server must serve the job's profile. It serves
+//         `native-worker` by default and unproven, which `PlannedForgeJob::profile_is_proven` says. No job has been
+//         submitted.
 /// What a forge job is for. The role decides who may write the compile store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForgeJobRole {
@@ -122,7 +123,9 @@ pub fn plan(
 }
 
 /// The files one step of a job read, for CI memory of a check that is not a Rust test. `Ok` only with a
-/// complete record. Always refused: the runtime keeps no record. [`StepReadRecords::complete`] reads the kept ones.
+/// complete record. Always refused: the runtime keeps no record. [`StepReadRecords`] reads the kept ones, and
+/// [`StepReadRecords::same_inputs`] is the question a consumer must ask: the paths alone are not enough, because a step
+/// also sees names and sizes.
 pub fn complete_step_reads(
     incarnation: &str,
     step_id: &str,

@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 // Approach: the caller owns a `CommandJobs`, which starts a step's commands as a job and reads its exit. The port
 //           answers `Pending` with the job's incarnation as the handle, and `Finished` or `Failed` when the job ends.
 //           melt-flow links no runtime crate (`tests/boundary.rs`), so the implementation of `CommandJobs` over
-//           `melt_runtime::forge_jobs::ForgeJobs` belongs to the crate that links both.
-// Status: the port and the host's hook are implemented, compile only, untested. No caller supplies a
+//           `melt_runtime::forge_jobs::ForgeJobs` is `melt_flow_jobs::ForgeCommandJobs`, which links both.
+// Status: the port, the host's hook and that implementation are implemented, compile only, untested. No host installs a
 //         `CommandJobsSource`, so every host still refuses a `run` step. A `wait` step has no design here.
 
 /// The commands of one attempt of one `run` step.

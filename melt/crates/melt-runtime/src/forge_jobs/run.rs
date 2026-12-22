@@ -6,8 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use fastenv::backend::VolumeMount;
+use fastenv::backend::{DiskBound, VolumeMount};
 use fastenv::forge_ci::{self, CiJobNeeds, Reflink};
+use fastenv::native_foundation::{profile_standing, ProfileStanding};
+use sha2::{Digest, Sha256};
 
 use super::{refusal, ForgeJobRefusal, ForgeJobRole, ForgeJobVolumes};
 use crate::native_job::{
@@ -39,9 +41,85 @@ pub struct PlannedForgeJob {
     role: ForgeJobRole,
     job: JobSpec,
     mounts: Vec<VolumeMount>,
+    facts: HostFacts,
+}
+
+/// What the live server said about itself when the job was planned.
+#[derive(Debug, Clone, Copy, Default)]
+struct HostFacts {
+    profile_is_proven: bool,
+    disk_is_bounded: bool,
+    pins_image_root: bool,
 }
 
 impl PlannedForgeJob {
+    /// Whether the server serves the job's profile on a recorded run. False for `native-worker`, which it serves by
+    /// default with none.
+    pub fn profile_is_proven(&self) -> bool {
+        self.facts.profile_is_proven
+    }
+
+    /// Whether the server holds the job to its disk limit. Otherwise it only measures it.
+    pub fn disk_is_bounded(&self) -> bool {
+        self.facts.disk_is_bounded
+    }
+
+    /// A digest over everything the job's step can see besides its source and the files of its other mounts: the
+    /// image, the command, the environment, the settings and the mount paths. `None` when one of them is not pinned:
+    /// a server with no image admission, a credential, a network endpoint or a broker socket.
+    pub fn outside_inputs(&self) -> Option<String> {
+        // Every field is named, so a new one does not pass unseen.
+        let JobSpec {
+            id: _,
+            image_repository: _,
+            image_digest,
+            command,
+            env,
+            profile,
+            credentials_mode,
+            egress,
+            memory_bytes,
+            cpus,
+            pids,
+            disk_bytes,
+            wall_clock_secs,
+            source_mount,
+            output_mount,
+            broker_mount,
+            image_user,
+        } = &self.job;
+        if !self.facts.pins_image_root
+            || credentials_mode != "none"
+            || !egress.is_empty()
+            || broker_mount.is_some()
+        {
+            return None;
+        }
+        let mounts: Vec<_> = self
+            .mounts
+            .iter()
+            .map(|m| (&m.path, m.read_only))
+            .chain(source_mount.iter().map(|m| (&m.path, true)))
+            .chain(output_mount.iter().map(|m| (&m.path, false)))
+            .collect();
+        let all = serde_json::json!({
+            "image": image_digest,
+            "command": command,
+            "env": env,
+            "profile": profile,
+            "memory_bytes": memory_bytes,
+            "cpus": cpus,
+            "pids": pids,
+            "disk_bytes": disk_bytes,
+            "wall_clock_secs": wall_clock_secs,
+            "user": image_user.map(|u| (u.uid, u.gid)),
+            "mounts": mounts,
+        });
+        let digest = Sha256::digest(all.to_string().as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!("sha256:{hex}"))
+    }
+
     pub fn role(&self) -> ForgeJobRole {
         self.role
     }
@@ -115,8 +193,12 @@ impl<'a> ForgeJobs<'a> {
             }
         };
         refusals.extend(overlaps(job, &mounts));
+        let mut facts = HostFacts::default();
         match self.gaps(job) {
-            Ok(gaps) => refusals.extend(gaps),
+            Ok((gaps, said)) => {
+                refusals.extend(gaps);
+                facts = said;
+            }
             Err(e) => refusals.push(ForgeJobRefusal {
                 code: "forge-host-not-read",
                 message: e.to_string(),
@@ -129,6 +211,7 @@ impl<'a> ForgeJobs<'a> {
             role: *role,
             job: job.clone(),
             mounts,
+            facts,
         })
     }
 
@@ -138,8 +221,8 @@ impl<'a> ForgeJobs<'a> {
         self.jobs.start_with_mounts(&planned.job, &planned.mounts)
     }
 
-    /// The Docker gaps this job meets on the live server.
-    fn gaps(&self, job: &JobSpec) -> Result<Vec<ForgeJobRefusal>, JobError> {
+    /// The Docker gaps this job meets on the live server, and what the server says of itself.
+    fn gaps(&self, job: &JobSpec) -> Result<(Vec<ForgeJobRefusal>, HostFacts), JobError> {
         let caps = self.jobs.provider_capabilities()?;
         let needs = CiJobNeeds {
             profile: job.profile.clone(),
@@ -149,13 +232,20 @@ impl<'a> ForgeJobs<'a> {
             wall_clock_bound: true,
             ..CiJobNeeds::default()
         };
-        Ok(forge_ci::gaps_for(&caps, &needs)
+        let facts = HostFacts {
+            profile_is_proven: profile_standing(&caps.profiles, &job.profile)
+                == ProfileStanding::ServedOnRecordedRun,
+            disk_is_bounded: caps.disk == Some(DiskBound::Hard),
+            pins_image_root: forge_ci::pins_image_root(&caps),
+        };
+        let gaps = forge_ci::gaps_for(&caps, &needs)
             .into_iter()
             .map(|g| ForgeJobRefusal {
                 code: g.gap.code,
                 message: g.detail,
             })
-            .collect())
+            .collect();
+        Ok((gaps, facts))
     }
 }
 

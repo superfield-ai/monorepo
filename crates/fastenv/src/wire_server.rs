@@ -132,6 +132,7 @@ use crate::journal::{
 use crate::launcher::barrier::{
     ActivationGrant, Barrier, DeliveredFile, Held, HoldLauncher, JobDelivery, JobMounts,
 };
+use crate::launcher::mount_points;
 use crate::log_pipeline::{self, Monitoring, Pipeline, PipelineError};
 use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
 use crate::quota::volume::{Access, HandOver, JournalLiveness, Life, Liveness, Volumes};
@@ -492,6 +493,9 @@ pub struct Config {
     /// How the storage bound of this host was proven. `Observed` never claims
     /// a hard bound, and refuses a hostile-writer profile.
     pub storage: StorageCapability,
+    /// The project ids behind a `Hard` storage bound (`quota::projects`). With it, a job that could write a place
+    /// without a proven limit is refused, whatever else it asks. `None` everywhere else.
+    pub project_pool: Option<Arc<crate::quota::projects::ProjectPool>>,
     /// The nesting frames (`nest_wire`). `None` serves none of them and lists none of them in its
     /// capabilities: a client sees nesting as unsupported by name.
     pub nest: Option<Arc<crate::nest_wire::NestService>>,
@@ -609,6 +613,7 @@ impl Config {
             relay_resolver: None,
             readiness_wait_ms: 10_000,
             storage: StorageCapability::PROVEN_TODAY,
+            project_pool: None,
             nest: None,
             agent: false,
             agent_volumes: false,
@@ -1313,6 +1318,7 @@ impl Server {
             launch_env: launcher.delivers_env(),
             // An image identity is mapped exactly where the launcher says it maps one.
             map_user: launcher.maps_user(),
+            makes_mount_points: launcher.makes_mount_points(),
         };
 
         let activation = match &cfg.activation {
@@ -4836,6 +4842,14 @@ impl Server {
     ) -> Result<JobMounts, Refusal> {
         let refuse =
             |field: &str, reason: String, cap: &str| Refusal::new(field, &reason, Some(cap));
+        let makes_points = self.launcher.makes_mount_points();
+        let check_point = |root: &Path, target: &Path| {
+            if makes_points {
+                mount_points::present(root, target, false).map(|_| ())
+            } else {
+                check_mount_point(root, target)
+            }
+        };
         let mut mounts = JobMounts::default();
         if let Some(images) = &self.cfg.images {
             #[cfg(debug_assertions)]
@@ -4873,7 +4887,7 @@ impl Server {
             .ok_or_else(|| bad("unknown-volume"))?;
             let target = PathBuf::from(&m.path);
             if let Some(root) = &mounts.root {
-                check_mount_point(root, &target).map_err(|w| bad(&w))?;
+                check_point(root, &target).map_err(|w| bad(&w))?;
             }
             mounts.binds.push(crate::ns::Bind {
                 source,
@@ -4903,9 +4917,10 @@ impl Server {
                     return Err(bad("the data directory is missing"));
                 }
                 // The mount point must already be a real directory of the verified tree. Making
-                // it would change the immutable tree, so a missing one is refused.
+                // it would change the immutable tree, so a missing one is refused, unless the
+                // launcher makes it outside the tree.
                 if let Some(root) = &mounts.root {
-                    check_mount_point(root, &target).map_err(|w| bad(&w))?;
+                    check_point(root, &target).map_err(|w| bad(&w))?;
                 }
                 mounts.binds.push(crate::ns::Bind {
                     source,
@@ -4914,10 +4929,19 @@ impl Server {
                 });
             }
         }
+        if makes_points {
+            // Decided again here for all of them together, so the launcher's own refusal comes before
+            // anything is charged.
+            mount_points::missing(&mounts, spec.files.iter().map(|f| Path::new(&f.path)))
+                .map_err(|w| refuse("volumes", format!("mount-refused: {w}"), "volumes"))?;
+        }
+        if let Some(pool) = &self.cfg.project_pool {
+            admit_hard_disk(pool, spec, &mounts)?;
+        }
         // A file a pinned tree is to show must already be a plain file of the tree: the launcher binds
         // onto it and never creates one, because that would change the verified tree. A missing one is
         // refused here, before anything is charged or launched, rather than failing inside the setup.
-        if let Some(root) = &mounts.root {
+        if let Some(root) = mounts.root.as_ref().filter(|_| !makes_points) {
             for f in &spec.files {
                 check_file_point(root, Path::new(&f.path)).map_err(|w| {
                     refuse("files.path", format!("file-refused: {w}"), "file-delivery")
@@ -5819,6 +5843,48 @@ fn check_file_point(root: &Path, target: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Hold a server that declares a hard disk bound to it: every place `mounts` lets the job write has a proven
+/// limit, and together they fit the job's own disk limit. Memory-backed places count as memory.
+fn admit_hard_disk(
+    pool: &crate::quota::projects::ProjectPool,
+    spec: &ServiceSpec,
+    mounts: &JobMounts,
+) -> Result<(), Refusal> {
+    let refuse = |field: &str, why: String| {
+        Refusal::new(
+            field,
+            &format!("disk-not-bounded: {why}"),
+            Some("hard-disk-bound"),
+        )
+    };
+    if mounts.root.is_none() {
+        return Err(refuse(
+            "image",
+            "a job with no admitted image writes the shared workspace".to_owned(),
+        ));
+    }
+    let mut total = 0u64;
+    for b in mounts.binds.iter().filter(|b| !b.read_only) {
+        let bytes = pool
+            .bound_of(&b.source)
+            .map_err(|e| refuse("volumes", format!("{}: {e}", b.target.display())))?;
+        total = total.saturating_add(bytes);
+    }
+    match spec.limits.disk_bytes {
+        Some(limit) if total <= limit => Ok(()),
+        Some(limit) => Err(refuse(
+            "limits.disk_bytes",
+            format!(
+                "the job's writable volumes hold up to {total} bytes, over its limit of {limit}"
+            ),
+        )),
+        None => Err(refuse(
+            "limits.disk_bytes",
+            "the job states no limit".to_owned(),
+        )),
+    }
 }
 
 fn check_mount_point(root: &Path, target: &Path) -> Result<(), String> {

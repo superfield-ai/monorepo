@@ -36,9 +36,11 @@
 //!
 //! Evidence: `tests/native_job.rs` runs it against a stateful provider double (advisory). No real container ran.
 
+/// The identity of [`JobSpec::image_user`], so a caller can write one.
+pub use fastenv::backend::ImageIds;
 use fastenv::backend::{
     Backend, BackendError, Capabilities, Credentials, Cursor, DeploymentId, Envelope, EventStream,
-    ExitView, ImageIds, ImageRef, IncarnationId, Lifecycle, Limits, LogCursor, LogStream, Mutation,
+    ExitView, ImageRef, IncarnationId, Lifecycle, Limits, LogCursor, LogStream, Mutation,
     NetworkSpec, Next, Operation, OperationState, ReadTimeouts, Refusal, RequestId, Scope,
     ServiceId, ServiceSpec, SessionId, Snapshot, StreamItem, UnixStreamDialer, UnixTransport,
     VolumeMount, WireBackend, PROTOCOL_VERSION,
