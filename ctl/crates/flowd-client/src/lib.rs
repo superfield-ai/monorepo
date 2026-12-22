@@ -59,6 +59,26 @@ pub trait FlowdClient: Send + Sync {
         )))
     }
 
+    /// The workflow versions a project registered, newest first. It needs what registering needs.
+    async fn list_workflows(
+        &self,
+        _project_id: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflows, ClientError> {
+        Err(ClientError::Protocol(ProtocolError::UnsupportedProtocol(
+            "this client registers no workflow".to_string(),
+        )))
+    }
+
+    /// What flowd predicted in shadow about reuse. Every check still ran.
+    async fn reuse_predictions(
+        &self,
+        _project_id: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ReusePredictions, ClientError> {
+        Err(ClientError::Protocol(ProtocolError::UnsupportedProtocol(
+            "this client reads no reuse prediction".to_string(),
+        )))
+    }
+
     /// Ask flowd to answer this request with an earlier run's result. No receipt means it must run.
     async fn request_reuse(
         &self,
@@ -827,6 +847,58 @@ impl FlowdClient for GrpcFlowdClient {
             created: held.created,
             step_ids: held.step_ids,
         })
+    }
+
+    async fn list_workflows(
+        &self,
+        project_id: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflows, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::ListWorkflowsRequest {
+            project_id: project_id.to_string(),
+        };
+        let listed = self
+            .within_control_deadline(async {
+                let mut inner = self.inner.clone();
+                Ok(inner.list_workflows(self.control_request(req)).await?)
+            })
+            .await?
+            .into_inner();
+        let workflows = listed.workflows.into_iter();
+        Ok(forge_flowd_protocol::forge_host::RegisteredWorkflows {
+            workflows: workflows
+                .map(|w| forge_flowd_protocol::forge_host::RegisteredWorkflow {
+                    flow: forge_flowd_protocol::GateFlowPin {
+                        name: w.name,
+                        path: w.path,
+                        digest: w.version,
+                    },
+                    registered_by: w.registered_by,
+                    registered_at: w.registered_at,
+                    created: false,
+                    step_ids: w.step_ids,
+                })
+                .collect(),
+            more: listed.more,
+        })
+    }
+
+    async fn reuse_predictions(
+        &self,
+        project_id: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ReusePredictions, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::ReadReusePredictionsRequest {
+            project_id: project_id.to_string(),
+        };
+        let read = self
+            .within_control_deadline(async {
+                let mut inner = self.inner.clone();
+                let request = self.control_request(req);
+                Ok(inner.read_reuse_predictions(request).await?)
+            })
+            .await?
+            .into_inner();
+        serde_json::from_str(&read.predictions_json)
+            .map_err(|e| ClientError::InvalidResponse(format!("unreadable reuse predictions: {e}")))
     }
 
     async fn request_reuse(

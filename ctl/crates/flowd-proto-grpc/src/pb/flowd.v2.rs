@@ -555,6 +555,51 @@ pub struct RequestReuseResponse {
     #[prost(string, repeated, tag = "3")]
     pub rerun_because: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+/// The workflow versions a project registered, newest first. It needs what
+/// registering needs: the action `workflow.register`, and a session the
+/// operator's policy names.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListWorkflowsRequest {
+    #[prost(string, tag = "1")]
+    pub project_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListedWorkflow {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub version: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub registered_by: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "5")]
+    pub registered_at: u64,
+    #[prost(string, repeated, tag = "6")]
+    pub step_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListWorkflowsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub workflows: ::prost::alloc::vec::Vec<ListedWorkflow>,
+    /// True when older versions were left out.
+    #[prost(bool, tag = "2")]
+    pub more: bool,
+}
+/// What flowd predicted in shadow about reusing earlier results
+/// (flowd-reuse-receipt). Every check still runs. A prediction is a log line,
+/// never evidence.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadReusePredictionsRequest {
+    #[prost(string, tag = "1")]
+    pub project_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadReusePredictionsResponse {
+    /// One `forge_host::ReusePredictions`.
+    #[prost(string, tag = "1")]
+    pub predictions_json: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ContextGuarantee {
     #[prost(string, tag = "1")]

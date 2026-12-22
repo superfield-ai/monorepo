@@ -539,6 +539,54 @@ pub mod flowd_client {
                 .insert(GrpcMethod::new("flowd.v2.Flowd", "RequestReuse"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn list_workflows(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListWorkflowsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListWorkflowsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/flowd.v2.Flowd/ListWorkflows",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("flowd.v2.Flowd", "ListWorkflows"));
+            self.inner.unary(req, path, codec).await
+        }
+        pub async fn read_reuse_predictions(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReadReusePredictionsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReadReusePredictionsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/flowd.v2.Flowd/ReadReusePredictions",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("flowd.v2.Flowd", "ReadReusePredictions"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated client implementations.

@@ -13,6 +13,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use forge_flowd_protocol::forge_host::{
+    check_registration, RegisteredWorkflow, ResolvedWorkflow, ReusePredictions,
+    WorkflowRegistration,
+};
+use forge_flowd_protocol::GateFlowPin;
 use serde::{Deserialize, Serialize};
 
 use crate::evidence_reuse::digest_lines;
@@ -29,6 +34,10 @@ pub enum HostedPlanUnsupported {
     RecordsAreNodeLocal,
     /// The queue policy asks for batching, and the serial queue comes first.
     BatchingAfterSerial,
+    /// The program was started without a flowd to ask about workflows.
+    FlowdNotConfigured,
+    /// The flowd it asks was built before the call.
+    FlowdLacksCall,
 }
 
 impl HostedPlanUnsupported {
@@ -36,6 +45,8 @@ impl HostedPlanUnsupported {
         match self {
             HostedPlanUnsupported::RecordsAreNodeLocal => "hosted-plan-records-node-local",
             HostedPlanUnsupported::BatchingAfterSerial => "hosted-plan-batching-after-serial",
+            HostedPlanUnsupported::FlowdNotConfigured => "hosted-plan-flowd-not-configured",
+            HostedPlanUnsupported::FlowdLacksCall => "hosted-plan-flowd-lacks-call",
         }
     }
 }
@@ -49,6 +60,10 @@ impl fmt::Display for HostedPlanUnsupported {
             HostedPlanUnsupported::BatchingAfterSerial => {
                 "the queue is serial first, and batching arrives after it"
             }
+            HostedPlanUnsupported::FlowdNotConfigured => {
+                "forgectl-hosted-plan was started without --flowd, so it has no flowd to ask"
+            }
+            HostedPlanUnsupported::FlowdLacksCall => "the flowd behind it is too old for this call",
         };
         write!(f, "{}: {why}", self.code())
     }
@@ -56,7 +71,8 @@ impl fmt::Display for HostedPlanUnsupported {
 
 impl std::error::Error for HostedPlanUnsupported {}
 
-/// Why one call got no reply. Every variant but [`Failed`](Self::Failed) changed nothing.
+/// Why one call got no reply. Every variant but [`Failed`](Self::Failed) and [`FlowdFailed`](Self::FlowdFailed)
+/// changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostedPlanError {
     Unsupported(HostedPlanUnsupported),
@@ -89,6 +105,8 @@ pub enum HostedPlanError {
     },
     /// The store, the disk or git failed. Whether the call took effect is unknown.
     Failed(String),
+    /// flowd was asked and gave no usable answer. Whether the call took effect is unknown.
+    FlowdFailed(String),
 }
 
 impl HostedPlanError {
@@ -114,6 +132,7 @@ impl HostedPlanError {
             HostedPlanError::CallIdReused(_) => "call_id_reused",
             HostedPlanError::Refused { code, .. } | HostedPlanError::Forbidden { code, .. } => code,
             HostedPlanError::Failed(_) => "plan_store_failed",
+            HostedPlanError::FlowdFailed(_) => "flowd_call_failed",
         }
     }
 
@@ -123,6 +142,7 @@ impl HostedPlanError {
             self,
             HostedPlanError::LostWrite(_)
                 | HostedPlanError::Failed(_)
+                | HostedPlanError::FlowdFailed(_)
                 | HostedPlanError::Refused {
                     retryable: true,
                     ..
@@ -156,6 +176,7 @@ impl fmt::Display for HostedPlanError {
                 f.write_str(detail)
             }
             HostedPlanError::Failed(why) => write!(f, "the plan store failed: {why}"),
+            HostedPlanError::FlowdFailed(why) => write!(f, "flowd gave no answer: {why}"),
         }
     }
 }
@@ -329,9 +350,37 @@ pub enum HostedPlanCall {
     ReadQuestion {
         ticket: String,
     },
+    /// Register one workflow version with flowd. `flow.digest` is the sha256 of `file`, and it is the version's
+    /// name. flowd's policy decides, and a version gets no secret by it. The same bytes give the same version.
+    RegisterWorkflow {
+        flow: GateFlowPin,
+        /// The flow file, byte for byte. A flow file is UTF-8 text.
+        file: String,
+        member: String,
+    },
+    /// The manifest digest a run of `version` at `source_oid` has to pin. Nothing runs.
+    ResolveWorkflow {
+        version: String,
+        source_oid: String,
+    },
+    /// The versions this project registered, newest first.
+    ListWorkflows {},
+    /// What flowd predicted in shadow about reusing earlier results. Every check still ran.
+    ReadReusePredictions {},
 }
 
 impl HostedPlanCall {
+    /// Whether flowd answers the call. It then reads and writes no plan.
+    pub fn is_for_flowd(&self) -> bool {
+        matches!(
+            self,
+            HostedPlanCall::RegisterWorkflow { .. }
+                | HostedPlanCall::ResolveWorkflow { .. }
+                | HostedPlanCall::ListWorkflows {}
+                | HostedPlanCall::ReadReusePredictions {}
+        )
+    }
+
     /// Whether the call changes nothing.
     pub fn is_read(&self) -> bool {
         matches!(
@@ -342,6 +391,9 @@ impl HostedPlanCall {
                 | HostedPlanCall::ReadTicket { .. }
                 | HostedPlanCall::ReadQueue {}
                 | HostedPlanCall::ReadQueuePolicy {}
+                | HostedPlanCall::ResolveWorkflow { .. }
+                | HostedPlanCall::ListWorkflows {}
+                | HostedPlanCall::ReadReusePredictions {}
         )
     }
 }
@@ -598,6 +650,21 @@ pub enum HostedPlanReply {
         trunk_oid: String,
         tickets: Vec<String>,
     },
+    /// `registered_by` is the session flowd admitted, not the member who asked.
+    Workflow {
+        workflow: RegisteredWorkflow,
+    },
+    ResolvedWorkflow {
+        resolved: ResolvedWorkflow,
+    },
+    /// `more` is true when older versions were left out.
+    Workflows {
+        workflows: Vec<RegisteredWorkflow>,
+        more: bool,
+    },
+    ReusePredictions {
+        predictions: ReusePredictions,
+    },
 }
 
 fn is_hex(text: &str, len: usize) -> bool {
@@ -635,7 +702,31 @@ pub fn check(request: &HostedPlanRequest) -> Result<(), HostedPlanError> {
     match &request.call {
         HostedPlanCall::ListTickets {}
         | HostedPlanCall::ReadQueue {}
-        | HostedPlanCall::ReadQueuePolicy {} => Ok(()),
+        | HostedPlanCall::ReadQueuePolicy {}
+        | HostedPlanCall::ListWorkflows {}
+        | HostedPlanCall::ReadReusePredictions {} => Ok(()),
+        HostedPlanCall::RegisterWorkflow { flow, file, member } => {
+            named("member", member)?;
+            let registration = WorkflowRegistration {
+                project_id: request.project.clone(),
+                flow: flow.clone(),
+                registered_by: member.clone(),
+            };
+            check_registration(&registration, file.as_bytes())
+                .map_err(|e| HostedPlanError::Invalid(e.to_string()))
+        }
+        HostedPlanCall::ResolveWorkflow {
+            version,
+            source_oid,
+        } => {
+            if !GateFlowPin::digest_is_sha256(version) {
+                return invalid("version is not `sha256:` and 64 lowercase hex".into());
+            }
+            if !is_hex(source_oid, 40) && !is_hex(source_oid, 64) {
+                return invalid("source_oid is not a full commit id".into());
+            }
+            Ok(())
+        }
         HostedPlanCall::SetQueuePolicy { policy, member, .. } => {
             if let QueuePolicy::Serial {
                 split_budget: Some(0),
@@ -893,6 +984,13 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
         _ => Err(HostedPlanError::Invalid("the call is not a read".into())),
     }
 }
+
+// Plan: flowd-workflow-registration-by-call and flowd-reuse-receipt (forge plan §4.2, §4.6, §5 ctl; decision 5)
+// Intent: a hosted service that links no ctl crate registers, resolves and lists workflow versions, and reads what
+//         flowd predicted about reuse.
+// Approach: four calls of this contract carry flowd's own types (`forge_flowd_protocol::forge_host`). The program
+//           passes them to flowd under one enrolled session, and flowd's policy decides. No plan is read or written.
+// Status: implemented, compile only, untested. Refused by name unless the program was started with `--flowd`.
 
 // Plan: ctl-shared-batch-and-queue-records (forge plan §4.4 "Gap: many writers", §5 ctl)
 // Intent: two writers of one project's plan see the same queue order and the same batch records.

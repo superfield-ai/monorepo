@@ -9,6 +9,7 @@
 //!   plan refused the call: a stale revision, a lost write or a rule. `410` means the ticket is closed. `422` names
 //!   the bad field. `501` names what ctl has not built. All of these changed nothing. `500` means the store failed,
 //!   so the outcome is unknown and the same call may be sent again.
+//!   A call flowd answers gives the same codes: `403` is flowd's policy, and `500` is a flowd that gave no answer.
 //!
 //! Every error body holds `error`, a stable name, `detail` for a reader, and `retryable`: whether the same call,
 //! sent again unchanged, may succeed.
@@ -59,7 +60,7 @@ fn status_of(error: &HostedPlanError) -> u16 {
         | HostedPlanError::Refused { .. } => 409,
         HostedPlanError::Forbidden { .. } => 403,
         HostedPlanError::Unsupported(_) => 501,
-        HostedPlanError::Failed(_) => 500,
+        HostedPlanError::Failed(_) | HostedPlanError::FlowdFailed(_) => 500,
     }
 }
 

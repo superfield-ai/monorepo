@@ -22,6 +22,9 @@ use forge_core::{claim_state, ClaimState, Database, FeatureKind, FeatureStatus};
 use forge_workflow::hosted_queue::{self as queue, CandidateComposer, PlainGit};
 use forgectl::{now_secs, Commands};
 
+mod flowd_calls;
+pub use flowd_calls::FlowdCalls;
+
 /// The trailer that names a hosted call on the plan commit it made.
 pub const CALL_TRAILER: &str = "Hosted-Call";
 /// The trailer that digests the call, so one `call_id` cannot name two calls.
@@ -43,6 +46,8 @@ pub struct StoreService {
     store: PathBuf,
     /// Merges the tickets of a candidate.
     composer: Box<dyn CandidateComposer>,
+    /// The flowd that holds the project's workflows. `None` refuses those calls.
+    flowd: Option<FlowdCalls>,
     /// One write at a time in this process, so a repeat that arrives while the first is still running waits for it
     /// and then finds its record. Writers in other processes are the store's to arbitrate.
     writing: Mutex<()>,
@@ -74,6 +79,7 @@ impl StoreService {
             flags,
             store,
             composer: Box::new(PlainGit),
+            flowd: None,
             writing: Mutex::new(()),
         };
         if share_records {
@@ -107,6 +113,12 @@ impl StoreService {
     /// Compose candidates with `composer` in place of plain git, such as Sharp's.
     pub fn with_composer(mut self, composer: Box<dyn CandidateComposer>) -> StoreService {
         self.composer = composer;
+        self
+    }
+
+    /// Pass the workflow calls on to `flowd`.
+    pub fn with_flowd(mut self, flowd: FlowdCalls) -> StoreService {
+        self.flowd = Some(flowd);
         self
     }
 
@@ -194,6 +206,12 @@ impl PlanService for StoreService {
     fn serve(&self, request: &HostedPlanRequest) -> Answer {
         if request.project != self.project {
             return Err(HostedPlanError::UnknownProject(request.project.clone()));
+        }
+        if request.call.is_for_flowd() {
+            return match &self.flowd {
+                Some(flowd) => flowd.serve(&self.project, &request.call),
+                None => Err(HostedPlanUnsupported::FlowdNotConfigured.into()),
+            };
         }
         if request.call.is_read() {
             self.read(&request.call)
@@ -406,7 +424,14 @@ fn request_withdrawal(
     };
     let handoff = hosted_plan::with_withdrawal(&db.features[id].agent_handoff, &request)?;
     let id_of = || id.to_string();
-    run(db, Commands::SetHandoff { id: id_of(), handoff }, member)?;
+    run(
+        db,
+        Commands::SetHandoff {
+            id: id_of(),
+            handoff,
+        },
+        member,
+    )?;
     if let Some(holder) = holder {
         // As the holder, which was just checked, so no `--force` is needed.
         run_as(

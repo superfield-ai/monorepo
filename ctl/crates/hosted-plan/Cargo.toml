@@ -17,8 +17,11 @@ forge-git = { path = "../git" }
 forge-ci = { path = "../ci" }
 # The queue's rules and its composer (`forge_workflow::hosted_queue`).
 forge-workflow = { path = "../workflow" }
+# The workflow calls go to flowd (`flowd_calls`).
+forge-flowd-client = { path = "../flowd-client" }
+forge-flowd-protocol = { path = "../flowd-protocol" }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 
 [dev-dependencies]
 # The tests put a real in-process flowd behind the gate that `force-close` asks. Dev-only, as in forgectl.

@@ -16,19 +16,25 @@
 //! that failed where a reuse was predicted is a miss. A miss stops predictions for that step until the operator
 //! lists its execution id under `cleared_misses`. No receipt is issued from any of this.
 //!
+//! `ReadReusePredictions` reads the newest records back. The files are the sample an owner decides on:
+//! `reuse-shadow/<execution>.json` holds one record per run, and `reuse-misses/` holds every miss.
+//!
 //! The operator's list is needed and is not enough. Listing a step says that its result depends on the source tree
 //! and on nothing flowd cannot see. The shadow sample is what tests that statement. Only steps of the pinned gate
 //! are covered, because a registered workflow could give any step a listed name.
 
 use crate::execution::AttemptEngine;
 use forge_flowd_proto_grpc::durable::types::write_atomic;
-use forge_flowd_protocol::forge_host::{obstacles, ReuseAnswer, ReuseRequest, ReusedRun};
+use forge_flowd_protocol::forge_host::{
+    obstacles, PredictedCheck, PredictedRun, ReuseAnswer, ReusePredictions, ReuseRequest,
+    ReusedRun, REUSE_PREDICTIONS_SCHEMA,
+};
 use forge_flowd_protocol::{
     AttemptRecord, AttemptState, ExecutionManifest, GateFlowPin, OperationId, ProtocolError,
     RegisteredProject,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The refusal of every request to let a reuse stand for a run.
 pub const ENFORCE_REFUSED: &str = "reuse_enforcement_not_approved: a reuse stays in shadow and proves nothing. Turning \
@@ -38,6 +44,9 @@ pub const ENFORCE_REFUSED: &str = "reuse_enforcement_not_approved: a reuse stays
 /// Open flake audits are in the plan store, which flowd does not read.
 const FLAKE_AUDIT_UNKNOWN: &str =
     "unknown: flowd cannot see whether this step has an open flake audit";
+
+/// The most runs one read of the predictions names.
+pub const MAX_READ: usize = 100;
 
 /// The longest age an operator may allow.
 pub const MAX_AGE_HOURS: u64 = 24 * 30;
@@ -120,6 +129,25 @@ pub fn validate_grants(
         }
     }
     Ok(())
+}
+
+/// The `.json` files of `dir`, newest first. No folder is no file. An unfinished write has another ending.
+pub(crate) fn newest_json(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            files.push((entry.metadata()?.modified()?, path));
+        }
+    }
+    files.sort_by(|a, b| b.cmp(a));
+    Ok(files.into_iter().map(|(_, path)| path).collect())
 }
 
 /// The build stamp of this daemon, or why it names no exact build.
@@ -349,6 +377,65 @@ impl AttemptEngine {
             );
         }
         self.save_shadow(&shadow);
+    }
+
+    /// The newest [`MAX_READ`] runs with a prediction. A project with no `check_reuse` entry has none, and is
+    /// refused rather than answered with an empty list.
+    pub(crate) fn shadow_predictions(
+        &self,
+        project_id: &str,
+    ) -> Result<ReusePredictions, ProtocolError> {
+        self.project(project_id)?;
+        if self.reuse_grant(project_id).is_none() {
+            return Err(ProtocolError::PolicyDenied(format!(
+                "no reuse is predicted for project {project_id}: flowd's policy.yaml has no `check_reuse` entry for it"
+            )));
+        }
+        let dir = self.durable.storage_dir().join("reuse-shadow");
+        let files = newest_json(&dir)
+            .map_err(|e| ProtocolError::Unavailable(format!("{}: {e}", dir.display())))?;
+        let mut runs = Vec::new();
+        let (mut more, mut unreadable) = (false, 0);
+        for path in files {
+            let read = std::fs::read(&path).ok();
+            let Some(record) =
+                read.and_then(|bytes| serde_json::from_slice::<ShadowRecord>(&bytes).ok())
+            else {
+                unreadable += 1;
+                continue;
+            };
+            if record.project_id != project_id {
+                continue;
+            }
+            if runs.len() == MAX_READ {
+                more = true;
+                break;
+            }
+            let checks = record.steps.into_iter().map(|step| PredictedCheck {
+                step_id: step.step_id,
+                decision: step.decision,
+                because: step.because,
+                would_reuse: step.would_reuse,
+                passed: step.passed,
+                miss: step.miss,
+            });
+            runs.push(PredictedRun {
+                execution_id: record.execution_id,
+                source_oid: record.source_oid,
+                fingerprint: record.fingerprint,
+                decided_at: record.decided_at,
+                checks: checks.collect(),
+            });
+        }
+        Ok(ReusePredictions {
+            schema: REUSE_PREDICTIONS_SCHEMA.to_string(),
+            project_id: project_id.to_string(),
+            mode: "shadow".to_string(),
+            every_check_still_runs: true,
+            runs,
+            more,
+            unreadable,
+        })
     }
 
     /// Refuse to let a reuse stand for a run. Nothing here signs a reuse receipt.

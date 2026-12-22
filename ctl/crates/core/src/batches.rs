@@ -106,9 +106,20 @@ pub struct BatchRecord {
     /// The admission, once the batch landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed: Option<crate::lanes::AdmissionRecord>,
+    /// What merged the members, when it was not plain git. Absent for plain git, so those records keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<String>,
 }
 
+/// The composer of a record that names none.
+pub const PLAIN_GIT: &str = "plain-git";
+
 impl BatchRecord {
+    /// What merged the members of this batch.
+    pub fn composer(&self) -> &str {
+        self.composer.as_deref().unwrap_or(PLAIN_GIT)
+    }
+
     /// The branch that points at the tip.
     pub fn branch(&self) -> String {
         batch_branch(&self.name)

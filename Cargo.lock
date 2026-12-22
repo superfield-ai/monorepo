@@ -2465,6 +2465,8 @@ dependencies = [
  "forge-ci",
  "forge-core",
  "forge-flowd",
+ "forge-flowd-client",
+ "forge-flowd-protocol",
  "forge-git",
  "forge-workflow",
  "forgectl",

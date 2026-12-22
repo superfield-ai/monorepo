@@ -43,6 +43,10 @@ pub enum BatchCommands {
         /// Let each run go on after its first failure.
         #[arg(long)]
         no_fail_fast: bool,
+        /// The `sharp` program that merges the tickets. Needed for a candidate
+        /// Sharp composed, and refused for one plain git composed.
+        #[arg(long, value_name = "PROGRAM")]
+        sharp: Option<PathBuf>,
     },
 }
 
@@ -118,8 +122,21 @@ pub(crate) fn execute(db: &mut Database, command: BatchCommands, now: u64) -> Co
             ticket,
             budget,
             no_fail_fast,
+            sharp,
         } => {
-            use forge_workflow::hosted_queue::{split_failed, PlainGit};
+            use forge_workflow::hosted_queue::{
+                split_failed, CandidateComposer, PlainGit, SharpProgram,
+            };
+            let composer: Box<dyn CandidateComposer> = match sharp {
+                None => Box::new(PlainGit),
+                Some(path) => match std::fs::canonicalize(&path) {
+                    Ok(program) => Box::new(SharpProgram { program }),
+                    Err(e) => {
+                        eprintln!("queue-split: no_sharp_program: {}: {e}", path.display());
+                        return CommandOutcome::refused();
+                    }
+                },
+            };
             let Some(budget) = budget.or(db.queue_split_budget) else {
                 eprintln!(
                     "queue-split: no_split_budget: this project sets no split budget. Pass --budget <N>."
@@ -128,7 +145,7 @@ pub(crate) fn execute(db: &mut Database, command: BatchCommands, now: u64) -> Co
             };
             let options = forge_workflow::CiOptions { no_fail_fast };
             let dir = rules::repo_dir(db).map_or_else(|| PathBuf::from("."), PathBuf::from);
-            match split_failed(db, &PlainGit, &ticket, budget, options, &dir, now) {
+            match split_failed(db, composer.as_ref(), &ticket, budget, options, &dir, now) {
                 Ok(split) => {
                     println!(
                         "{}",
