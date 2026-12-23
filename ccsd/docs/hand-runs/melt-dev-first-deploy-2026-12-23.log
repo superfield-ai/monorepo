@@ -1,0 +1,262 @@
+# melt dev first deploy hand run, 2026-12-23T21:22:29Z, commit 6a0f56dab45e1f384feff4dd97b3384a4af874e7, 0 changed files
+# host: Linux 6.8.0-147-generic x86_64, user uid 1003, load 1.70 3.47 8.20; cgroup /user.slice/user-1003.slice/user@1003.service/tmux-spawn-3a7d53d1-6cd8-4c48-baba-c02c1548be41.scope
+# launcher: /usr/local/libexec/fastenv/fastenv-ns sha256 b79584168b4972ff
+# ccsd programs on PATH (ccsd, ccsd-ctl, ccsd-pg-broker, ccsd-seal-service): none
+# command: FASTENV_THROWAWAY_NS=/usr/local/libexec/fastenv/fastenv-ns FORGE_TEST_REQUIRE_PREREQS=1 cargo test -p melt-cli --test dev_run live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_spec -- --exact --nocapture
+
+warning: variable does not need to be mutable
+   --> ccsd/crates/core/src/programs/ccsd_proxy.rs:100:10
+    |
+100 |     let (mut defeat_skip_drop_counter, mut defeat_leak_request_line) = (false, false);
+    |          ----^^^^^^^^^^^^^^^^^^^^^^^^
+    |          |
+    |          help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> ccsd/crates/core/src/programs/ccsd_proxy.rs:100:40
+    |
+100 |     let (mut defeat_skip_drop_counter, mut defeat_leak_request_line) = (false, false);
+    |                                        ----^^^^^^^^^^^^^^^^^^^^^^^^
+    |                                        |
+    |                                        help: remove this `mut`
+
+warning: `ccsd-core` (lib) generated 2 warnings (run `cargo fix --lib -p ccsd-core` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.20s
+     Running tests/dev_run.rs (/drive2/home/lucas/tmp/monorepo-ci-user/dev-first-deploy/debug/deps/dev_run-4fa6e73cad15890d)
+
+running 1 test
+test live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_spec has been running for over 60 seconds
+dev: runtime root /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first
+dev: recording the native-service profile run with this launcher
+fastenv serve: relay of 1a17f2d8-ca5b-4331-a5d8-49b34460d9de: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+fastenv serve: relay of 35a058e3-d366-477c-8a35-f32bc8ca1dfd: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+fastenv serve: relay of 6291ff2e-f5bd-49ad-a795-94bce4674bfd: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+dev: conformance: provider=fastenv-native-throwaway kind=Native tier=grant evidence=Grant version=1 profile=native-service kernel=6.8.0-147-generic arch=x86_64 protected=false
+  adapter-contract-vectors                         refusal verified (8)
+  wire-refuses-unknown-fields-and-host-hooks       refusal verified (8)
+  egress-collector-is-never-automatic              refusal verified (3)
+  unproven-disk-bound-is-refused                   refusal verified (2)
+  retry-identity-duplicate-returns-recorded-state  asserted (9)
+  retry-identity-changed-body-is-refused           asserted (10)
+  retry-lost-reply-repeats-no-effect               asserted (9)
+  retry-uncertain-exec-is-never-rerun              asserted (22)
+  recovery-death-at-every-durable-boundary         asserted (164)
+  scope-and-incarnation-targeting                  asserted (20)
+  lifecycle-generations-and-incarnations           asserted (22)
+  activation-barrier-holds-application-code        asserted (12)
+  host-process-identity-is-pinned                  asserted (6)
+  events-replay-across-restart                     asserted (23)
+  grant-isolation                                  asserted (27)
+  authorization-enrolled-principals                asserted (16)
+  image-admission-at-native-and-ci-backends        asserted (16)
+  networking-declared-paths-and-denials            asserted (19)
+  storage-volumes-and-writer-fencing               asserted (19)
+  limits-oom-cpu-pids-and-observed-disk            asserted (37)
+  readiness-health-and-ingress                     asserted (25)
+  recovery-process-mount-pin-and-credential-inventories asserted (71)
+  events-retention-gap-is-explicit                 asserted (12)
+  verdict=Supported executed=23/23 assertions=560 refused_unsupported=0 skipped=0 not_covered=0 unknown=0 failed=0
+
+dev: started the node registry on 127.0.0.1:42281
+dev: started the fastenv server on /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/fe-952537-1/v1.sock with fastenv-ns /usr/local/libexec/fastenv/fastenv-ns
+dev: registered the volume pgdata for melt-deploy
+dev: registered the volume pg-app for melt-deploy
+dev: started ccsd-seal-service (pid 967028)
+dev: started ccsd (pid 967037)
+dev: applied policy epoch 1, sha256 a0e5086cd7c63e7c1cce71919ea3a17277e77241c1db5703545ab88fbd6059fd
+dev: imported the admin password to /melt/db/postgres
+dev: imported the first administrator's password to /carbonext/admin/first
+dev: started the admin broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/pg-admin/.s.PGSQL.6572 for role postgres on database superfield_app (pid 967070)
+dev: ccsd adopted its watcher token
+dev: ccsd ready store_id=78fbbc9ac3666565da52c84c3db6665d
+dev: deploying /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/database.yaml
+fastenv serve: relay of 77693513-fdc9-42e7-8f9b-8333058888f2: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+dev: initdb: imported layout /drive2/home/lucas/.cache/melt/images into the node registry as 127.0.0.1:42281/library/postgres@sha256:75adc2a65806c96bc0e59030230bfe3f1c1b0d6d8f8181a8913e2b8b53bdc166
+dev: postgres: imported layout /drive2/home/lucas/.cache/melt/images into the node registry as 127.0.0.1:42281/library/postgres@sha256:75adc2a65806c96bc0e59030230bfe3f1c1b0d6d8f8181a8913e2b8b53bdc166
+dev: job initdb: ran to exit 0
+dev: postgres: healthy
+dev: postgres: created at generation 1
+dev: release first-1 is reconciled
+dev: started the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/ccsd/init/postgres/.s.PGSQL.1 for role postgres on database postgres (pid 982759)
+dev: started the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/ccsd/init/superfield_app/.s.PGSQL.1 for role postgres on database superfield_app (pid 982778)
+dev: started the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/ccsd/init/superfield_analytics/.s.PGSQL.1 for role postgres on database superfield_analytics (pid 982797)
+dev: started the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/ccsd/init/superfield_audit/.s.PGSQL.1 for role postgres on database superfield_audit (pid 982816)
+dev: init-host: made the roles app_rw, analytics_w, audit_w and stored their passwords in CCSD
+dev: init-host: wrote /drive2/home/lucas/tmp/mdf952213-0/host/kms/master.keys
+dev: stopped the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/ccsd/init/superfield_audit/.s.PGSQL.1 (pid 982816)
+dev: stopped the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/ccsd/init/superfield_analytics/.s.PGSQL.1 (pid 982797)
+dev: stopped the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/ccsd/init/superfield_app/.s.PGSQL.1 (pid 982778)
+dev: stopped the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/ccsd/init/postgres/.s.PGSQL.1 (pid 982759)
+dev: deploying /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/dev.yaml
+fastenv serve: relay of 574579a4-28ff-4acc-8b9a-5365b023b29f: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+dev: pg_rotation app_rw: provisioned rotation admin app_rw_rotadm, group app_rw_grp and logins app_rw_blue (active) and app_rw_green, and stored /melt/db/app_rw-rotation and /melt/db/app_rw-rotation-admin in CCSD
+dev: pg_rotation app_rw: started ccsd-pg-broker in rotation mode at /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first/volumes/data/pg-app/.s.PGSQL.6571 (pair app_rw_blue and app_rw_green, group app_rw_grp)
+dev: pg_rotation app_rw: started the session supervisor (pid 986058), which renews the broker's session and rebinds it after a core restart
+dev: job initdb: skipped, run_once and the deployment record shows it ran to exit 0
+dev: initdb: imported layout /drive2/home/lucas/.cache/melt/images into the node registry as 127.0.0.1:42281/library/postgres@sha256:75adc2a65806c96bc0e59030230bfe3f1c1b0d6d8f8181a8913e2b8b53bdc166
+dev: postgres: imported layout /drive2/home/lucas/.cache/melt/images into the node registry as 127.0.0.1:42281/library/postgres@sha256:75adc2a65806c96bc0e59030230bfe3f1c1b0d6d8f8181a8913e2b8b53bdc166
+dev: api: imported layout /drive2/home/lucas/tmp/mdf952213-0/layout-app into the node registry as 127.0.0.1:42281/app@sha256:7c83a4b0c61075ce583760d4aedf065270249115a7f1e838348ce9ef95865bdf
+dev: postgres: adopted, nothing to change
+dev: api: healthy
+dev: api: created at generation 1
+dev: release first-1 is reconciled
+dev: up. melt dev stop ends the run
+
+dev: stopped the run of /drive2/home/lucas/tmp/mdu952213-1/melt-dev-first
+
+new logins 75 s after up: app_rw is Ok(Some("app_rw_blue")), postgres is Ok(Some("postgres"))
+status 75 s after up:
+dev status: ready
+pg_rotation app_rw: broker serving, session renewed at unix 1798061154 by supervisor pid 986058 (session renewed)
+
+the rotation broker [986039] was killed. Each different status since:
+exit Some(0), rotation brokers []:
+dev status: ready
+pg_rotation app_rw: broker serving, session renewed at unix 1798061154 by supervisor pid 986058 (session renewed)
+
+exit Some(0), rotation brokers [998800]:
+dev status: ready
+pg_rotation app_rw: broker serving, session renewed at unix 1798061170 by supervisor pid 986058 (rebound a new session and restarted the broker (the broker is not running))
+
+a status that did not exit 0 was seen before the restart: false
+status with the database server killed:
+pg_rotation app_rw: broker serving, session renewed at unix 1798061170 by supervisor pid 986058 (rebound a new session and restarted the broker (the broker is not running))
+dev status: not ready: postgres (Exited/Unobserved)
+
+dev: runtime root /drive2/home/lucas/tmp/mdu952213-1/melt-dev-onephase
+dev: recording the native-service profile run with this launcher
+fastenv serve: relay of 0a6b1b38-c37d-4f2e-8f57-0195ffacbc22: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+fastenv serve: relay of eab8edb8-f7c3-4001-abde-e40928000be6: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+fastenv serve: relay of a53f831d-e036-41ca-8979-4c0b43c9a990: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+dev: conformance: provider=fastenv-native-throwaway kind=Native tier=grant evidence=Grant version=1 profile=native-service kernel=6.8.0-147-generic arch=x86_64 protected=false
+  adapter-contract-vectors                         refusal verified (8)
+  wire-refuses-unknown-fields-and-host-hooks       refusal verified (8)
+  egress-collector-is-never-automatic              refusal verified (3)
+  unproven-disk-bound-is-refused                   refusal verified (2)
+  retry-identity-duplicate-returns-recorded-state  asserted (9)
+  retry-identity-changed-body-is-refused           asserted (10)
+  retry-lost-reply-repeats-no-effect               asserted (9)
+  retry-uncertain-exec-is-never-rerun              asserted (22)
+  recovery-death-at-every-durable-boundary         asserted (164)
+  scope-and-incarnation-targeting                  asserted (20)
+  lifecycle-generations-and-incarnations           asserted (22)
+  activation-barrier-holds-application-code        asserted (12)
+  host-process-identity-is-pinned                  asserted (6)
+  events-replay-across-restart                     asserted (23)
+  grant-isolation                                  asserted (27)
+  authorization-enrolled-principals                asserted (16)
+  image-admission-at-native-and-ci-backends        asserted (16)
+  networking-declared-paths-and-denials            asserted (19)
+  storage-volumes-and-writer-fencing               asserted (19)
+  limits-oom-cpu-pids-and-observed-disk            asserted (37)
+  readiness-health-and-ingress                     asserted (25)
+  recovery-process-mount-pin-and-credential-inventories asserted (71)
+  events-retention-gap-is-explicit                 asserted (12)
+  verdict=Supported executed=23/23 assertions=560 refused_unsupported=0 skipped=0 not_covered=0 unknown=0 failed=0
+
+dev: started the node registry on 127.0.0.1:38653
+dev: started the fastenv server on /drive2/home/lucas/tmp/mdu952213-1/melt-dev-onephase/fe-1000532-1/v1.sock with fastenv-ns /usr/local/libexec/fastenv/fastenv-ns
+dev: registered the volume pgdata for melt-deploy
+dev: registered the volume pg-app for melt-deploy
+dev: started ccsd-seal-service (pid 1010548)
+dev: started ccsd (pid 1010752)
+dev: applied policy epoch 1, sha256 c6cff4c65a715ba741a2e650396652930714488c899a92f48fefe052053c2e68
+dev: imported the admin password to /melt/db/postgres
+dev: imported the first administrator's password to /carbonext/admin/first
+dev: started the admin broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-onephase/pg-admin/.s.PGSQL.6572 for role postgres on database superfield_app (pid 1011093)
+dev: ccsd adopted its watcher token
+dev: ccsd ready store_id=a5cbc2c7c3a9595f64138a3c44b7f6f3
+dev: deploying /drive2/home/lucas/tmp/mdu952213-1/melt-dev-onephase/dev.yaml
+dev: refused: pg_rotation app_rw: the administrator's broker at /drive2/home/lucas/tmp/mdu952213-1/melt-dev-onephase/pg-admin/.s.PGSQL.6572 cannot reach its Postgres (this entry's upstream is 127.0.0.1:34143). The database is most likely not running, as after melt deploy stop or on a new host: pg_rotation and telemetry_readers provision before melt deploy starts any service. Run the database-alone step first: melt deploy a spec with only the database service and its setup jobs (deploy/database.yaml from melt new). Then give the broker a new session if its own has ended, and run melt deploy on this spec again. If the database does run, check the broker's --upstream. See melt/docs/design/deploy.md, "Redeploy after stop"
+dev: nothing was changed
+dev: error: melt deploy exited 2
+dev: tearing down
+dev: no process of the spec runs. Volumes, secrets and records stay
+dev: stopped the admin broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-onephase/pg-admin/.s.PGSQL.6572 (pid 1011093)
+dev: stopped ccsd (pid 1010752), its store closed cleanly
+dev: stopped ccsd-seal-service (pid 1010548)
+dev: removed /drive2/home/lucas/tmp/mdu952213-1/melt-dev-onephase/ccsd
+dev: stopped the node registry (pid 1010174)
+dev: stopped the fastenv server, cgroup /sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/fastenv-throwaway-1000532-1
+dev: removed /drive2/home/lucas/tmp/mdu952213-1/melt-dev-onephase
+dev: error: the supervisor ended (exit status: 1)
+
+dev: runtime root /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite
+dev: recording the native-service profile run with this launcher
+fastenv serve: relay of 6e0dc82d-5cd6-4066-ab95-5047d016ab9b: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+fastenv serve: relay of 665e2cc6-fa24-4dec-9dd1-9cb6a9cb7af6: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+fastenv serve: relay of 57db029c-02bc-47e6-b9de-6c0065699f57: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+dev: conformance: provider=fastenv-native-throwaway kind=Native tier=grant evidence=Grant version=1 profile=native-service kernel=6.8.0-147-generic arch=x86_64 protected=false
+  adapter-contract-vectors                         refusal verified (8)
+  wire-refuses-unknown-fields-and-host-hooks       refusal verified (8)
+  egress-collector-is-never-automatic              refusal verified (3)
+  unproven-disk-bound-is-refused                   refusal verified (2)
+  retry-identity-duplicate-returns-recorded-state  asserted (9)
+  retry-identity-changed-body-is-refused           asserted (10)
+  retry-lost-reply-repeats-no-effect               asserted (9)
+  retry-uncertain-exec-is-never-rerun              asserted (22)
+  recovery-death-at-every-durable-boundary         asserted (164)
+  scope-and-incarnation-targeting                  asserted (20)
+  lifecycle-generations-and-incarnations           asserted (22)
+  activation-barrier-holds-application-code        asserted (12)
+  host-process-identity-is-pinned                  asserted (6)
+  events-replay-across-restart                     asserted (23)
+  grant-isolation                                  asserted (27)
+  authorization-enrolled-principals                asserted (16)
+  image-admission-at-native-and-ci-backends        asserted (16)
+  networking-declared-paths-and-denials            asserted (19)
+  storage-volumes-and-writer-fencing               asserted (19)
+  limits-oom-cpu-pids-and-observed-disk            asserted (37)
+  readiness-health-and-ingress                     asserted (25)
+  recovery-process-mount-pin-and-credential-inventories asserted (71)
+  events-retention-gap-is-explicit                 asserted (12)
+  verdict=Supported executed=23/23 assertions=560 refused_unsupported=0 skipped=0 not_covered=0 unknown=0 failed=0
+
+dev: started the node registry on 127.0.0.1:43497
+dev: started the fastenv server on /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/fe-1014758-1/v1.sock with fastenv-ns /usr/local/libexec/fastenv/fastenv-ns
+dev: registered the volume pgdata for melt-deploy
+dev: registered the volume pg-app for melt-deploy
+dev: started ccsd-seal-service (pid 1022886)
+dev: started ccsd (pid 1022888)
+dev: applied policy epoch 1, sha256 3e09b6f9d5ab588e6fdf622bc43101a37927a59bb6342b6d72680af8fb4ef640
+dev: imported the admin password to /melt/db/postgres
+dev: imported the first administrator's password to /carbonext/admin/first
+dev: started the admin broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/pg-admin/.s.PGSQL.6572 for role postgres on database superfield_app (pid 1022920)
+dev: ccsd adopted its watcher token
+dev: ccsd ready store_id=f769bf4a3201cab051678758920fd7c1
+dev: deploying /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/database.yaml
+fastenv serve: relay of e9c85226-6e1f-4958-aa32-15e34afff8e5: pairs are reused, so slots bounds the connections at once (the launcher lists relay-pair-reuse)
+dev: initdb: imported layout /drive2/home/lucas/.cache/melt/images into the node registry as 127.0.0.1:43497/library/postgres@sha256:75adc2a65806c96bc0e59030230bfe3f1c1b0d6d8f8181a8913e2b8b53bdc166
+dev: postgres: imported layout /drive2/home/lucas/.cache/melt/images into the node registry as 127.0.0.1:43497/library/postgres@sha256:75adc2a65806c96bc0e59030230bfe3f1c1b0d6d8f8181a8913e2b8b53bdc166
+dev: job initdb: ran to exit 0
+dev: postgres: healthy
+dev: postgres: created at generation 1
+dev: release first-1 is reconciled
+dev: started the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd/init/postgres/.s.PGSQL.1 for role postgres on database postgres (pid 1035528)
+dev: started the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd/init/superfield_app/.s.PGSQL.1 for role postgres on database superfield_app (pid 1035547)
+dev: started the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd/init/superfield_analytics/.s.PGSQL.1 for role postgres on database superfield_analytics (pid 1035566)
+dev: started the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd/init/superfield_audit/.s.PGSQL.1 for role postgres on database superfield_audit (pid 1035585)
+dev: error: init-host: could not write secrets: Permission denied (os error 13)
+dev: tearing down
+dev: postgres: stopped e9c85226-6e1f-4958-aa32-15e34afff8e5
+dev: no process of the spec runs. Volumes, secrets and records stay
+dev: stopped the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd/init/superfield_audit/.s.PGSQL.1 (pid 1035585)
+dev: stopped the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd/init/superfield_analytics/.s.PGSQL.1 (pid 1035566)
+dev: stopped the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd/init/superfield_app/.s.PGSQL.1 (pid 1035547)
+dev: stopped the init broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd/init/postgres/.s.PGSQL.1 (pid 1035528)
+dev: stopped the admin broker /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/pg-admin/.s.PGSQL.6572 (pid 1022920)
+dev: stopped ccsd (pid 1022888), its store closed cleanly
+dev: stopped ccsd-seal-service (pid 1022886)
+dev: removed /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite/ccsd
+dev: stopped the node registry (pid 1022635)
+dev: stopped the fastenv server, cgroup /sys/fs/cgroup/user.slice/user-1003.slice/user@1003.service/fastenv-throwaway-1014758-1
+dev: removed /drive2/home/lucas/tmp/mdu952213-1/melt-dev-nowrite
+dev: error: the supervisor ended (exit status: 1)
+
+test live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_spec ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 430.29s
+
+# exit 0, 2026-12-23T21:29:39Z
