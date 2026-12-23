@@ -969,8 +969,8 @@ async fn a_request_through_the_supervised_proxy_reaches_the_upstream_with_the_re
     let sup = Supervisor::start_targets(
         core_socket,
         Programs {
-            pg_broker: PathBuf::new(),
-            proxy: env!("CARGO_BIN_EXE_ccsd-proxy").into(),
+            proxy: PathBuf::from(env!("CARGO_BIN_EXE_ccsd-proxy")).into(),
+            ..Default::default()
         },
         vec![Target::Proxy(workload)],
         Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_owned())),

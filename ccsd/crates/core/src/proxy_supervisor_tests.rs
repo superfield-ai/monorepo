@@ -102,8 +102,10 @@ fn fixture(tag: &str, script_tail: &str, targets: Vec<Target>) -> Fixture {
     let sink = Arc::clone(&lines);
     let sup = Supervisor::start_targets_for_test(
         PathBuf::from("/core.sock"),
-        PathBuf::from("/bin/sh"),
-        vec!["-c".into(), script.into(), "fake-proxy".into()],
+        ChildCommand {
+            program: "/bin/sh".into(),
+            leading: vec!["-c".into(), script.into(), "fake-proxy".into()],
+        },
         targets,
         Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_owned())),
         Defeat::default(),

@@ -4,9 +4,10 @@ pub(crate) const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--all
 [--frame-deadline-ms MS] [--profile development|hardened] [--store DIR (--store-id HEX32 | --create-store) \
 --seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
-[--pg-workload FILE ...] [--pg-broker-bin PATH] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
-[--proxy-bin PATH] [--fastenv FILE ...] [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS] \
-[--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]] \
+[--pg-workload FILE ...] [--pg-broker-bin PATH [--pg-broker-arg ARG ...]] [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...] \
+[--proxy-bin PATH [--proxy-arg ARG ...]] [--fastenv FILE ...] [--monitor FILE ...] \
+[--monitor-bin PATH [--monitor-arg ARG ...]] [--monitor-restart-ms MS] \
+[--audit-shipper FILE [--audit-shipper-bin PATH [--audit-shipper-arg ARG ...]] [--receipt-issuer-key HEX32:HEX64 ...]] \
 [--checkpoint-socket SOCKET --checkpoint-key HEX64 [--checkpoint-publisher-seed-file F] [--checkpoint-hardened]] \
 [--mcp-peer UID ...]] [--typed-sign FILE] [--remote-identity FILE]
    or: ccsd --socket PATH --allow-uid UID ... --store DIR --store-id HEX32 --migrate-from-software-kek KEKDIR \
@@ -74,19 +75,19 @@ pub(crate) struct StoreArgs {
     pub(crate) defeat_seal_fallback: bool,
     /// Workloads whose broker this daemon starts and supervises.
     pub(crate) workloads: Vec<WorkloadBroker>,
-    /// The broker program, when not the default.
-    pub(crate) broker_bin: Option<PathBuf>,
+    /// The broker program and its leading arguments, when not the default.
+    pub(crate) broker_bin: Option<ChildCommand>,
     /// Workloads whose proxy this daemon starts and supervises.
     pub(crate) proxy_workloads: Vec<ProxyWorkload>,
-    /// The proxy program, when not the default.
-    pub(crate) proxy_bin: Option<PathBuf>,
+    /// The proxy program and its leading arguments, when not the default.
+    pub(crate) proxy_bin: Option<ChildCommand>,
     /// The fastenv enrollment files: one, or one per workload account
     /// (`fastenv_watch`, "accounts: separate").
     pub(crate) fastenv: Vec<PathBuf>,
     /// Mandatory sources this daemon runs a monitor for.
     pub(crate) monitors: Vec<MonitorSpec>,
-    /// The monitor program, when not the default.
-    pub(crate) monitor_bin: Option<PathBuf>,
+    /// The monitor program and its leading arguments, when not the default.
+    pub(crate) monitor_bin: Option<ChildCommand>,
     /// First wait before a monitor that exited is started again.
     pub(crate) monitor_restart: Duration,
     /// The audit shipper, the pinned receipt issuer keys (ADR 0024).
@@ -496,6 +497,21 @@ pub(crate) fn valid_provider(p: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// The command of a role's `-bin` flag and its leading arguments. `None` means
+/// the default program, which takes no leading argument.
+fn child_command(
+    bin_flag: &str,
+    bin: Option<PathBuf>,
+    arg_flag: &str,
+    leading: Vec<OsString>,
+) -> Result<Option<ChildCommand>, String> {
+    match bin {
+        Some(program) => Ok(Some(ChildCommand { program, leading })),
+        None if leading.is_empty() => Ok(None),
+        None => Err(leading_needs_bin(arg_flag, bin_flag)),
+    }
+}
+
 pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut socket_path = None;
     let mut allowed_uids = BTreeSet::new();
@@ -541,11 +557,14 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
     let mut defeat_seal_fallback = false;
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
+    let mut broker_leading = Vec::new();
     let mut proxy_workloads: Vec<ProxyWorkload> = Vec::new();
     let mut proxy_bin = None;
+    let mut proxy_leading = Vec::new();
     let mut fastenv: Vec<PathBuf> = Vec::new();
     let mut monitors: Vec<MonitorSpec> = Vec::new();
     let mut monitor_bin = None;
+    let mut monitor_leading = Vec::new();
     let mut monitor_restart = RESTART_BACKOFF_MIN;
     let mut typed_sign = None;
     let mut remote_identity = None;
@@ -822,6 +841,10 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 broker_bin = Some(PathBuf::from(v));
                 store_flags.push("--pg-broker-bin");
             }
+            "--pg-broker-arg" => {
+                broker_leading.push(leading_arg("--pg-broker-arg", value()?)?);
+                store_flags.push("--pg-broker-arg");
+            }
             "--proxy-workload" => {
                 let w = proxy_workload_from_file(&value()?)?;
                 if proxy_workloads.iter().any(|o| o.workload == w.workload) {
@@ -849,6 +872,10 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 }
                 proxy_bin = Some(PathBuf::from(v));
                 store_flags.push("--proxy-bin");
+            }
+            "--proxy-arg" => {
+                proxy_leading.push(leading_arg("--proxy-arg", value()?)?);
+                store_flags.push("--proxy-arg");
             }
             "--fastenv" => {
                 let v = value()?;
@@ -883,6 +910,10 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                 }
                 monitor_bin = Some(PathBuf::from(v));
                 store_flags.push("--monitor-bin");
+            }
+            "--monitor-arg" => {
+                monitor_leading.push(leading_arg("--monitor-arg", value()?)?);
+                store_flags.push("--monitor-arg");
             }
             "--monitor-restart-ms" => {
                 monitor_restart = match value()?.parse::<u64>() {
@@ -921,6 +952,19 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args,
                     )
                 }
             };
+            let broker_bin = child_command(
+                "--pg-broker-bin",
+                broker_bin,
+                "--pg-broker-arg",
+                broker_leading,
+            )?;
+            let proxy_bin = child_command("--proxy-bin", proxy_bin, "--proxy-arg", proxy_leading)?;
+            let monitor_bin = child_command(
+                "--monitor-bin",
+                monitor_bin,
+                "--monitor-arg",
+                monitor_leading,
+            )?;
             for (flag, uids) in [
                 ("--admin", &admins),
                 ("--responder", &responders),
