@@ -1182,14 +1182,14 @@ fn session_keep_refuses_what_it_cannot_keep() {
 const GUIDE: &str = include_str!("../../../../melt/crates/melt-cli/templates/deploy-guide.md");
 
 /// Each broker the guide's steps start: its endpoint under `pg/`, and the role and database a login through it names.
-/// `health`, `seed` and `server` are the endpoints of the scaffold's deploy specs.
+/// `health`, `schema` and `server` are the endpoints of the scaffold's deploy specs.
 const GUIDE_BROKERS: [(&str, &str, &str); 7] = [
     ("health", USER, "postgres"),
     ("init-postgres", USER, "postgres"),
     ("init-superfield_app", USER, "superfield_app"),
     ("init-superfield_analytics", USER, "superfield_analytics"),
     ("init-superfield_audit", USER, "superfield_audit"),
-    ("seed", USER, "superfield_app"),
+    ("schema", USER, "superfield_app"),
     ("server", "app_rw", "superfield_app"),
 ];
 
@@ -1932,7 +1932,7 @@ impl GuideHost {
 /// The audit outcome of a renewal core refused as too early (`Refusal::RenewTooEarly`, runtime `refusal_code`).
 const RENEW_TOO_EARLY: u16 = OUTCOME_DENIED_BASE + 9;
 
-/// Criteria 1, 2 and 5 on the commands themselves: following the guide `melt new` writes, the seed job, the server and
+/// Criteria 1, 2 and 5 on the commands themselves: following the guide `melt new` writes, the schema job, the server and
 /// every administrator broker accept a login 90 seconds after the bind, and the signed audit holds one record for every
 /// renewal.
 #[test]
@@ -1971,7 +1971,7 @@ fn following_the_scaffold_guide_the_seed_job_connects_90_seconds_after_the_bind(
     assert_eq!(bound(&log).len(), GUIDE_BROKERS.len(), "{log}");
 }
 
-/// Defeat run: the same commands with the renewal taken out of `session keep`. Every login, the seed job's included, is
+/// Defeat run: the same commands with the renewal taken out of `session keep`. Every login, the schema job's included, is
 /// refused as expired 90 seconds after the bind.
 #[test]
 fn defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refused() {

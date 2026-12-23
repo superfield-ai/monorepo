@@ -48,7 +48,7 @@ A code change tests the packages it changes and the packages that depend on them
 
 - In force today: `ci/select-packages.sh` picks by the package graph ("Package-scoped merge runs" in [the strategy](../engineering-strategy.md)).
 - Planned: a package job starts only the test binaries whose inputs changed since a recorded pass. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`.
-- Planned: a document that no package embeds selects no extra package. Today it selects every package that embeds any document. Feature: `ci-select-packages-doc-edit-scope`.
+- In force today: a document outside every package selects only the packages that embed that exact file or declare it. A document no package embeds or declares selects no package. Feature: `ci-select-packages-doc-edit-scope`.
 
 ## Measuring waste
 
@@ -114,7 +114,7 @@ A state is `planned` or `in force`. A feature that lands a rule changes its row 
 | Lane picker, docs lane with no cargo, refusals on docs changes | `ci-docs-lane-without-cargo-and-docs-only-refusals`       | `scripts/ci-scope.sh`, `scripts/check-doc-facts.sh`  | `CI_LANES` in `scripts/ci-scope.sh`, `CI_DOCS_READER_TESTS` in `scripts/ci-gates.sh`, `CI_DOCS_GUARD` in `scripts/gate-packages.sh`                | planned  |
 | Tree proofs, failed-only reruns, closure selection             | `ci-tree-proofs-failed-only-reruns-and-closure-selection` | `scripts/gate-packages.sh`, `scripts/gate-proofs.py` | `CI_HOST_PROOFS` in `scripts/ci-gates.sh`, `CI_RERUN_FAILED_ONLY` in `scripts/gate-packages.sh`, `CI_CLOSURE_SELECT` in `scripts/gate-packages.sh` | planned  |
 | Run ledger and waste report                                    | `ci-run-ledger-and-waste-report`                          | `scripts/ci-waste.sh`                                | `CI_LEDGER` in `scripts/ci-gates.sh`                                                                                                               | planned  |
-| A document edit selects only its readers                       | `ci-select-packages-doc-edit-scope`                       | `ci/affected-packages.py`                            | none                                                                                                                                               | planned  |
+| A document edit selects only its readers                       | `ci-select-packages-doc-edit-scope`                       | `ci/affected-packages.py`                            | none                                                                                                                                               | in force |
 
 ## Rollback switches
 

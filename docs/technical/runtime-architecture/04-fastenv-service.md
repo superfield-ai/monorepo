@@ -134,4 +134,4 @@ Layer publication is atomic after hash and safe-unpack checks. Expanded trees ha
 
 ## Migration boundary
 
-Move reusable launcher, image, health, and sampler code from Melt with its applicable tests. Do not activate its root tier, ambient network behavior, or unsupported user mappings in native core. `testpg`, `testmail`, and `testrt` remain Melt clients. Chapter 12 gates each client's switch on actual compatibility and recovery evidence before deleting its old path.
+Move reusable launcher, image, health, and sampler code from Melt with its applicable tests. Do not activate its root tier, ambient network behavior, or unsupported user mappings in native core. `testpg` and `testrt` remain Melt clients. Chapter 12 gates each client's switch on actual compatibility and recovery evidence before deleting its old path.

@@ -9,13 +9,18 @@ default-run = "fastenv"
 
 # The grant-host datagram ingress test (tests/network_datagrams.rs) runs
 # `cargo build -p melt-quic --example relay_peer` for the server and client its jobs run. It is
-# a build edge and no link: fastenv links no melt crate.
+# a build edge and no link: fastenv links no melt crate. The tests that start the default
+# `fastenv` program build it from fastenv-cli (tests/support/fastenv_bin.rs).
 [package.metadata.ci]
-builds = ["melt-quic"]
+builds = ["melt-quic", "fastenv-cli"]
 
+# The full program, with the `redesign-pending` verbs. The default `fastenv` program is built from
+# the same main.rs by crates/fastenv-cli: Cargo has no per-target dependencies, so a clap-using
+# default bin here would link clap into every crate that links this library.
 [[bin]]
 name = "fastenv"
 path = "src/main.rs"
+required-features = ["redesign-pending"]
 
 # The namespace launcher the fastenv host grant covers. Ship only a static
 # build (scripts/build-fastenv-ns.sh); a dynamic build refuses to set up.
@@ -70,8 +75,8 @@ docker = []
 # default: the live server and every crate that links fastenv build without it. Its consumer is the
 # service seam of Stage 4 item 2, milestone M6 (docs/engineering-strategy.md section 8, "Orphan code
 # decisions"). `scripts/ci-gates.sh full` builds and tests it ("fastenv redesign-pending feature").
-# It adds no dependency.
-redesign-pending = []
+# It adds clap, which only the full program over these modules and `exec`'s `GuestNetworkMode` use.
+redesign-pending = ["dep:clap"]
 # Optional, experimental snapshot and resume of an org VM, with deduplicated storage
 # (`fastenv::vm_snapshot`, fastenv-vm-snapshot-resume-dedup). Off by default, and a second explicit
 # profile flag (`SnapshotProfile`) is still needed at run time. It adds no dependency: the hash is
@@ -80,7 +85,7 @@ vm-snapshot = []
 
 [dependencies]
 libcontainer = { version = "0.7", optional = true }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 serde = { workspace = true }
@@ -127,11 +132,9 @@ ccsd-protocol = { path = "../../ccsd/crates/protocol" }
 # step 5); the version hyper already brings into the lock.
 httparse = "1.10"
 # The node registry pull (src/node_registry.rs, `fastenv-serve-pulls-layout-from-node-registry`):
-# plain HTTP on loopback, and the OCI manifest and index file formats. An HTTP client and a
-# file format are imported, never written ("Buy versus build", steps 4 and 5); the versions
-# melt-runtime pins. No TLS feature: the registry is loopback only.
+# plain HTTP on loopback. An HTTP client is imported, never written ("Buy versus build",
+# steps 4 and 5); the version melt-runtime pins. No TLS feature: the registry is loopback only.
 ureq = { version = "2", default-features = false }
-oci-spec = { version = "0.10", default-features = false, features = ["image"] }
 
 # Integration tests that exercise only `redesign-pending` code: the GitHub Actions adapter in
 # ci_import, and the version 0 socket of `fastenv serve` (service::v0). Mixed files gate their own tests with #[cfg(feature = "redesign-pending")].

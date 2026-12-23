@@ -126,8 +126,13 @@ pub fn host_arch() -> &'static str {
 pub struct Image {
     pub layers: Vec<Vec<Entry>>,
     pub entrypoint: Vec<String>,
+    /// The config's `Cmd` and `WorkingDir`. Empty writes neither.
+    pub cmd: Vec<String>,
+    pub working_dir: String,
     pub env: Vec<String>,
     pub user: String,
+    /// The paths of the config's `Volumes`. Empty writes no `Volumes`.
+    pub volumes: Vec<String>,
     /// The `org.opencontainers.image.ref.name` written into `index.json`.
     pub tag: Option<String>,
     pub layer_media_type: &'static str,
@@ -138,8 +143,11 @@ impl Image {
         Image {
             layers,
             entrypoint: vec![],
+            cmd: vec![],
+            working_dir: String::new(),
             env: vec![],
             user: String::new(),
+            volumes: vec![],
             tag: None,
             layer_media_type: "application/vnd.oci.image.layer.v1.tar+gzip",
         }
@@ -192,7 +200,7 @@ pub fn write_image(layout: &Path, image: &Image) -> Built {
         );
         layer_digests.push(d);
     }
-    let config = json!({
+    let mut config = json!({
         "architecture": host_arch(),
         "os": "linux",
         "config": {
@@ -202,6 +210,20 @@ pub fn write_image(layout: &Path, image: &Image) -> Built {
         },
         "rootfs": {"type": "layers", "diff_ids": diff_ids},
     });
+    if !image.cmd.is_empty() {
+        config["config"]["Cmd"] = json!(image.cmd);
+    }
+    if !image.working_dir.is_empty() {
+        config["config"]["WorkingDir"] = json!(image.working_dir);
+    }
+    if !image.volumes.is_empty() {
+        config["config"]["Volumes"] = image
+            .volumes
+            .iter()
+            .map(|v| (v.clone(), json!({})))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
     let config_bytes = serde_json::to_vec(&config).unwrap();
     let (config_digest, config_size) = put_blob(layout, &config_bytes);
     let manifest = json!({

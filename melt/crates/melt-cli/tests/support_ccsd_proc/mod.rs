@@ -28,15 +28,20 @@ pub fn unhex16(s: &str) -> [u8; 16] {
 
 // ---- the binaries ------------------------------------------------------------
 
-/// A binary of `ccsd-core`, built once per test process with cargo.
+/// A binary of `ccsd-core` or `ccsd-audit`, built once per test process with cargo.
 pub fn ccsd_bin(name: &'static str) -> PathBuf {
     static BINS: OnceLock<Mutex<BTreeMap<&'static str, PathBuf>>> = OnceLock::new();
     let mut map = BINS.get_or_init(Default::default).lock().unwrap();
     map.entry(name)
         .or_insert_with(|| {
+            let package = if name.starts_with("ccsd-audit-") || name == "ccsd-checkpoint-store" {
+                "ccsd-audit"
+            } else {
+                "ccsd-core"
+            };
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
             let out = Command::new(cargo)
-                .args(["build", "-q", "-p", "ccsd-core", "--bin", name])
+                .args(["build", "-q", "-p", package, "--bin", name])
                 .arg("--message-format=json")
                 .current_dir(env!("CARGO_MANIFEST_DIR"))
                 .stderr(Stdio::inherit())
@@ -44,7 +49,7 @@ pub fn ccsd_bin(name: &'static str) -> PathBuf {
                 .expect("run cargo build for a ccsd binary");
             assert!(
                 out.status.success(),
-                "cargo build -p ccsd-core --bin {name} failed"
+                "cargo build -p {package} --bin {name} failed"
             );
             let stdout = String::from_utf8(out.stdout).unwrap();
             let suffix = format!("/{name}");
@@ -192,8 +197,12 @@ pub struct SealService {
 impl SealService {
     /// Starts the service with its KEK in `dir/key` and its socket at `dir/seal.sock`.
     pub fn start(dir: &Path) -> SealService {
+        SealService::start_as(Command::new(ccsd_bin("ccsd-seal-service")), dir)
+    }
+
+    /// [`SealService::start`] with `cmd` as the service's program, such as `melt cred seal-service`.
+    pub fn start_as(mut cmd: Command, dir: &Path) -> SealService {
         let (key_dir, socket) = (dir.join("key"), dir.join("seal.sock"));
-        let mut cmd = Command::new(ccsd_bin("ccsd-seal-service"));
         cmd.arg("--dir")
             .arg(&key_dir)
             .arg("--socket")

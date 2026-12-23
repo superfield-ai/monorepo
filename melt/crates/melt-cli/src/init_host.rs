@@ -434,7 +434,7 @@ const CCSD_RULE_PATH_BYTES: usize = 128;
 const CCSD_SIGNING_KEY_PREFIX: &str = "/ccsd/signing-keys/";
 
 /// Why CCSD cannot take `path` for the keyring, or `None` when it can: it would store nothing there, or no release rule
-/// could name it. These are CCSD core's rules, repeated here because the melt binary links no `ccsd-core`. The test
+/// could name it. These are CCSD core's rules, repeated here because only `src/cred.rs` uses `ccsd-core`. The test
 /// `the_path_rules_match_what_a_real_ccsd_stores_and_refuses_at_each_edge` pins them to a real core.
 fn ccsd_path_fault(path: &str) -> Option<&'static str> {
     let Some(rest) = path.strip_prefix('/') else {

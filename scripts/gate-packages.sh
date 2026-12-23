@@ -2,7 +2,7 @@
 # scripts/gate-packages.sh — one gate job by hand: the fast gate, then the named packages' tests as one cargo
 # invocation, in the CI image. docs/engineering-strategy.md section 4, "Running gate jobs fast and right", says why.
 #
-#   bash scripts/gate-packages.sh [--evidence FILE] <package>...
+#   bash scripts/gate-packages.sh [--evidence FILE] [--runner cargo|nextest] <package>...
 #
 # Run it from the root of the worktree under test, with a clean tree. It runs, in order:
 #   1. bash scripts/ci-image-hand-run.sh bash scripts/ci-gates.sh fast. A failure stops the job.
@@ -15,12 +15,23 @@
 # <n> caps how many tests each test binary runs at once. It is 4, or GATE_PACKAGES_TEST_THREADS when that is set:
 # a positive integer, else the job is refused (exit 2) before anything runs. Every test still runs.
 #
+# --runner nextest (default cargo) replaces steps 2 and 3, each with two runs:
+#   cargo nextest run --profile gate --no-fail-fast ... --test-threads=<n> -E <skip filter> -p <a> ... -- --exact <skip args>
+#   cargo test --doc --no-fail-fast -p <libs> ... -- --test-threads=<n> --exact <skip args>
+# nextest runs each test in its own process and runs test binaries at once, so <n> caps the whole run. It runs no doc
+# test, so the second run covers the named packages that have a doc-testable library. The `gate` profile and the
+# test groups are in .config/nextest.toml: a failed test is retried at most 2 times, and a slow one is stopped. A test
+# that passes on a retry does not fail the job. The job prints each one, and writes `flaky sha=<HEAD> test=<name>`
+# before the evidence line. A job whose CI image has no cargo-nextest is refused (exit 2) before the fast gate.
+# <skip filter> names the same skipped tests as the skip args, each by its exact name: `not (test(=<a>) | ...)`. It is
+# what skips them. cargo-nextest 0.9.143 ignores `--skip` beside `--exact` when no test is named to run.
+#
 # Name at least one package: a job with none is refused (exit 2) before anything runs.
 #
 # Each run ends one of four ways: it ran and passed; it ran and failed; it was refused, because
 # scripts/ci-image-hand-run.sh exited 3 with its `ci-image-hand-run: refused:` line before it started the command
-# (the disk floor); or it was empty, because a package run exited 0 with no `test result:` line, so no test binary
-# ran. A refused or empty run did not run. It is never read as a failed test, and never as a pass.
+# (the disk floor); or it was empty, because a package run exited 0 with no `test result:` line (with nextest: started
+# no test), so no test binary ran. A refused or empty run did not run. It is never read as a failed test, and never as a pass.
 #
 # Evidence. The job reads HEAD when it starts and again when it ends. It writes one line, to stdout and appended
 # to FILE when --evidence is given:
@@ -46,11 +57,17 @@ die() {
 }
 
 evidence=""
+runner=cargo
 while [ $# -gt 0 ]; do
   case "$1" in
     --evidence)
       [ $# -ge 2 ] || die "--evidence needs a file"
       evidence=$2
+      shift 2
+      ;;
+    --runner)
+      [ $# -ge 2 ] || die "--runner needs cargo or nextest"
+      runner=$2
       shift 2
       ;;
     -h | --help)
@@ -63,6 +80,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ $# -gt 0 ] || die "name at least one package"
+case "$runner" in cargo | nextest) ;; *) die "--runner must be cargo or nextest, not '$runner'" ;; esac
 threads=${GATE_PACKAGES_TEST_THREADS:-4}
 case "$threads" in
   *[!0-9]* | 0*) die "GATE_PACKAGES_TEST_THREADS must be a positive integer, not '$threads'" ;;
@@ -141,6 +159,8 @@ hand_run() {
     ending=fail
   elif [ "$kind" = packages ] && ! grep -q 'test result:' "$run_out"; then
     ending=empty
+  elif [ "$kind" = nextest ] && ! grep -qE 'Starting [1-9][0-9]* tests? across' "$run_out"; then
+    ending=empty
   else
     ending=pass
   fi
@@ -158,10 +178,19 @@ names=$(printf '%s' "$meta" | python3 -c '
 import json, sys
 for p in json.load(sys.stdin)["packages"]:
     if "/ctl/" in p["manifest_path"]:
-        print(p["name"])
+        print("ctl", p["name"])
+    libs = {"lib", "rlib", "proc-macro"}
+    if any(t.get("doctest") and libs & set(t.get("kind", [])) for t in p.get("targets", [])):
+        print("doc", p["name"])
 ') || die "python3 could not parse the cargo metadata output"
-ctl_names=" $(echo "$names" | tr '\n' ' ') "
-[ -n "$names" ] || die "cargo metadata named no ctl package"
+ctl_names=" $(echo "$names" | sed -n 's/^ctl //p' | tr '\n' ' ') "
+doc_names=" $(echo "$names" | sed -n 's/^doc //p' | tr '\n' ' ') "
+[ -n "${ctl_names// /}" ] || die "cargo metadata named no ctl package"
+
+if [ "$runner" = nextest ]; then
+  "${hand[@]}" cargo nextest --version >/dev/null 2>&1 ||
+    die "cargo nextest does not run in the CI image: rebuild it (docker build -t monorepo-ci -f ci/Dockerfile .), and check the disk floor"
+fi
 
 echo "== fast gate at $sha"
 hand_run fast bash scripts/ci-gates.sh fast
@@ -185,6 +214,35 @@ for p in "$@"; do
   if [[ "$ctl_names" == *" $p "* ]]; then ctl+=("$p"); else other+=("$p"); fi
 done
 
+# nextest_run <package>...: the nextest run, then the doc tests. Sets `ending` to the worse of the two. The names that
+# passed only on a retry go to `flaky`.
+flaky=()
+nextest_run() {
+  local a first name filter="" args=() docs=()
+  for a in "${skip_args[@]}"; do
+    [ "$a" = --skip ] || filter+="${filter:+ | }test(=$a)"
+  done
+  filter=${filter:+not ($filter)}
+  for a in "$@"; do
+    args+=(-p "$a")
+    [[ "$doc_names" == *" $a "* ]] && docs+=(-p "$a")
+  done
+  hand_run nextest cargo nextest run --profile gate --no-fail-fast --no-tests=warn --color=never \
+    --test-threads="$threads" -E "${filter:-all()}" "${args[@]}" -- --exact "${skip_args[@]}"
+  while IFS= read -r name; do
+    [[ " ${flaky[*]} " == *" ${name// /::} "* ]] || flaky+=("${name// /::}")
+  done < <(sed -nE 's/^ *FLAKY +[0-9]+\/[0-9]+ +\[[^]]*\] +(\([^)]*\) +)?//p' "$run_out")
+  first=$ending
+  if [ "$first" = refused ] || [ ${#docs[@]} -eq 0 ]; then return; fi
+  echo "== doc tests: ${docs[*]}"
+  hand_run packages cargo test --doc --no-fail-fast "${docs[@]}" -- --test-threads="$threads" --exact "${skip_args[@]}"
+  case "$first:$ending" in
+    *:refused) ;;
+    empty:* | *:empty) ending=empty ;;
+    fail:*) ending=fail ;;
+  esac
+}
+
 # package_run <label> <package>...: one cargo test run over the named packages, and its ending recorded.
 failed=0
 ran=" "
@@ -192,7 +250,11 @@ package_run() {
   local label=$1 why a args=()
   shift
   for a in "$@"; do args+=(-p "$a"); done
-  hand_run packages cargo test --no-fail-fast "${args[@]}" -- --test-threads="$threads" --exact "${skip_args[@]}"
+  if [ "$runner" = nextest ]; then
+    nextest_run "$@"
+  else
+    hand_run packages cargo test --no-fail-fast "${args[@]}" -- --test-threads="$threads" --exact "${skip_args[@]}"
+  fi
   case "$ending" in
     pass) ran+="$* " ;;
     fail)
@@ -204,7 +266,7 @@ package_run() {
         why="floor (scripts/ci-image-hand-run.sh refused it: the disk is under its floor)"
         add_reason floor
       else
-        why="empty (it exited 0 with no 'test result:' line, so no test binary ran)"
+        why="empty (it exited 0 with no 'test result:' line, or nextest started no test, so no test binary ran)"
         add_reason empty
       fi
       echo "gate-packages: the $label did not run: $why" >&2
@@ -220,8 +282,16 @@ if [ ${#ctl[@]} -gt 0 ]; then
   echo "== package tests (ctl run): ${ctl[*]/#/-p }"
   package_run "ctl package tests" "${ctl[@]}"
 fi
+for t in "${flaky[@]}"; do
+  echo "gate-packages: flaky (passed on a retry): $t" >&2
+  if [ -n "$evidence" ]; then echo "flaky sha=$sha test=$t" >>"$evidence"; fi
+done
 if [ $failed -ne 0 ]; then
-  echo "== FAILED (see the 'test result: FAILED' and 'error: test failed' lines above)"
+  if [ "$runner" = nextest ]; then
+    echo "== FAILED (see the FAIL, TIMEOUT and SIG lines of the nextest summary and any 'test result: FAILED' above)"
+  else
+    echo "== FAILED (see the 'test result: FAILED' and 'error: test failed' lines above)"
+  fi
 fi
 if [ ${#not_run[@]} -gt 0 ]; then
   echo "== NOT RUN (a refused run is not a failed test: free the cause and run the whole job again)"

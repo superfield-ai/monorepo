@@ -95,7 +95,7 @@ impl fmt::Display for MoveError {
             MoveError::Invalid(m) => write!(f, "invalid data move: {m}"),
             MoveError::SchemaTooOld { needs, database } => write!(
                 f,
-                "this move needs schema version {needs}, and the database is at {database}. Run the seed first"
+                "this move needs schema version {needs}, and the database is at {database}. Run the schema migration first"
             ),
             MoveError::StepFailed { id, reason } => write!(f, "data move {id} failed: {reason}"),
         }

@@ -49,9 +49,11 @@ pub const RECOVERY_DDL: &[&str] = &[
         expires_at    BIGINT NOT NULL,
         used          BOOLEAN NOT NULL DEFAULT false
     )",
-    "ALTER TABLE recovery_grants ADD COLUMN IF NOT EXISTS recipient_key TEXT",
 ];
 
+/// Creates the tables. An existing database is brought up to date by the schema migration: name
+/// `"melt-auth/recovery"` in the schema file's `include`. A schema file that omits it has the migration remove
+/// these tables while they are empty.
 pub fn apply(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
     for sql in RECOVERY_DDL {
         admin.batch_execute(sql)?;

@@ -5,6 +5,8 @@ members = [
     # nexum stays a member, and every gate passes `--exclude nexum` (owner decision, 14 November 2026).
     "crates/nexum",
     "crates/fastenv",
+    # The default `fastenv` and `fastenv-throwaway` programs, so the fastenv library links no clap.
+    "crates/fastenv-cli",
     "crates/flow",
     "crates/flow-model",
     "crates/contextctl",

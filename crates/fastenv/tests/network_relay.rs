@@ -48,6 +48,9 @@
 //   - `defeat_run_without_the_expiry_check_a_revoked_grant_keeps_carrying`
 //     authorizes once at setup instead of on every open.
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::File;
@@ -4102,7 +4105,7 @@ fn shipped_serve(dir: &Path, config: &Value) -> (Serve, WireBackend<UnixTranspor
     };
 
     let v1 = dir.join("v1.sock");
-    let child = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    let child = Command::new(fastenv_bin::path())
         .arg("serve")
         .arg("--wire-config")
         .arg(&config_path)

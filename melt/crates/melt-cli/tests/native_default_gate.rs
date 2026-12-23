@@ -21,15 +21,11 @@ fn the_gate_refuses_today_names_the_consumers_and_the_open_owner_decision() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("REFUSED"), "{out}");
     assert!(out.contains("owner decision"), "{out}");
-    for id in [
-        "testpg",
-        "testmail",
-        "melt-deploy-apps",
-        "platform-task-executor",
-    ] {
+    for id in ["testpg", "melt-deploy-apps", "platform-task-executor"] {
         assert!(out.contains(&format!("refused: {id}:")), "{id}: {out}");
     }
     assert!(out.contains("legacy launcher"), "{out}");
+    assert!(!out.contains("testmail"), "{out}");
 }
 
 #[test]

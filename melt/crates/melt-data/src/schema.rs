@@ -66,6 +66,11 @@ pub const APP_DDL: &[&str] = &[
         id          BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
         version     INTEGER NOT NULL
     )",
+    // The roles the schema file has granted to (`converge`). A grant is removed only from one of these, so a grant
+    // made outside the file to any other role stays.
+    "CREATE TABLE IF NOT EXISTS schema_grantees (
+        role        TEXT PRIMARY KEY
+    )",
     // The journal of background data moves (`moves`). One row per move, advanced in the same
     // transaction as each batch, so a crash leaves the journal and the data in agreement.
     "CREATE TABLE IF NOT EXISTS data_moves (

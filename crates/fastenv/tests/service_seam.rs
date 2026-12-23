@@ -13,6 +13,9 @@
 // otherwise print that they were not run. Without the grant, exec through the
 // seam is tested to refuse by name.
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -54,7 +57,7 @@ impl Drop for Host {
 }
 
 fn fastenv(root: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_fastenv"));
+    let mut c = Command::new(fastenv_bin::path());
     c.arg("--root").arg(root);
     c
 }
