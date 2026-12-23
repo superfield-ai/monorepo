@@ -138,16 +138,57 @@ pub fn lookup_on_disk(root: &Path, address: &str) -> Result<State, std::io::Erro
     Ok(State::of(expires_at, now()))
 }
 
+// Plan: forge prototype plan, decision 13 (the demo) and onboarding.md section 1 ("A CLI or agent can fetch JSON by
+//       content negotiation without parsing the visible HTML")
+// Intent: owner requirement, 23 December 2026: "all the information for registration should be available on the
+//         agent view of the url". An agent that holds only the pairing URL finishes the registration from what that
+//         URL returns, with no CLI and no other source.
+// Approach: the per-pairing document gains `registration`: the whole guide as text, with this origin, address and
+//           expiry written in. The same guide is served alone for `Accept: text/markdown` (deduced: canon names only
+//           the JSON negotiation) and rides inside the HTML page in the embedded document. The guide offers a CLI
+//           only when a signed release is really served. No proof is weakened: the guide describes the claim as it is.
+// Status: implemented, compile only, untested. Exercised by hand on the development host's demo.
+/// The guide's source, with `{{ORIGIN}}`, `{{ADDRESS}}`, `{{URL}}`, `{{EXPIRES_AT}}`, `{{CLI}}` and `{{PAGES}}` left open.
+const REGISTRATION_GUIDE: &str = include_str!("../contracts/agent-registration-guide.md");
+
+/// The registration guide for one pairing address: everything an agent needs, and no credential.
+pub fn registration_guide(
+    origin: &str,
+    address: &str,
+    expires_at: u64,
+    release: bool,
+    forge: bool,
+) -> String {
+    let cli = if release {
+        "A signed `sf` CLI release is served here and is optional: the `cli` object of the JSON document names its manifest, signature, signing key and artifacts. `sf` also needs a local CCSD daemon to hold the key. The steps below need neither."
+    } else {
+        "No CLI release is published at this origin (`cli.available` is `false` in the JSON document). Do not look for one. The steps below need none."
+    };
+    let pages = if forge {
+        "The person opens `{{ORIGIN}}/projects/<project_id>/code` in the same browser that showed them this pairing URL.\nThe page proves the browser's own key by itself and reloads. It lists the repository's branches and commits.\nThe links CODE, CI, TICKETS and QUEUE at its top lead to `/projects/<project_id>/ci`, `/tickets` and `/queue`.\nThose three need an operator to connect a plan service to the project. Until then each prints a named refusal, which is correct.\nThe pages are read-only. Another browser reads \"This browser is not paired\"."
+    } else {
+        "This server has no project pages turned on. The person has nothing to open yet. Tell them the registration is done."
+    };
+    REGISTRATION_GUIDE
+        .replace("{{CLI}}", cli)
+        .replace("{{PAGES}}", pages)
+        .replace("{{ORIGIN}}", origin)
+        .replace("{{ADDRESS}}", address)
+        .replace("{{URL}}", &format!("{origin}/{address}"))
+        .replace("{{EXPIRES_AT}}", &expires_at.to_string())
+}
+
 /// The per-pairing discovery document: the origin document plus this address, its URL, and its expiry.
 /// `claims` says whether this server takes claims now; the origin document always says it does not.
 /// With a signed CLI release configured, `cli` also names its manifest, signature, signing key, version,
-/// and each artifact's digest.
+/// and each artifact's digest. `registration.guide` is the whole instruction for an agent that holds only the URL.
 pub fn discovery_for(
     origin: &str,
     address: &str,
     expires_at: u64,
     claims: bool,
     release: Option<&crate::release::Release>,
+    forge: bool,
 ) -> serde_json::Value {
     let mut doc: serde_json::Value = serde_json::from_str(crate::discovery::DOCUMENT)
         .expect("the origin document is valid JSON");
@@ -167,13 +208,20 @@ pub fn discovery_for(
         "url": format!("{origin}/{address}"),
         "expires_at": expires_at,
     });
+    if claims {
+        doc["registration"] = serde_json::json!({
+            "format": "text/markdown",
+            "also_served_as": "this URL with Accept: text/markdown",
+            "guide": registration_guide(origin, address, expires_at, release.is_some(), forge),
+        });
+    }
     doc
 }
 
 /// The text a person copies into their agent.
 pub fn prompt(url: &str) -> String {
     format!(
-        "Pair with Superfield. Fetch {url} with Accept: application/json and follow the discovery document it returns. It holds no credential."
+        "Register me with Superfield. Fetch {url} with the header Accept: application/json and follow registration.guide in the document it returns. That document is the whole instruction and holds no credential."
     )
 }
 

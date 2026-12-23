@@ -830,6 +830,11 @@ fn wants_json(req: &Request) -> bool {
         .is_some_and(|a| a.contains("application/json"))
 }
 
+fn wants_markdown(req: &Request) -> bool {
+    req.header("accept")
+        .is_some_and(|a| a.contains("text/markdown"))
+}
+
 fn expired(req: &Request) -> Response {
     if wants_json(req) {
         json(
@@ -1589,9 +1594,25 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
                 expires_at,
                 claims,
                 api.release.as_deref(),
+                api.forge,
             );
             let mut res = if wants_json(&req) {
                 json(StatusCode::OK, &doc)
+            } else if let (true, Some(guide)) =
+                (wants_markdown(&req), doc["registration"]["guide"].as_str())
+            {
+                // The agent view as text (deduced: canon names the JSON negotiation only). It holds no credential.
+                let mut res = text(StatusCode::OK, guide);
+                let h = res.headers_mut();
+                h.insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("text/markdown; charset=utf-8"),
+                );
+                h.insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                res
             } else {
                 html(StatusCode::OK, pairing::pairing_page(&url, &doc))
             };
