@@ -770,13 +770,20 @@ pub fn ledger(c: &mut Connection, tenant: &str) -> Result<Value> {
             "eligible": s(3) == "true",
         })
     });
-    Ok(json!({
+    let mut doc = json!({
         "currency": currency,
         "advance": advance,
         "owed_minor": owed,
         "prepaid_balance_minor": balance.max(0),
         "decision": decision,
-    }))
+    });
+    // A pre-alpha grant is part of the balance above and is named here as what it is (`pre_alpha.rs`).
+    if let Some((granted, granted_in)) = crate::pre_alpha::granted(c, tenant)? {
+        doc["pre_alpha_grant"] = json!({
+            "granted_minor": granted, "currency": granted_in, "note": crate::pre_alpha::NOTE,
+        });
+    }
+    Ok(doc)
 }
 
 // ---- The worker's operations ----

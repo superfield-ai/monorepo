@@ -171,3 +171,14 @@ This is the one part of this document that may name a vendor (`no_vendor_is_name
 - **The hosted checkout page is not exercised.** The adapter receives the page's URL from `stripe-mock` and records it as the pay URL. No payer opens it.
 - **The tier: `vendor-local-mock`.** Checkout runs against `stripe/stripe-mock@sha256:aa542a16527a73c5f81a10d3654fa7a1dd5cb46b51606f8c0c05cf7e8b814484` in a container on loopback, run as the developer's user. `stripe-mock` sends no webhooks, so the test signs each notice locally with Stripe's published scheme. The API key and the signing secret are random values made for each run, never kept in the repository. The test is `payment_adapter_stripe::tests::checkout_against_stripe_mock_settles_once_and_refuses_bad_notices`. It is `#[ignore]`d and listed in `ci/not-run-in-ci.tsv`, because the CI image has no Docker daemon. The hand run and its defeat runs are in `docs/hand-runs/payment-vendor-local-mock-2026-12-11.log`. The scheme's own checks need no container and run in CI. One of them pins the signature to a vector computed outside this code.
 - **Not proven.** The live Stripe sandbox, any real payment method, the hosted checkout page, and the delivery of a notice over the internet to `/v1/payments/notify`. Not built: selecting the adapter by configuration, carrying the `Stripe-Signature` header through `/v1/payments/notify`, and instrument verification. The adapter verifies no instrument, so it offers no advance.
+
+## Pre-alpha grant
+
+**Owner decision, 23 December 2026 (forge prototype plan, decision 17):** "in this pre alpha mode we should create and give fake credits to users."
+
+- **The setting.** `PLATFORM_PRE_ALPHA_CREDIT_MINOR` is a whole number of minor units from 1 to 100000. Unset is off, and that is the default. A malformed value stops the start.
+- **What it does.** With the setting on, the worker grants every organization that amount once, in the table `pre_alpha_grants`, with one row per organization. It looks for organizations without a grant every 5 seconds, so a new organization and one that existed before the setting both get it. A changed amount does not change a grant that exists.
+- **What it is.** Fake money. It is no payment, so it is in no payment record, no invoice and no refund. It only raises the balance that usage is charged against (`payments::balance`). Turning the setting off stops new grants and keeps the old ones.
+- **Where it shows.** The billing page prints it as a pre-alpha grant that is not real money. `GET /v1/billing/ledger` carries `pre_alpha_grant` with `granted_minor`, `currency` and a note. `GET /v1/guide` shows it under the step `credits`.
+- **The real path.** Checkout, settlement, the advance and the `402` refusal are unchanged. With the setting unset the only difference is one more table that stays empty.
+- **Status.** Implemented on the prototype branch, compile only, untested. Schema version 39 adds the table.
