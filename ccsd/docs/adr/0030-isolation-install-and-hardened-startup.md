@@ -1,6 +1,6 @@
 # ADR 0030: Isolation install plan, install check and hardened startup
 
-**Status:** Proposed. The checks, the plan, the `ccsd-ctl install` commands and the hardened start gate are built and tested with injected facts and with the real process facts of one host. No control was installed by root, and a hardened start that passes every control has not run.
+**Status:** Proposed. The checks, the plan, the `ccsd-ctl install` commands and the hardened start gate are built and tested with injected facts and with the real process facts of one host. A hardened start that passes every control ran once by hand on 23 December 2026, in one disposable container whose root installed the controls (advisory, "The first start that passes every control" below).
 **Date:** 2026-11-15, amended 2026-12-23
 **Scope:** [DESIGN.md](../DESIGN.md) "Local process isolation", [architecture.md](../architecture.md) `--profile`, feature `ccsd-m5-isolation-install`.
 **Reviewers / acceptance evidence:** `ccsd/crates/core/src/install.rs`, `install_cli.rs`, `install_tests.rs`, `ccsd/crates/core/tests/install_process.rs`, advisory, local two-process tier, one UID.
@@ -48,10 +48,26 @@ Open questions, each with the default taken:
 | Should the hardened start compare the running file's digest with the signed manifest ([ADR 0028](0028-reproducible-artifacts-and-signed-manifest.md))? | No. Runtime verification does not defeat root ([DESIGN.md](../DESIGN.md)). It would need its own ADR. |
 | Should a control limit what else the `melt` file holds? | No new control. The release artifacts (ADR 0028) cover what the file is. |
 
-Tests: `install_tests.rs`, the start path's tests in `ccsd/crates/core/src/programs/ccsd/tests.rs`, `install_process.rs`, and `melt/crates/melt-cli/tests/cred_install.rs` on the real `melt` program. A `melt` that root owns was not run: every file under test belongs to the test's own user. The limits under "Consequences and alternatives" still hold.
+Tests: `install_tests.rs`, the start path's tests in `ccsd/crates/core/src/programs/ccsd/tests.rs`, `install_process.rs`, and `melt/crates/melt-cli/tests/cred_install.rs` on the real `melt` program. In those tests every file belongs to the test's own user. A `melt` that root owns ran in the hand run below. The limits under "Consequences and alternatives" still hold.
+
+## The first start that passes every control, 23 December 2026
+
+Feature `ccsd-hardened-start-passes-every-control`. Evidence tier: advisory, a hand run, never CI. One disposable container without network, on one kernel. Log: [cred-hardened-install-2026-12-23.log](../hand-runs/cred-hardened-install-2026-12-23.log). Test and driver: `melt/crates/melt-cli/tests/cred_hardened_install_hand_run.rs` and `.sh`.
+
+The container's root ran the lines of `install plan`. They made the two users and both directories and gave `/usr/local/bin/melt` to root. `install check` as the core user then printed ten `met` lines. `melt cred core --profile hardened --create-store` started as that user with no capability. It took one `vault import`, published a checkpoint and got a receipt of the pinned key for the import's record. With a `melt` that core owns, and with a store on a mount without `noexec`, the check and the start each named only that control, and the start made nothing.
+
+The seal service, the checkpoint store, the audit sink and the audit verifier ran as the one service user. The set-up needs these steps, which the plan does not print:
+
+1. The services get a socket directory of their own. The service user owns it and core's group may enter it. Core's socket directory lets only core make a file.
+2. The service user's processes have core's group as a supplementary group, for `--socket-gid` and for core's socket.
+3. The operator gives the checkpoint store's socket core's group and mode 0660 after it binds. That program has no `--socket-gid`.
+4. The operator sets core's socket to 0660 after core listens. The verifier reads the audit keys there. Core also needs `--allow-uid` with the service user's UID, and the shipper file needs it as `verifier_uid`.
+5. Core gets `--audit-shipper-arg --sink-uid --audit-shipper-arg UID` with the service user's UID. Without it the shipper refuses the sink. Core then starts and serves, and denies only after the audit deadline.
+
+This does not show that CCSD is hardened. The store was on a tmpfs, core and the services shared a kernel, and the seal was local.
 
 ## Consequences and alternatives
 
 An operator can see what is missing and what to run. Alternatives: the daemon creating users or directories (needs root, refused by DESIGN.md), changing sysctls (refused), a seccomp profile (not built, "Syscall profiles are derived from tested behavior").
 
-Not proven: a start that passes every control (this host has no noexec mount for the test directories and creating one needs root), real users created by the plan (not run), a second UID (the host has passwordless sudo, which was not used), seccomp, PID and mount namespaces, a real two-host network, a hardware seal, separate machines. The `core-service-uids` control passed only with injected facts, because the real host has no ccsd service user.
+Not proven: a start that passes every control on a real host or with the store on a disk, seccomp, PID and mount namespaces, a real two-host network, a hardware seal, separate machines. Real users, a second UID, a noexec mount and `core-service-uids` on real facts are shown only by the hand run above.
