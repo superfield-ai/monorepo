@@ -9,6 +9,8 @@
 //         `forgectl queue-split --sharp <program>` splits what it composed. Without the flag the composer is plain
 //         Git. The caller waits for Sharp's gate, which has a time limit of its own. The gate runs only in the sandbox
 //         that `SHARP_CHECK_SANDBOX` names in this program's environment, and Sharp refuses without one.
+//         `gate_by_caller` (forge prototype, 23 December 2026) asks Sharp to run no gate, because the queue's own
+//         flowd run of the candidate is the gate. It ran once on the development host's demo.
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -21,6 +23,11 @@ use super::{CandidateComposer, CandidateReport, CandidateRequest, MemberOutcome,
 #[derive(Debug, Clone)]
 pub struct SharpProgram {
     pub program: PathBuf,
+    /// The caller runs the gate on the candidate itself, so Sharp is asked to run none (`"gate": "caller"`). The
+    /// hosted plan sets it only when a candidate lands on flowd's pass of that candidate and on nothing else
+    /// (`forgectl-hosted-plan --sharp-gate-by-queue-run`). `false` leaves the gate to Sharp, which refuses with
+    /// `sandbox_unavailable` when its environment names no sandbox launcher.
+    pub gate_by_caller: bool,
 }
 
 impl CandidateComposer for SharpProgram {
@@ -36,7 +43,7 @@ impl CandidateComposer for SharpProgram {
                 |m| json!({"ticket": m.ticket, "branch_ref": m.branch_ref, "head_oid": m.head_oid}),
             )
             .collect();
-        let body = json!({
+        let mut body = json!({
             "trunk_ref": request.trunk_ref,
             "trunk_oid": request.trunk_oid,
             "members": members,
@@ -44,6 +51,9 @@ impl CandidateComposer for SharpProgram {
             // The plan keeps which member gave each answer (`TermAnswer`).
             "answered_by": "forgectl hosted queue",
         });
+        if self.gate_by_caller {
+            body["gate"] = json!("caller");
+        }
         let failed = |why: String| format!("{}: {why}", self.program.display());
         let mut child = Command::new(&self.program)
             .arg("--repo")
@@ -64,6 +74,15 @@ impl CandidateComposer for SharpProgram {
             .map_err(|e| failed(e.to_string()))?;
         if !out.status.success() {
             let why = String::from_utf8_lossy(&out.stderr);
+            // Sharp's own refusal, said in full: nothing composed this candidate in its place.
+            if why.contains("sandbox_unavailable") {
+                return Err(failed(format!(
+                    "sandbox_unavailable: Sharp's gate needs the sandbox launcher that SHARP_CHECK_SANDBOX names, and \
+                     this plan service has none, so no candidate was composed. The operator of this server sets one, \
+                     or starts the plan service with --sharp-gate-by-queue-run. ({})",
+                    why.trim()
+                )));
+            }
             return Err(failed(format!("{}: {}", out.status, why.trim())));
         }
         sent.map_err(|e| failed(e.to_string()))?;

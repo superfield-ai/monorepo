@@ -1,6 +1,6 @@
 //! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
 //!
-//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> (--flowd-credential <file> | --flowd-parent-credential <file>) [--flowd-tls-domain <name>] [(--landing-workflow <version> | --landing-workflow-file <file>) --landing-receipt-keys <id>:<hex>,... [--landing-closed-account-key <id>] [--prototype-only-landing-unprotected-key <id>] [--flowd-runs-credential <file>]]]`
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program> [--sharp-gate-by-queue-run]] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> (--flowd-credential <file> | --flowd-parent-credential <file>) [--flowd-tls-domain <name>] [(--landing-workflow <version> | --landing-workflow-file <file>) --landing-receipt-keys <id>:<hex>,... [--landing-closed-account-key <id>] [--prototype-only-landing-unprotected-key <id>] [--flowd-runs-credential <file>]]]`
 //!
 //! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
 //! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
@@ -14,7 +14,14 @@
 //!
 //! `--sharp` names the `sharp` program that merges the tickets of a candidate. Without it plain Git merges them, and
 //! every text conflict is a question. Its first composition has Git refuse pushes to Sharp's own refs in the checkout.
-//! Its gate runs only in the sandbox launcher that `SHARP_CHECK_SANDBOX` names in this program's environment.
+//! Its gate runs only in the sandbox launcher that `SHARP_CHECK_SANDBOX` names in this program's environment. With no
+//! launcher Sharp refuses a tree that has a gate (`sandbox_unavailable`), and the queue's answer says so
+//! (`composition_failed`). Nothing composes in Sharp's place.
+//!
+//! `--sharp-gate-by-queue-run` (forge prototype, 23 December 2026, deduced from forge plan section 4.9 step 6: "The
+//! queue tests trunk, plus the tickets ahead, plus this ticket. Sharp merges.") asks Sharp to run no gate. flowd's run of
+//! the candidate is the gate then: a candidate lands only on flowd's pass of that very commit, so it needs `--flowd`.
+//! Off by default. Compile only, untested. It ran once on the development host's demo.
 //!
 //! `--remote` names a Git remote of the checkout: the hosted service's, where agents push. The queue then reads their
 //! branches from it and pushes each candidate's branch to it. The remote's credential is the checkout's own. Without it
@@ -83,10 +90,16 @@ fn run() -> Result<(), String> {
     let (mut parent, mut landing_file): (Option<String>, Option<String>) = (None, None);
     // PROTOTYPE ONLY: see the module's text.
     let mut prototype_unprotected: Option<String> = None;
+    // Forge prototype, 23 December 2026: see the module's text.
+    let mut sharp_gate_by_queue_run = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--share-records" {
             share_records = true;
+            continue;
+        }
+        if a == "--sharp-gate-by-queue-run" {
+            sharp_gate_by_queue_run = true;
             continue;
         }
         let slot = match a.as_str() {
@@ -188,13 +201,31 @@ fn run() -> Result<(), String> {
             )
         }
     };
+    if sharp_gate_by_queue_run && (sharp.is_none() || flowd.is_none()) {
+        return Err(
+            "--sharp-gate-by-queue-run needs --sharp and --flowd: flowd's run of the candidate is the gate then"
+                .into(),
+        );
+    }
     let remote = remote
         .map(|name: String| Remote::new(&repo, &name))
         .transpose()?;
     std::env::set_current_dir(&repo).map_err(|e| format!("--repo {}: {e}", repo.display()))?;
     let mut service = StoreService::open(&project, db, share_records)?;
     if let Some(program) = sharp {
-        service = service.with_composer(Box::new(SharpProgram { program }));
+        if sharp_gate_by_queue_run {
+            eprintln!(
+                "forgectl-hosted-plan: Sharp composes and runs no gate of its own: flowd's run of a candidate is its gate"
+            );
+        } else if std::env::var_os("SHARP_CHECK_SANDBOX").is_none() {
+            eprintln!(
+                "forgectl-hosted-plan: SHARP_CHECK_SANDBOX is not set: Sharp refuses to compose a tree that has a gate (sandbox_unavailable)"
+            );
+        }
+        service = service.with_composer(Box::new(SharpProgram {
+            program,
+            gate_by_caller: sharp_gate_by_queue_run,
+        }));
     }
     if let Some(remote) = remote {
         service = service.with_remote(remote);

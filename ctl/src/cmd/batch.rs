@@ -130,7 +130,11 @@ pub(crate) fn execute(db: &mut Database, command: BatchCommands, now: u64) -> Co
             let composer: Box<dyn CandidateComposer> = match sharp {
                 None => Box::new(PlainGit),
                 Some(path) => match std::fs::canonicalize(&path) {
-                    Ok(program) => Box::new(SharpProgram { program }),
+                    // The split composes with Sharp's own gate. `gate_by_caller` is the hosted queue's alone.
+                    Ok(program) => Box::new(SharpProgram {
+                        program,
+                        gate_by_caller: false,
+                    }),
                     Err(e) => {
                         eprintln!("queue-split: no_sharp_program: {}: {e}", path.display());
                         return CommandOutcome::refused();
