@@ -159,7 +159,7 @@ A `gate-lane fail` line for the tip is recorded, and the batch reads red.
 
 `bash scripts/integration-batch.sh accepts-lane` is the landing probe. It exits 0 when the forgectl on `PATH` accepts a `gate-lane` line, and 2 with a named message when it does not.
 
-The landing on a lane proof is built (`forgectl-landing-accepts-lane-proof`). It takes force on a host once a ctl build that carries it is on `PATH`. The command that writes the line is built (`ci-docs-lane-without-cargo-and-docs-only-refusals`). It refuses a tree with uncommitted or untracked files with exit 2. It writes no line and exits 3 when `HEAD` or a tracked file changed during the run. The forgectl on `PATH` today (0.25.0) accepts only a `gate-packages` line. So a code change keeps today's landing: one package job on the batch tip, then `bash scripts/integration-batch.sh land --evidence <file>`.
+The landing on a lane proof is built (`forgectl-landing-accepts-lane-proof`). It takes force on a host once a ctl build that carries it is on `PATH`. The command that writes the line is built (`ci-docs-lane-without-cargo-and-docs-only-refusals`). It refuses a tree with uncommitted or untracked files with exit 2. It writes no line and exits 3 when `HEAD` or a tracked file changed during the run. The forgectl on `PATH` today (0.26.0) accepts a `gate-lane` line: `bash scripts/integration-batch.sh accepts-lane` exits 0. So a code change can land on its lane proof with no package job: `bash scripts/ci-gates.sh lane --evidence <file>` on the batch tip, then `bash scripts/integration-batch.sh land --evidence <file>`. On a host where the probe exits 2, a code change still needs one package job on the batch tip.
 
 ### Landing a docs-only change today
 
