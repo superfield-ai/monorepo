@@ -10,8 +10,10 @@
 # Run it from the worktree or checkout under test. Build the image first: docker build -t monorepo-ci -f ci/Dockerfile .
 # The build dir ~/tmp/monorepo-ci-user/<worktree name> is kept between runs of one worktree, so its target/ is
 # compiled once (owner decision, 11 December 2026). Each run ends by removing only its HOME, its melt runtime
-# root and its own compile store. `forgectl merge-feature` (single or `--batch`) or `forgectl build-output release`
-# frees the whole dir once the feature is merged or abandoned. A run refuses to start under the disk floor (40 GB free, or
+# root and its own compile store. Each run except warm-store records the dir's owner first, with `forgectl build-output
+# register --worktree`: the plan feature of the worktree's branch, or the worktree itself. A record that exists stays.
+# `forgectl merge-feature` (single or `--batch`) or `forgectl build-output release` frees the whole dir once the
+# feature is merged or abandoned, or once the owning worktree is gone. A run refuses to start under the disk floor (40 GB free, or
 # MONOREPO_HAND_RUN_FLOOR_GB) after one `forgectl build-output release`, which frees merged or abandoned
 # features' dirs only. Runs of one worktree take turns on a lock in the build dir.
 # Every compile in the image has CARGO_INCREMENTAL=0: the shared compile store passes an incremental compile
@@ -93,6 +95,15 @@ ledger_start() {
 ledger_end() {
     [ -z "$ledger" ] || bash scripts/ci-waste.sh append "$ledger" "$run_rc" "$gate_log" || true
 }
+# The dir's owner record, so a landing can free the dir later. It never stops the run: a forgectl that fails, hangs, is
+# absent or lacks --worktree costs one line. The child does not inherit the run lock.
+if [ "$1" != warm-store ]; then
+    reg=$d/.register.$$
+    timeout -k 5 "${MONOREPO_HAND_RUN_REGISTER_SECS:-30}" \
+        forgectl build-output register --worktree "$PWD" "$d" >"$reg" 2>&1 </dev/null 9>&- ||
+        echo "ci-image-hand-run: $d has no new owner record (exit $?): $(grep -v '^forgectl [0-9]' "$reg" | head -n 1)" >&2
+    rm -f "$reg"
+fi
 
 # The disk floor. A kept build dir costs disk, so a run below the floor first frees the dirs of merged or abandoned
 # features (never a live feature's dir, never by age), then refuses if that was not enough.

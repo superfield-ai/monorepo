@@ -232,9 +232,8 @@ pub(super) fn merge_batch(
     for (id, admission) in &admissions {
         super::completion::flake_audits_after_merge(db, id, admission, now);
     }
-    for id in members.iter().chain(std::iter::once(&record.name)) {
-        super::build_output::release_feature(db, id, now);
-    }
+    let named = members.iter().chain(std::iter::once(&record.name));
+    super::build_output::release_landed(db, named, now);
     db.save_features_with_flake_audits(&members);
     println!(
         "Landed batch {name} on {trunk}: {} ({} member(s)), trunk now {new_trunk}",
