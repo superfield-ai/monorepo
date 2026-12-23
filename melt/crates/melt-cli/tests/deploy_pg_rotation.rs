@@ -1035,6 +1035,9 @@ fn the_default_broker_is_the_melt_program() {
     let h = Host::new("own");
     let run = h.deploy(&h.spec_with_the_default_broker());
     assert_eq!(run.code, 0, "{}", run.text);
+    // First, so a `status` that does not know this broker fails here. Its supervisor would not know it either, and would
+    // replace the recorded pid.
+    h.status_until("the broker serving", 60, |l| l.contains("broker serving"));
     let words = h.broker_words();
     let melt = fs::canonicalize(env!("CARGO_BIN_EXE_melt")).unwrap();
     assert_eq!(
@@ -1048,7 +1051,6 @@ fn the_default_broker_is_the_melt_program() {
         ],
         "{words:?}"
     );
-    h.status_until("the broker serving", 60, |l| l.contains("broker serving"));
     assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
     let pid = h.broker_pid();
     let stopped = h.melt("stop").output().unwrap();
