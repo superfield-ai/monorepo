@@ -71,8 +71,11 @@ bounded_container() {
         return "$code"
     fi
     echo "container start: \`docker run --name $name\` did not end in $((secs - reserve)) s" >&2
-    timeout -k 5 20 docker rm -f "$name" >&2 ||
-        echo "container $name may be left: \`docker rm -f $name\` failed or hung too" >&2
+    # A daemon that is slow to create the container can still make it after the removal found none, so say so.
+    local said
+    if ! said=$(timeout -k 5 20 docker rm -f "$name" 2>&1) || [[ "$said" == *"No such container"* ]]; then
+        echo "the removal did not find it or failed ($said): check later with \`docker rm -f $name\`" >&2
+    fi
     return 124
 }
 
