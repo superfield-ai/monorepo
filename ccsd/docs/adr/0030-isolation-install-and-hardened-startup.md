@@ -1,7 +1,7 @@
 # ADR 0030: Isolation install plan, install check and hardened startup
 
 **Status:** Proposed. The checks, the plan, the `ccsd-ctl install` commands and the hardened start gate are built and tested with injected facts and with the real process facts of one host. No control was installed by root, and a hardened start that passes every control has not run.
-**Date:** 2026-11-15
+**Date:** 2026-11-15, amended 2026-12-23
 **Scope:** [DESIGN.md](../DESIGN.md) "Local process isolation", [architecture.md](../architecture.md) `--profile`, feature `ccsd-m5-isolation-install`.
 **Reviewers / acceptance evidence:** `ccsd/crates/core/src/install.rs`, `install_cli.rs`, `install_tests.rs`, `ccsd/crates/core/tests/install_process.rs`, advisory, local two-process tier, one UID.
 **Supersedes / superseded by:** None.
@@ -19,6 +19,36 @@ DESIGN.md requires an installer and requires hardened startup to abort when a co
 5. **Test-only switch.** The cargo feature `test-defeat-skip-install-check` reads `CCSD_TEST_SKIP_INSTALL_CHECK=<control>` and skips that control. Without the feature the variable is not read.
 6. **Paths and sockets (review of 11 December 2026, findings I2, I3, I5, I6 and I7, `ccsd-review-install-paths-and-socket-hardening`).** A core-owned program of mode 0555 fails, because its owner can make it writable again. The audit shipper `ccsd` will run (`--audit-shipper-bin`, or `ccsd-audit-shipper` next to `ccsd`) is checked like `ccsd` itself. Core binds its own socket with `ccsd_peercred::bind_private`, so it is 0600 before it reaches its path whatever the umask, and an absent socket at check time is created that way. An operator who opens it to another UID changes its mode after the bind. `bind_private` replaces only a dead socket at the target: a live listener, a symlink or any other file is an error and nothing is removed. The seal service sets its `--socket-gid` group inside the private bind directory. Tests: `install_tests.rs`, the `bind_tests` of `ccsd-peercred`, `operator_seal_peer_tests.rs`. Defeat runs (by hand, 12 December 2026): the old core-owner rule, the sticky exemption for files, no parent walk, no shipper path and a `bind_private` that removes the target each made their tests fail.
 7. **Numbers.** No wire type, refusal code, journal type or audit action is added. A failure is a process exit, not a wire reply.
+
+## Amendment, 23 December 2026: the `melt` program
+
+Feature `ccsd-hardened-install-check-covers-the-melt-program`. The owner decided on 21 December 2026 that `melt cred` is a pass-through of CCSD and that the user manages one program, `melt` ([Melt decisions](../../../melt/docs/decisions.md), "`melt-cred` is a pass-through of CCSD, and Melt ships CCSD"). It changes items 1, 2, 3 and 6 above. The ten controls keep their names and their order.
+
+1. **One file.** Under `melt cred core` the running program is the `melt` file. `no-writable-executables` inspects it with the same rule as `ccsd`. That file also holds Melt's other code, which the core role never runs. A `melt` that the deploying user owns is refused, so a hardened host needs `melt` installed by root.
+2. **Every child program.** The hardened start inspects the program of every child role it configures: the Postgres broker (`--pg-workload`), the proxy (`--proxy-workload`), the monitor (`--monitor`) and the audit shipper (`--audit-shipper`). The program is the path of the role's `-bin` flag, or the role's sibling name next to the running program. A role that is not configured adds none. Each distinct path is inspected once. A path that cannot be inspected fails.
+3. **Three newly checked paths.** The programs of `--pg-broker-bin`, `--proxy-bin` and `--monitor-bin`, and their sibling defaults, were run and never inspected before this date. This is stricter for the plain `ccsd` program too.
+4. **No detection.** CCSD never detects that it is built into `melt`. It learns its program and leading words from flags. With all four `-bin` flags naming `melt`, the check inspects that one file and looks up no `ccsd-*` file name.
+5. **`install check`** also takes `--pg-broker-bin`, `--proxy-bin` and `--monitor-bin`. It inspects each one given and names each that fails. With the earlier flags its output is unchanged.
+6. **`install plan`** also takes `--ccsd-arg ARG` (repeats, the words after the program in the start line), `--audit-shipper-bin PATH`, `--ctl PATH` and `--ctl-arg ARG` (repeats, the control tool of the check lines). The ownership lines name each distinct file once. An empty word is refused with status 2. A shipper that is named is also named in the printed `install check` line. The plan for `melt` is:
+
+   ```sh
+   melt cred ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH \
+     --ccsd /usr/local/bin/melt --ccsd-arg cred --ccsd-arg core --audit-shipper-bin /usr/local/bin/melt \
+     --ctl /usr/local/bin/melt --ctl-arg cred --ctl-arg ctl
+   ```
+
+7. **The seal host.** `install check-program [--program PATH]` prints the one line of `no-writable-executables` for one file and exits 1 when it fails. Without `--program` it inspects the running program. It needs no store, socket or service user. Every plan ends with a block that names this line for the seal host, where `melt cred seal-service` runs the same `melt` file. A separate `ccsd-seal-service` file is named with `--program`.
+
+Open questions, each with the default taken:
+
+| Question | Default |
+| --- | --- |
+| Should `melt cred core --profile hardened` refuse a child program that is not the `melt` file? | No extra rule. Every child program is inspected, whichever file it is. |
+| Should the seal service refuse to start from a program that fails the check? | No. It has no hardened profile ([ADR 0022](0022-operator-seal-service.md)). The operator runs `install check-program`. |
+| Should the hardened start compare the running file's digest with the signed manifest ([ADR 0028](0028-reproducible-artifacts-and-signed-manifest.md))? | No. Runtime verification does not defeat root ([DESIGN.md](../DESIGN.md)). It would need its own ADR. |
+| Should a control limit what else the `melt` file holds? | No new control. The release artifacts (ADR 0028) cover what the file is. |
+
+Tests: `install_tests.rs`, the start path's tests in `ccsd/crates/core/src/programs/ccsd/tests.rs`, `install_process.rs`, and `melt/crates/melt-cli/tests/cred_install.rs` on the real `melt` program. A `melt` that root owns was not run: every file under test belongs to the test's own user. The limits under "Consequences and alternatives" still hold.
 
 ## Consequences and alternatives
 
