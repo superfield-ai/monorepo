@@ -1,10 +1,20 @@
 # Forge build checklist
 
-What remains to build for the [forge prototype](forge-prototype-plan.md), as of 22 December 2026. Tests, load measurements and proving runs are left out. [coverage.md](forge-hero-pass/coverage.md) says what each feature does today.
+What remains to build for the [forge prototype](forge-prototype-plan.md), as of 23 December 2026. Tests, load measurements and proving runs are left out. [coverage.md](forge-hero-pass/coverage.md) says what each feature does today.
 
 **A tick means the code is written, connected and compiled. It never means tested.** No test, gate or proving run was made on any of it, and no part of it was ever started. Everything is off until an operator configures it. A line under an open box says what is left.
 
 This is a working list for the prototype branch. It is not a tracker. The feature ids are in section 6 of the plan. Lines marked "no feature yet" have none.
+
+## Next, in order
+
+Owner, 23 December 2026: "let's do your 4 open items next, and add that UI engine as a fifth one." A tick here means it ran on the demo. It never means tested.
+
+- [ ] **1. Sharp in the merge queue, with many agents.** The demo's plan service composes with plain Git today. Turn Sharp on for the queue (`--sharp`). Then run the review's demonstration: two agents whose tickets conflict, and a third whose ticket does not.
+- [ ] **2. CI memory.** CI runs only when behavior could have changed. Every check still runs today, and predictions are only recorded. Left: predictions on every demo run, a page and a read that compare each prediction with what happened, the record of the files each step reads, and skipping behind the owner's approval.
+- [ ] **3. The build cache.** The answer to Rust caches that fill the storage. It is written, and the demo runs none: the QUEUE page prints `forge_build_store_unbuilt`. Left: one store on the demo, filled by trunk builds, read by a ticket's CI job, with its size shown and its bytes metered.
+- [ ] **4. CI isolation in FastEnv.** Steps run on a prototype path with no network, no secrets, no image build and no disk bound. Left: the worker profile, the gaps in `KNOWN_GAPS`, and a step that FastEnv can account for. Two gaps (secret files in a job, a Docker API in a job) need an owner decision, because FastEnv's PRD refuses both.
+- [ ] **5. The UI engine.** Owner, 23 December 2026: "include the ability for the agent to style the pages and extend components for the human to view and follow along." An agent styles its project's pages and adds views from a bounded set of components. No script, no raw markup and no remote asset ever reaches a browser. The design is being written from canon first.
 
 ## Platform
 
