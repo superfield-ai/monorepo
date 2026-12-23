@@ -21,7 +21,10 @@
 #   docs lane — its proofs never stand for the same step of another mode;
 #   binaries — `gate-proofs.py write-binaries` writes one proof per test binary that passed with an executed test, and
 #              none for a failed, empty, refused, killed or unclear one, for cargo and for cargo-nextest;
-#   defeat   — no tree id check, no toolchain id in the key, and a proof for a failed binary: each fails its case.
+#   unseen inputs — a binary listed under `[package.metadata.ci] uncached`, on trunk or in the change, and one with a
+#              workspace build script in its closure start on every new tree, and are reused on the identical one;
+#   defeat   — no tree id check, no toolchain id in the key, a proof for a failed binary, and a
+#              plan with no `uncached` list: each fails its case.
 # Wired into scripts/ci-gates.sh fast. Needs git and python3; no network, no Docker.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -458,4 +461,156 @@ sed -i 's/^                passed\[check\] = found\[0\]\["executed"\]$/         
 if python3 "$T/binaries.py" "$T/defeat-proofs.py" "$T" 2>"$T/why"; then fail "binaries defeat: the case passed"; fi
 grep -q "^failed: wanted \['p/one', 'p/three'\], got \['p/one', 'p/three', 'p/two'\]" "$T/why" || fail "binaries defeat: failed for another reason: $(cat "$T/why")"
 echo "ok: binaries defeat"
+# Unseen inputs. A binary that `[package.metadata.ci] uncached` lists, and one with a workspace build script in its
+# closure, start on every new tree. The real `fingerprints`, `plan` and `write-binaries` run in a fixture workspace. Each
+# job reads the Cargo.toml files of the work tree, as `cargo metadata` does, and every started binary passes.
+cat >"$T/unseen.py" <<'UNSEEN'
+import json, os, re, shutil, subprocess, sys, tomllib
+SCRIPT, SELECTOR, TMP = sys.argv[1:4]
+F, ROOT = f"{TMP}/unseen", f"{TMP}/unseen-proofs"
+NOTE = "starts on every new tree: a/{0} (tests/{0}.rs): a lists {0} under [package.metadata.ci] uncached"
+FILES = {
+    ".forgectl.yaml": "ci:\n  profiles:\n    - name: docs\n      when_only: ['docs/**']\n",
+    "Cargo.lock": "lock\n", "docs/a.md": "doc\n",
+    "a/tests/listed.rs": "// listed\n", "a/tests/free.rs": "// free\n",
+    # `user` depends on `env`, and `env` has a build script that reads a variable. The one of `prog` runs a program.
+    "env/tests/e.rs": "// e\n", "user/tests/u.rs": "// u\n", "prog/tests/p.rs": "// p\n",
+    "env/build.rs": 'fn main() { println!("cargo:rustc-env=V={}", std::env::var("V").unwrap_or_default()); }\n',
+    "prog/custom.rs": 'fn main() { std::process::Command::new("git").arg("status").status().unwrap(); }\n',
+}
+DEPS, SCRIPTS = {"user": ["env"]}, {"env": "build.rs", "prog": "custom.rs"}
+def git(*args): subprocess.run(["git", "-C", F, *args], check=True, stdout=subprocess.DEVNULL, timeout=60)
+def put(path, text):
+    os.makedirs(os.path.dirname(f"{F}/{path}"), exist_ok=True)
+    open(f"{F}/{path}", "w").write(text)
+def commit():
+    git("add", "-A")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c")
+def manifest(name, uncached=None):
+    put(f"{name}/Cargo.toml", f'[package]\nname = "{name}"\n' + (f"[package.metadata.ci]\nuncached = {uncached}\n" if uncached else ""))
+def world(uncached=None):
+    shutil.rmtree(F, ignore_errors=True)
+    shutil.rmtree(ROOT, ignore_errors=True)
+    for path, text in FILES.items():
+        put(path, text)
+    put("ci/affected-packages.py", open(SELECTOR).read())
+    for name in ("env", "user", "prog"):
+        manifest(name)
+    manifest("a", uncached)
+    git("init", "-q", "-b", "main")
+    commit()
+    git("checkout", "-q", "-b", "work")
+def docs():
+    """A new tree on which no input of any binary changed."""
+    with open(f"{F}/docs/a.md", "a") as f:
+        f.write("more\n")
+    commit()
+def job(*packages, fail=()):
+    """The binaries one package run starts, and what the plan said."""
+    meta = {"workspace_root": F, "workspace_members": ["a", "env", "user", "prog"], "packages": []}
+    for name in meta["workspace_members"]:
+        with open(f"{F}/{name}/Cargo.toml", "rb") as f:
+            own = tomllib.load(f)["package"]
+        targets = [{"name": t[:-3], "kind": ["test"], "test": True, "doctest": False, "src_path": f"{F}/{name}/tests/{t}"}
+                   for t in sorted(os.listdir(f"{F}/{name}/tests"))]
+        if name in SCRIPTS:
+            targets.append({"name": "build-script-build", "kind": ["custom-build"], "test": False, "doctest": False,
+                            "src_path": f"{F}/{name}/{SCRIPTS[name]}"})
+        meta["packages"].append({"name": name, "id": name, "manifest_path": f"{F}/{name}/Cargo.toml", "targets": targets,
+                                 "dependencies": [{"name": d} for d in DEPS.get(name, [])], "metadata": own.get("metadata")})
+    out = f"{TMP}/unseen-plan"
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    json.dump(meta, open(f"{out}/meta", "w"))
+    tree = subprocess.run(["git", "-C", F, "rev-parse", "HEAD^{tree}"], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+    def run(*args):
+        return subprocess.run([sys.executable, SCRIPT, *args], cwd=F, env={**os.environ, "HOME": TMP}, check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60).stdout
+    open(f"{out}/fp", "w").write(run("fingerprints", "--meta", f"{out}/meta", "--trunk", "main", "--toolchain", "cafe",
+                                     "--runner", "cargo", "--skip=", *packages))
+    said = run("plan", "--meta", f"{out}/meta", "--fingerprints", f"{out}/fp", "--root", ROOT, "--tree", tree, "--toolchain", "cafe",
+               "--sha", "s", "--runner", "cargo", "--skip=", "--reuse", "tree,closure", "--out", out, *packages)
+    if not os.path.exists(f"{out}/cargo.json"):
+        return [], said
+    started = json.load(open(f"{out}/cargo.json"))["binaries"]
+    log = "".join(f"     Running tests/{b['target']}.rs (/t/debug/deps/{b['target']}-0123456789abcdef)\n\nrunning 1 test\ntest result: "
+                  + ("FAILED. 0 passed; 1" if b["target"] in fail else "ok. 1 passed; 0") + " failed; 0 ignored; 0 measured; 0 filtered out\n"
+                  for b in started)
+    bad = [b for b in started if b["target"] in fail]
+    log += f"error: {len(bad)} target{'s' if len(bad) > 1 else ''} failed:\n" + "".join(
+        f"    `-p {b['package']} --test {b['target']}`\n" for b in bad) if bad else ""
+    open(f"{out}/log", "w").write(log)
+    run("write-binaries", "--plan", f"{out}/cargo.json", "--log", f"{out}/log", "--root", ROOT, "--tree", tree, "--toolchain", "cafe",
+        "--time", "2026", "--target-dir", out, "--rc", "101" if bad else "0")
+    return sorted(b["target"] for b in started), said
+bad = []
+def want(case, got, names, note=None):
+    started, said = got
+    if started != names or (note and note not in said.splitlines()):
+        bad.append(f"{case}: wanted {names}{f' and the line {note!r}' if note else ''}, got {started} and {said!r}")
+listed = NOTE.format("listed")
+# The control: with no list, a new tree with the same inputs starts nothing.
+world()
+want("no list, first run", job("a"), ["free", "listed"])
+docs()
+want("no list, new tree", job("a"), [])
+# The list is on trunk and in the change.
+world('["listed"]')
+want("listed, first run", job("a"), ["free", "listed"])
+want("listed, the identical tree", job("a"), [])
+docs()
+want("listed, new tree", job("a"), ["listed"], listed)
+want("listed, the identical tree again", job("a"), [])
+# The change takes the name off the list. Trunk still has it.
+world('["listed"]')
+manifest("a")
+commit()
+want("removed by the change, first run", job("a"), ["free", "listed"])
+docs()
+want("removed by the change, new tree", job("a"), ["listed"], listed)
+# The change adds a name. Trunk has another one.
+world('["listed"]')
+manifest("a", '["free"]')
+commit()
+job("a")
+docs()
+want("added by the change, new tree", job("a"), ["free", "listed"], NOTE.format("free"))
+# A list that is no list of names cannot be read, so everything starts.
+world()
+manifest("a", '"listed"')
+commit()
+job("a")
+docs()
+want("a malformed list, new tree", job("a"), ["free", "listed"])
+# A listed binary that fails takes back the pass it had on these inputs from before it was listed.
+world()
+job("a")
+git("checkout", "-q", "main")
+manifest("a", '["listed"]')
+commit()
+git("checkout", "-q", "work")
+docs()
+want("listed by trunk later", job("a", fail=["listed"]), ["listed"], listed)
+git("branch", "-f", "main", "main~1")
+docs()
+want("off trunk's list after a failure", job("a"), ["listed"])
+# Build scripts. `a` has none in its closure, so it is reused beside them.
+world()
+want("build scripts, first run", job("a", "env", "user", "prog"), ["e", "free", "listed", "p", "u"])
+want("build scripts, the identical tree", job("a", "env", "user", "prog"), [])
+docs()
+want("build scripts, new tree", job("a", "env", "user", "prog"), ["e", "p", "u"])
+if bad:
+    sys.exit("\n".join(bad))
+UNSEEN
+mkdir -p "$T/tmp"
+python3 "$T/unseen.py" "$ROOT/scripts/gate-proofs.py" "$ROOT/ci/affected-packages.py" "$T" || fail "unseen inputs"
+echo "ok: unseen inputs"
+
+# Defeat run: a plan that leaves the list out. The case with the listed binary must fail.
+sed 's/^            b\["uncached"\] = .*/            b["uncached"] = False/' "$ROOT/scripts/gate-proofs.py" >"$T/defeat-proofs.py"
+if cmp -s "$T/defeat-proofs.py" "$ROOT/scripts/gate-proofs.py"; then fail "unseen defeat: the edit changed nothing"; fi
+if python3 "$T/unseen.py" "$T/defeat-proofs.py" "$ROOT/ci/affected-packages.py" "$T" 2>"$T/why"; then fail "unseen defeat: the case passed"; fi
+grep -q "^listed, new tree: wanted \['listed'\]" "$T/why" || fail "unseen defeat: failed for another reason: $(cat "$T/why")"
+echo "ok: unseen inputs defeat"
 echo "gate-proof-selftest: OK"

@@ -4,6 +4,10 @@ version = "0.25.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+[package.metadata.ci]
+# `boundary` runs `cargo tree`, which reads CARGO_HOME and HOME. `golden` reads EVAL_BLESS.
+uncached = ["boundary", "golden"]
+
 # Matched-corpus evaluation tooling: a typed corpus manifest, a resumable
 # runner behind an `ArmExecutor` trait, metric extraction and a deterministic
 # report. Pure Rust, and pure of the network and of any model client: it only
