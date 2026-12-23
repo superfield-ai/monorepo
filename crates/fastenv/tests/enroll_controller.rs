@@ -61,6 +61,9 @@
 // - `a_refused_renewal_store_is_logged_and_the_command_runs_on`
 // - `run_enrolled_takes_exactly_one_token_destination`
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -137,6 +140,8 @@ fn rig_full(
     hold: impl FnOnce(PathBuf) -> Arc<dyn HoldLauncher>,
     rec: Record,
 ) -> Rig {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let root = private_dir(tag);
     let host = fixture::Host::new(&root.path().join("host")).unwrap();
     let job = root.path().join("job");
@@ -546,7 +551,7 @@ fn operator_file(r: &Rig) -> PathBuf {
 }
 
 fn run_cli(cfg: &Path, principal: &str, pid: u32, out: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    Command::new(fastenv_bin::path())
         .arg("enroll-controller")
         .arg("--wire-config")
         .arg(cfg)
@@ -622,7 +627,7 @@ fn the_shipped_serve_enrolls_a_worker_that_started_first() {
         return;
     }
     let v1 = dir.path().join("v1.sock");
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    let mut serve = Command::new(fastenv_bin::path())
         .arg("serve")
         .arg("--wire-config")
         .arg(&cfg)
@@ -872,7 +877,7 @@ fn run_enrolled_cli(
     out: &Path,
     argv: &[String],
 ) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    Command::new(fastenv_bin::path())
         .arg("run-enrolled")
         .arg("--wire-config")
         .arg(cfg)
@@ -993,7 +998,7 @@ fn defeat_run_releasing_before_the_token_is_written_the_command_finds_no_token()
 }
 
 fn unenroll_cli(cfg: &Path, principal: &str) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    Command::new(fastenv_bin::path())
         .arg("unenroll-controller")
         .arg("--wire-config")
         .arg(cfg)
@@ -1145,7 +1150,7 @@ fn renewing_command_helper() {
 fn renewing_command(r: &Rig, renew: bool, at: &str, exit: i32) -> (Command, PathBuf) {
     let token = r.root.path().join("run.token");
     let report = r.root.path().join("report.jsonl");
-    let mut c = Command::new(env!("CARGO_BIN_EXE_fastenv"));
+    let mut c = Command::new(fastenv_bin::path());
     c.arg("run-enrolled")
         .arg("--wire-config")
         .arg(operator_file(r))
@@ -1372,6 +1377,8 @@ fn defeat_run_renewal_writing_in_place_exposes_a_torn_token() {
 /// A server whose operator record is what the real loader reads from `controllers`, and the operator
 /// file the shipped commands are given.
 fn rig_from_file(tag: &str, controllers: Value) -> (Rig, PathBuf) {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let file = |state: &Path| json!({"state_dir": state, "controllers": controllers}).to_string();
     let parsed = fastenv::wire_serve::OperatorConfig::parse(&file(Path::new("/nonexistent")))
         .expect("the operator file loads");
@@ -1585,7 +1592,7 @@ fn ccsd_double(r: &Rig, accept: usize) -> CcsdDouble {
 
 /// The shipped `fastenv run-enrolled --out-ccsd TOKEN_PATH` against the double.
 fn run_enrolled_ccsd(r: &Rig, ccsd: &CcsdDouble, flags: &[&str], argv: &[String]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_fastenv"));
+    let mut c = Command::new(fastenv_bin::path());
     c.arg("run-enrolled")
         .arg("--wire-config")
         .arg(operator_file(r))
@@ -1802,7 +1809,7 @@ fn run_enrolled_takes_exactly_one_token_destination() {
         ),
     ];
     for (what, flags, named) in cases {
-        let o = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+        let o = Command::new(fastenv_bin::path())
             .arg("run-enrolled")
             .arg("--wire-config")
             .arg(&cfg)

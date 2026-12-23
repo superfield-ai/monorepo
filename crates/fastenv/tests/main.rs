@@ -11,7 +11,7 @@
 // `std::process::exit(1)` on the lint violation path) would pass every existing
 // test yet silently exit 0 in real CI usage.
 //
-// These tests invoke the actual `CARGO_BIN_EXE_fastenv` binary as a
+// These tests invoke the actual `fastenv` binary (support/fastenv_bin.rs) as a
 // subprocess (not a library call) against a manifest engineered to make the
 // underlying operation fail, and assert the PROCESS exit code is non-zero.
 //
@@ -20,6 +20,45 @@
 // nextest reports these at the exact AC path `main::tests::<name>`, and
 // `cargo test -p fastenv main::tests::<name>` (a substring filter on the test
 // NAME) selects them.
+
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
+/// Only support/fastenv_bin.rs names the program Cargo builds for a test: by default this package
+/// builds no `fastenv` bin, so any other test that names it does not compile or runs a stale one.
+#[test]
+fn only_the_helper_names_the_cargo_built_fastenv() {
+    // Split so this file does not hold the name it looks for.
+    let name = concat!("CARGO_BIN_EXE_", "fastenv");
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let helper = tests.join("support").join("fastenv_bin.rs");
+    let mut dirs = vec![tests];
+    let (mut scanned, mut wrong) = (0, Vec::new());
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") && path != helper {
+                scanned += 1;
+                let text = std::fs::read_to_string(&path).unwrap();
+                // `fastenv-ns` and `fastenv-line-client` are other bins.
+                if text
+                    .match_indices(name)
+                    .any(|(at, _)| !text[at + name.len()..].starts_with(['-', '_']))
+                {
+                    wrong.push(path);
+                }
+            }
+        }
+    }
+    assert!(scanned > 50, "scanned only {scanned} files");
+    assert!(std::fs::read_to_string(helper).unwrap().contains(name));
+    assert!(
+        wrong.is_empty(),
+        "name the program through the helper: {wrong:?}"
+    );
+}
 
 mod main {
     mod tests {
@@ -32,7 +71,7 @@ mod main {
         };
 
         fn bin() -> &'static str {
-            env!("CARGO_BIN_EXE_fastenv")
+            crate::fastenv_bin::path()
         }
 
         #[cfg(feature = "redesign-pending")]

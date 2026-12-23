@@ -1489,7 +1489,7 @@ not a layer-cache tree that `LiveImageAdmission` expanded.
 ### A throwaway server for tests
 
 Feature `fastenv-throwaway-rootless-server-for-tests` (`crates/fastenv/src/throwaway.rs`,
-`crates/fastenv/src/bin/fastenv-throwaway.rs`). `ThrowawayServer::start` opens the server `fastenv serve
+`crates/fastenv-cli/src/bin/fastenv-throwaway.rs`, built by `cargo build -p fastenv-cli`). `ThrowawayServer::start` opens the server `fastenv serve
 --wire-socket` opens (`wire_serve::open_server`, `NsHold`, the Linux probe), in the calling process, as the calling
 user. It uses a private root `fe-<pid>-<n>` under a parent the caller names, a socket `v1.sock` in it, and a private
 cgroup root `fastenv-throwaway-<pid>-<n>` under the delegated subtree (`wire_serve::delegated_placement_named`).

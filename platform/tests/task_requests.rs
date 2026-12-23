@@ -1364,7 +1364,7 @@ fn fastenv_bin() -> PathBuf {
                 "build",
                 "-q",
                 "-p",
-                "fastenv",
+                "fastenv-cli",
                 "--bin",
                 "fastenv",
                 "--message-format=json",
@@ -1372,8 +1372,8 @@ fn fastenv_bin() -> PathBuf {
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stderr(Stdio::inherit())
             .output()
-            .expect("run cargo build for fastenv");
-        assert!(out.status.success(), "cargo build -p fastenv failed");
+            .expect("run cargo build for fastenv-cli");
+        assert!(out.status.success(), "cargo build -p fastenv-cli failed");
         let stdout = String::from_utf8(out.stdout).unwrap();
         PathBuf::from(
             stdout

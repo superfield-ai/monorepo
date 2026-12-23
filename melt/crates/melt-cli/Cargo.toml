@@ -27,8 +27,9 @@ path = "tests/deploy_snapshot_root.rs"
 required-features = ["root-tier"]
 
 [package.metadata.ci]
-# `tests/native_reference_real.rs` builds the reference app (`cargo build -p native-reference`).
-builds = ["native-reference"]
+# `tests/native_reference_real.rs` builds the reference app (`cargo build -p native-reference`). The grant-host
+# tests build the `fastenv` program they serve with (`cargo build -p fastenv-cli`).
+builds = ["native-reference", "fastenv-cli"]
 # `tests/deploy_pg_rotation.rs` runs the upgrade and hung-lock steps the operator runbook writes.
 reads = ["platform/docs/operator-runbook.md"]
 

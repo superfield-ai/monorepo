@@ -11,6 +11,7 @@ To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add
 
 ## Unreleased
 
+- The fastenv library that `melt-runtime` and `melt-cli` link no longer carries clap. A consumer that builds the fastenv program passes `-p fastenv-cli` (was `-p fastenv`), as in `cargo build -p fastenv-cli --bin fastenv`.
 - **Breaking.** `melt-etl` no longer has an IMAP adapter: `melt_etl::imap` is deleted. A product that ingests mail implements the `Source` trait itself (`docs/decisions.md`, 2026-12-22).
 - **Breaking.** The `imap` feature of `melt-etl` is deleted, and async-imap leaves the dependency tree. A manifest that names the feature stops resolving.
 - **Breaking.** `melt_runtime::testmail` is deleted, with the `TestHelper::Mail` variant and the `testmail` row of `melt native-default-gate`. `melt new --ci forgectl` no longer lists the Greenmail image.
