@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "contextctl-governance"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "contextctl",
  "serde",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "contextctl-retention"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "contextctl",
  "serde",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "ctl-compat"
-version = "0.25.0"
+version = "0.26.0"
 
 [[package]]
 name = "ctr"
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "flowd-authority"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "forge-core",
  "forge-flow-model",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "flowd-watchdog"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "forge-core",
  "forge-test-skip",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "forge-agent"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "forge-core",
  "forge-sandbox",
@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "forge-ci"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "forge-core",
  "forge-flow",
@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "forge-core"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "forge-flow-model",
  "forge-flowd-protocol",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "forge-eval"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flowd"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "contextctl",
  "flowd-authority",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flowd-client"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flowd-proto-grpc"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bytes",
  "flowd-authority",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "forge-flowd-protocol"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "ryu",
  "serde",
@@ -2334,11 +2334,11 @@ dependencies = [
 
 [[package]]
 name = "forge-git"
-version = "0.25.0"
+version = "0.26.0"
 
 [[package]]
 name = "forge-oci"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "forge-rust-hygiene"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2355,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "forge-rustc-cache"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "libc",
  "serde",
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "forge-sandbox"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "forge-core",
  "forge-test-skip",
@@ -2382,14 +2382,14 @@ version = "0.4.2"
 
 [[package]]
 name = "forge-uds"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "forge-workflow"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "forge-ci",
  "forge-core",
@@ -2411,7 +2411,7 @@ dependencies = [
 
 [[package]]
 name = "forgectl"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "clap",
  "ctl-compat",
@@ -9239,7 +9239,7 @@ dependencies = [
 
 [[package]]
 name = "workctl"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "clap",
  "contextctl",
