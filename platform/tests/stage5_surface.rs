@@ -130,14 +130,15 @@ fn service() -> UiService {
 }
 
 fn web_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../melt/examples/web-reference/web")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../melt/examples/web-reference/web")
 }
 
 /// The reference app's bundle, built once per test binary with the command its documentation names.
 fn dist_dir() -> &'static Path {
     static DIST: OnceLock<PathBuf> = OnceLock::new();
     DIST.get_or_init(|| {
-        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("platform-demo-dist");
+        let out = Path::new(&*std::env::current_exe().unwrap().ancestors().nth(3).unwrap().join("tmp").to_str().unwrap().to_owned().leak()).join("platform-demo-dist");
         let output = Command::new("bun")
             .args(["--no-install", "tools/build.ts"])
             .current_dir(web_dir())
@@ -216,7 +217,8 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
     let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app_origin = format!("http://{}", app_listener.local_addr().unwrap());
 
-    let chord_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../studio/chord");
+    let chord_dir =
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../studio/chord");
     let contract = Contract::load(&chord_dir).unwrap();
     let (addr, forever) = serve_chord(
         "127.0.0.1",

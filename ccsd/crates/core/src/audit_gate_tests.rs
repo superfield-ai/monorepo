@@ -201,7 +201,7 @@ const EXEMPT: &[(&str, &str)] = &[
 ];
 
 fn src_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src")
 }
 
 fn sources() -> Vec<(String, String)> {

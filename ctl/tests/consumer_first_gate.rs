@@ -139,8 +139,10 @@ fn set_default_branch_needs_no_flowd_on_a_node_that_names_none() {
 // ---- `consumer-first-gate-gaps`: the per-user daemon doc section is pinned ----
 
 fn repo_file(rel: &str) -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
-        .unwrap_or_else(|e| panic!("{rel}: {e}"))
+    std::fs::read_to_string(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(rel),
+    )
+    .unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
 /// Section 9.2 of `docs/technical/daemon.md`, up to the next `###` heading.

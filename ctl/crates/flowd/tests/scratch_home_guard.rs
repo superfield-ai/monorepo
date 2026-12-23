@@ -23,7 +23,7 @@ fn a_flowd_layout_or_worktrees_root_under_the_real_home_is_refused() {
 /// forgot it would run under the operator's real home.
 #[test]
 fn every_test_binary_installs_the_scratch_home() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dir = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests");
     let needle = concat!("forge_core::scratch_home_", "ctor!();");
     let offenders: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -42,7 +42,7 @@ fn every_test_binary_installs_the_scratch_home() {
 /// config path and prints it, without starting a daemon or opening a store.
 #[test]
 fn a_spawned_flowd_defaults_under_the_scratch_home() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_flowd"))
+    let out = std::process::Command::new(&*std::env::var("CARGO_BIN_EXE_flowd").unwrap().leak())
         .arg("--help")
         .output()
         .unwrap();
@@ -63,7 +63,7 @@ fn a_spawned_flowd_defaults_under_the_scratch_home() {
 fn a_flowd_given_the_real_home_panics_resolving_its_layout() {
     let fake_real = forge_core::test_home::scratch_home().join("fake-real-home");
     std::fs::create_dir_all(&fake_real).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_flowd"))
+    let out = std::process::Command::new(&*std::env::var("CARGO_BIN_EXE_flowd").unwrap().leak())
         .arg("--help")
         .env("HOME", &fake_real)
         .env(forge_core::test_home::REAL_HOME_ENV, &fake_real)

@@ -279,7 +279,7 @@ impl Host {
         )
         .unwrap();
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
@@ -304,7 +304,7 @@ impl Host {
     }
 
     fn ctl(&self, args: &[&str]) -> (bool, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .arg("--socket")
             .arg(&self.socket)
             .args(args)
@@ -485,7 +485,11 @@ fn pair(tag: u8, mode: FencingMode, lifetime: u64, defeat: bool) -> Pair {
     };
     // The seal service and the audit sink, each in its own 0700 directory.
     let svc_sock = r.join("seal.sock");
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"));
+    let mut c = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+            .unwrap()
+            .leak(),
+    );
     c.arg("--dir")
         .arg(private(&r, "seal"))
         .arg("--socket")

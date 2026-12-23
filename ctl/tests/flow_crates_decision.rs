@@ -13,7 +13,7 @@ const ARCHIVE_DIRS: [&str; 2] = ["code-reviews", "code-reivew"];
 const OLD_HOME: &str = concat!("ct", "l/crates/flow");
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .expect("ctl/ has a parent: the monorepo root")
         .to_path_buf()

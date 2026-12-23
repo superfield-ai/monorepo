@@ -8,10 +8,12 @@ use melt_inference::{InferenceRequest, Rates, Usage};
 use serde_json::{json, Value};
 
 fn fixture() -> Value {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
+    let path = &*format!(
+        "{}{}",
+        std::env::var("CARGO_MANIFEST_DIR").unwrap(),
         "/tests/fixtures/accounting.json"
-    );
+    )
+    .leak();
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

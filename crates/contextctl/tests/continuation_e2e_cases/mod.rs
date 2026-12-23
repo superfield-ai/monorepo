@@ -283,14 +283,26 @@ mod tests {
     fn the_record_lands_under_the_build_directory_and_never_in_the_checkout() {
         // A directory of this test's own under the build directory, so the
         // write here cannot race the real run's record beside it.
-        let build = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("default-record");
+        let build = std::path::Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join("default-record");
         let destination = record_destination(&build, None);
         assert_eq!(destination, build.join(RECORD_NAME), "{destination:?}");
         // The repository root of this checkout: the nearest ancestor of the
         // crate's manifest directory that holds `.git`. That is the monorepo
         // root since ctl moved to `ctl/`. Nothing the recorder derives may land
         // there.
-        let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let checkout = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .ancestors()
             .find(|dir| dir.join(".git").exists())
             .expect("a checkout root above crates/contextctl");
@@ -318,7 +330,18 @@ mod tests {
     /// path — this project's CI does, so a green run still records the cases.
     #[test]
     fn a_run_that_names_a_path_gets_the_record_exactly_there() {
-        let build = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let build = std::path::Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        );
         let named = build.join("named-record").join("cases.md");
         let destination = record_destination(build, Some(named.as_os_str()));
         assert_eq!(destination, named);
@@ -337,7 +360,18 @@ mod tests {
     /// shells; that is no path, so the build directory still decides.
     #[test]
     fn an_empty_named_path_falls_back_to_the_build_directory() {
-        let build = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let build = std::path::Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        );
         let empty = std::ffi::OsString::new();
         assert_eq!(
             record_destination(build, Some(empty.as_os_str())),

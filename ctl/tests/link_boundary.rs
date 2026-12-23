@@ -39,7 +39,7 @@ fn forgectl_links_no_normal_dependency_path_to_the_flowd_server_crate() {
     let out = Command::new(cargo)
         .args(["tree", "--offline", "-p", PACKAGE, "-e", "normal"])
         .args(["--prefix", "none", "--format", "{p}"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .output()
         .expect("run cargo tree");
     assert!(

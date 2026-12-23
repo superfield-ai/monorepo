@@ -58,7 +58,7 @@ fn workctl() -> PathBuf {
 }
 
 fn build_current_workctl() -> PathBuf {
-    let forgectl = PathBuf::from(env!("CARGO_BIN_EXE_forgectl"));
+    let forgectl = PathBuf::from(&*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak());
     let mut path = forgectl.clone();
     path.set_file_name(format!("workctl{}", std::env::consts::EXE_SUFFIX));
     let is_release = forgectl.to_string_lossy().contains("/release/")
@@ -135,7 +135,7 @@ fn expected_sha() -> String {
 /// inherited it read a scratch repo's HEAD whenever the scheduler
 /// interleaved the two (`tests-flaky-under-load`).
 fn repo_dir() -> &'static std::path::Path {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
 }
 
 fn run_git(args: &[&str]) -> String {
@@ -178,7 +178,9 @@ fn version_output(bin: &std::path::Path) -> String {
 #[test]
 fn forgectl_version_reports_the_actual_head_sha() {
     let expected = expected_sha();
-    let output = version_output(std::path::Path::new(env!("CARGO_BIN_EXE_forgectl")));
+    let output = version_output(std::path::Path::new(
+        &*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak(),
+    ));
     assert!(
         output.contains(&expected),
         "forgectl --version = {output:?}, expected it to contain {expected:?} \
@@ -208,7 +210,9 @@ fn workctl_version_reports_the_actual_head_sha() {
 /// file exists to catch.
 #[test]
 fn forgectl_and_workctl_report_the_same_sha() {
-    let forgectl_out = version_output(std::path::Path::new(env!("CARGO_BIN_EXE_forgectl")));
+    let forgectl_out = version_output(std::path::Path::new(
+        &*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak(),
+    ));
     let workctl_out = version_output(&workctl());
     let sha = expected_sha();
     assert!(

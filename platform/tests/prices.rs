@@ -6,20 +6,24 @@ use std::process::{Command, Output};
 use melt_runtime::testpg::{TestPg, USER};
 
 fn platform(pg: &TestPg, db: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .args(args)
-        .env("MELT_DB_HOST", pg.host)
-        .env("MELT_DB_PORT", pg.port.to_string())
-        .env("MELT_DB_USER", USER)
-        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
-        .env("MELT_DB_PASSWORD", &pg.password)
-        .env("MELT_DB_NAME", db)
-        .env(
-            "PLATFORM_DB_TIMEOUT_SECS",
-            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
-        )
-        .output()
-        .unwrap()
+    Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .args(args)
+    .env("MELT_DB_HOST", pg.host)
+    .env("MELT_DB_PORT", pg.port.to_string())
+    .env("MELT_DB_USER", USER)
+    .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
+    .env("MELT_DB_PASSWORD", &pg.password)
+    .env("MELT_DB_NAME", db)
+    .env(
+        "PLATFORM_DB_TIMEOUT_SECS",
+        melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+    )
+    .output()
+    .unwrap()
 }
 
 fn file(dir: &std::path::Path, name: &str, text: &str) -> String {

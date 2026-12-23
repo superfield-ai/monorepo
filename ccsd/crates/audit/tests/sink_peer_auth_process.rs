@@ -105,33 +105,37 @@ fn verify(root: &Path, sink: &Path, chain: &Chain, seq: u64, extra: &[&str]) -> 
     let seed = vdir.join("seed");
     std::fs::write(&seed, hex(&SEED)).unwrap();
     std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600)).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_ccsd-audit-verifier"))
-        .args([
-            "--sink",
-            sink.to_str().unwrap(),
-            "--seed-file",
-            seed.to_str().unwrap(),
-            "--key-id",
-            &hex(&KEY_ID),
-            "--audit-key",
-            &hex(&chain.signer.public_key()),
-            "--stream",
-            &format!(
-                "{}:{}:{}",
-                hex(&STORE),
-                chain.stream.incarnation,
-                chain.stream.epoch
-            ),
-            "--sequence",
-            &seq.to_string(),
-            "--hash",
-            &hex(&chain.hash(seq)),
-            "--now",
-            "5000",
-        ])
-        .args(extra)
-        .output()
-        .unwrap()
+    Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-verifier")
+            .unwrap()
+            .leak(),
+    )
+    .args([
+        "--sink",
+        sink.to_str().unwrap(),
+        "--seed-file",
+        seed.to_str().unwrap(),
+        "--key-id",
+        &hex(&KEY_ID),
+        "--audit-key",
+        &hex(&chain.signer.public_key()),
+        "--stream",
+        &format!(
+            "{}:{}:{}",
+            hex(&STORE),
+            chain.stream.incarnation,
+            chain.stream.epoch
+        ),
+        "--sequence",
+        &seq.to_string(),
+        "--hash",
+        &hex(&chain.hash(seq)),
+        "--now",
+        "5000",
+    ])
+    .args(extra)
+    .output()
+    .unwrap()
 }
 
 #[test]
@@ -213,7 +217,11 @@ fn serve_verifier(root: &Path, chain: &Chain, extra: &[&str]) -> (Proc, Proc, Pa
     let sdir = root.join("s");
     private(&sdir);
     let sink_sock = root.join("sink.sock");
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-sink"));
+    let mut c = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-sink")
+            .unwrap()
+            .leak(),
+    );
     c.args([
         "--dir",
         sdir.to_str().unwrap(),
@@ -231,7 +239,11 @@ fn serve_verifier(root: &Path, chain: &Chain, extra: &[&str]) -> (Proc, Proc, Pa
     std::fs::set_permissions(vdir.join("seed"), std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(vdir.join("key"), hex(&chain.signer.public_key())).unwrap();
     let vsock = root.join("v.sock");
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-verifier"));
+    let mut c = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-verifier")
+            .unwrap()
+            .leak(),
+    );
     c.args([
         "--serve",
         vsock.to_str().unwrap(),
@@ -295,7 +307,11 @@ fn the_sink_and_verifier_bind_0660_to_the_socket_gid() {
     let sdir = root.join("s");
     private(&sdir);
     let sink_sock = root.join("sink.sock");
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-sink"));
+    let mut c = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-sink")
+            .unwrap()
+            .leak(),
+    );
     c.args([
         "--dir",
         sdir.to_str().unwrap(),
@@ -330,17 +346,21 @@ fn a_socket_gid_they_cannot_set_leaves_no_socket() {
     let sdir = root.join("s");
     private(&sdir);
     let sock = root.join("sink.sock");
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-sink"))
-        .args([
-            "--dir",
-            sdir.to_str().unwrap(),
-            "--socket",
-            sock.to_str().unwrap(),
-            "--socket-gid",
-            &foreign.to_string(),
-        ])
-        .output()
-        .unwrap();
+    let out = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-sink")
+            .unwrap()
+            .leak(),
+    )
+    .args([
+        "--dir",
+        sdir.to_str().unwrap(),
+        "--socket",
+        sock.to_str().unwrap(),
+        "--socket-gid",
+        &foreign.to_string(),
+    ])
+    .output()
+    .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(err.contains(&format!("--socket-gid {foreign}")), "{err}");
@@ -353,23 +373,27 @@ fn a_socket_gid_they_cannot_set_leaves_no_socket() {
     let root2 = scratch("peer-gid-bad-v");
     let (_s, _v, _) = serve_verifier(&root2, &chain, &[]);
     let vsock = root2.join("v2.sock");
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-verifier"))
-        .args([
-            "--serve",
-            vsock.to_str().unwrap(),
-            "--sink",
-            root2.join("sink.sock").to_str().unwrap(),
-            "--seed-file",
-            root2.join("v/seed").to_str().unwrap(),
-            "--key-id",
-            &hex(&KEY_ID),
-            "--audit-key-file",
-            root2.join("v/key").to_str().unwrap(),
-            "--socket-gid",
-            &foreign.to_string(),
-        ])
-        .output()
-        .unwrap();
+    let out = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-verifier")
+            .unwrap()
+            .leak(),
+    )
+    .args([
+        "--serve",
+        vsock.to_str().unwrap(),
+        "--sink",
+        root2.join("sink.sock").to_str().unwrap(),
+        "--seed-file",
+        root2.join("v/seed").to_str().unwrap(),
+        "--key-id",
+        &hex(&KEY_ID),
+        "--audit-key-file",
+        root2.join("v/key").to_str().unwrap(),
+        "--socket-gid",
+        &foreign.to_string(),
+    ])
+    .output()
+    .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(err.contains(&format!("--socket-gid {foreign}")), "{err}");

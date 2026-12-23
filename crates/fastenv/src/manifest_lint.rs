@@ -456,9 +456,10 @@ mod lint {
         fn manifest_lint_gate_step_is_present() {
             const MANIFEST: &str = "crates/fastenv/docs/examples/monorepo-ci.manifest.json";
 
-            let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..");
+            let repo_root =
+                std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+                    .join("..")
+                    .join("..");
             let gates = repo_root.join("scripts/ci-gates.sh");
 
             let text = std::fs::read_to_string(&gates)

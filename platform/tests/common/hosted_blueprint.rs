@@ -22,7 +22,7 @@ pub const PRICES_JSON: &str = r#"{"version":1,"currency":"USD","prices":[{"servi
 pub const RELEASE_AT: &str = "opt/blueprint-release";
 
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .unwrap()
         .to_path_buf()
@@ -53,14 +53,18 @@ pub fn node_path() -> String {
 
 /// Cut a release of this checkout's commit with the real command. Answers the manifest digest to pin.
 pub fn cut_release(out: &Path) -> String {
-    let res = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .env("NODE_PATH", node_path())
-        .args(["blueprint-release", "--repo"])
-        .arg(repo_root())
-        .args(["--rev", &head_of(&repo_root()), "--out"])
-        .arg(out)
-        .output()
-        .unwrap();
+    let res = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .env("NODE_PATH", node_path())
+    .args(["blueprint-release", "--repo"])
+    .arg(repo_root())
+    .args(["--rev", &head_of(&repo_root()), "--out"])
+    .arg(out)
+    .output()
+    .unwrap();
     assert!(
         res.status.success(),
         "{}",

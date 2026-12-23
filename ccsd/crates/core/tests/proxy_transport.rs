@@ -1997,7 +1997,7 @@ fn proxy_args(
     uid: u32,
 ) -> (Command, std::path::PathBuf) {
     let ca_out = dir.join("child-ca.pem");
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-proxy"));
+    let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-proxy").unwrap().leak());
     c.arg("--core-socket")
         .arg(&h.core_socket)
         .args(["--broker-uid", &uid.to_string()])

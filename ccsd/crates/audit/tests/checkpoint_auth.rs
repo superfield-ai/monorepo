@@ -216,17 +216,21 @@ fn a_hardened_service_needs_the_core_uid_and_the_pinned_key() {
     std::fs::write(&seed, "03".repeat(32)).unwrap();
     std::fs::set_permissions(&seed, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let run = |extra: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_ccsd-checkpoint-store"))
-            .args(["--sink", "/nonexistent", "--head-dir"])
-            .arg(root.join("head"))
-            .arg("--seed-file")
-            .arg(&seed)
-            .arg("--socket")
-            .arg(root.join("h.sock"))
-            .arg("--hardened")
-            .args(extra)
-            .output()
-            .unwrap()
+        std::process::Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-checkpoint-store")
+                .unwrap()
+                .leak(),
+        )
+        .args(["--sink", "/nonexistent", "--head-dir"])
+        .arg(root.join("head"))
+        .arg("--seed-file")
+        .arg(&seed)
+        .arg("--socket")
+        .arg(root.join("h.sock"))
+        .arg("--hardened")
+        .args(extra)
+        .output()
+        .unwrap()
     };
     let none = run(&[]);
     assert_eq!(none.status.code(), Some(2));

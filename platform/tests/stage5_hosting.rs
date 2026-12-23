@@ -213,10 +213,21 @@ fn a_failed_release_rolls_back_to_the_previous_release_and_not_the_first() {
 /// melt-runtime's hello service, built as one static binary from its fixture. `support::hello_binary` finds the
 /// fixture relative to melt-runtime's own manifest, so this crate names the path itself.
 fn hello_service_image(version: &str) -> Image {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let src = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../melt/crates/melt-runtime/tests/fixtures/hello_service.rs");
-    let out_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("hello-{}", std::process::id()));
+    let out_dir = std::path::Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("hello-{}", std::process::id()));
     fs::create_dir_all(&out_dir).unwrap();
     let out = out_dir.join("hello");
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());

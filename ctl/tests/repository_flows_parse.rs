@@ -21,7 +21,7 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn flows_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("flows")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("flows")
 }
 
 /// The count guard: a sweep that found no file proves nothing.

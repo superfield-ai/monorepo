@@ -118,7 +118,11 @@ struct Service {
 impl Service {
     fn start(dir: &Path, socket: &Path, kill_at: Option<&str>, defeat: bool) -> Service {
         let _ = std::fs::remove_file(socket);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        );
         cmd.arg("--dir").arg(dir).arg("--socket").arg(socket);
         if defeat {
             cmd.arg("--test-defeat-rotation-wait");
@@ -161,7 +165,7 @@ impl Service {
     /// `ccsd-ctl seal-service ...`: success and its output.
     fn ctl(&self, verb: &str) -> (bool, String) {
         let o = run(
-            env!("CARGO_BIN_EXE_ccsd-ctl"),
+            &*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak(),
             &["seal-service", self.socket.to_str().unwrap(), verb],
         );
         (o.status.success(), text(&o))
@@ -264,7 +268,7 @@ impl Shard {
     fn try_start(&mut self, svc_sock: &Path, kill_at: Option<&str>) -> Result<(), String> {
         let _ = std::fs::remove_file(&self.sock);
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(&self.sock)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
@@ -359,7 +363,7 @@ impl Shard {
     /// `ccsd-ctl seal rotate-kek` on this shard: success and its output.
     fn rotate(&self) -> (bool, String) {
         let o = run(
-            env!("CARGO_BIN_EXE_ccsd-ctl"),
+            &*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak(),
             &[
                 "--socket",
                 self.sock.to_str().unwrap(),

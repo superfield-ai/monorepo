@@ -337,7 +337,7 @@ fn copy_evidence(root: &Path, to: &Path) -> std::io::Result<()> {
 
 /// The cargo target dir of this test: the melt binary is at `<target>/<profile>/melt`.
 fn target_dir() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_melt"))
+    Path::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .ancestors()
         .nth(2)
         .unwrap()
@@ -350,7 +350,7 @@ fn cargo(args: &[&str], rustflags: Option<&str>) {
     c.args(args)
         .arg("--target-dir")
         .arg(target_dir())
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         // The encoded form would win over `RUSTFLAGS`.
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS");
@@ -474,7 +474,7 @@ fn write_spec(path: &Path, v: &Value) {
 /// `melt image build` of `binary` into `out` with the image points of the spec file `spec` for `repository`.
 /// Returns the manifest digest it prints.
 fn build_image(binary: &Path, out: &Path, spec: &Path, repository: &str) -> Result<String, String> {
-    let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["image", "build", "--binary"])
         .arg(binary)
         .arg("--out")
@@ -571,8 +571,8 @@ fn the_reference_images_build_reproducibly() {
     let dir = Dir::new("nrb");
     let root = dir.0.clone();
     // The checked-in spec itself: `melt image build --points-from` needs only a spec that parses.
-    let spec =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-reference/deploy.yaml");
+    let spec = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../examples/native-reference/deploy.yaml");
     let (api, worker) = static_bins();
     for (bin, repo) in [(&api, REPO_API), (&worker, REPO_WORKER)] {
         let first = build_image(bin, &root.join("one"), &spec, repo).unwrap();
@@ -656,7 +656,7 @@ fn the_reference_spec_plans_on_the_fixture_provider() {
     serve(&root.join("v1.sock"), Arc::new(provider.clone())).unwrap();
 
     let before = fs::read_dir(root.join("melt")).unwrap().count();
-    let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["deploy", "plan"])
         .arg(&spec)
         .output()
@@ -878,7 +878,7 @@ impl Run {
     /// `melt <args>` enrolled as the deploy principal, to its end. The output, whatever the exit.
     fn melt_deploy(&self, args: &[&str], tag: &str) -> (Option<i32>, String) {
         let log = self.root().join(format!("{tag}.log"));
-        let melt = env!("CARGO_BIN_EXE_melt");
+        let melt = &*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak();
         let mut cmd = vec![melt];
         cmd.extend_from_slice(args);
         let mut p = self.enrolled(DEPLOY, "token", true, None, &cmd, &log);
@@ -1149,7 +1149,7 @@ fn step_build(run: &mut Run) -> Step {
 
 fn step_registry(run: &mut Run) -> Step {
     let root = run.root();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     c.args(["registry", "serve", "--listen", "127.0.0.1:0", "--store"])
         .arg(root.join("registry"));
     let p = Proc::spawn("registry", c, &root.join("registry.log"));
@@ -1859,7 +1859,7 @@ fn step_quic_task(run: &mut Run) -> Step {
     v["fastenv"]["token_file"] = run.root().join("sched-token").display().to_string().into();
     write_spec(&spec, &v);
     let log = run.root().join("scheduler.log");
-    let melt = env!("CARGO_BIN_EXE_melt");
+    let melt = &*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak();
     let p = run.enrolled(
         SCHEDULER,
         "sched-token",

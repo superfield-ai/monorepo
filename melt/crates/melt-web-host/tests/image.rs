@@ -14,7 +14,7 @@ use support::*;
 
 /// Cargo's target directory, from the path of the binary this package built.
 fn target_dir() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_melt-web-host"))
+    Path::new(&*std::env::var("CARGO_BIN_EXE_melt-web-host").unwrap().leak())
         .ancestors()
         .nth(2)
         .unwrap()
@@ -26,7 +26,7 @@ fn cargo(args: &[&str]) {
         .args(args)
         .arg("--target-dir")
         .arg(target_dir())
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         // A flag from either variable would replace the static-link flag below.
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use melt_ui::{sha256_hex, verify_contract_pin, verify_embedded_pin, PINNED_RUNTIME_VERSION};
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
@@ -38,7 +38,8 @@ fn the_checkout_chord_dir_matches_runtime_v1_pin() {
 fn melt_ui_vendored_contract_matches_checkout_chord_dir() {
     let root = repo_root();
     let chord_dir = root.join("chord");
-    let vendored_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("contract");
+    let vendored_dir =
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("contract");
 
     for file_name in ["schema.json", "capabilities.json", "runtime-v1.pin.json"] {
         let checkout_bytes = fs::read(chord_dir.join(file_name))

@@ -29,7 +29,7 @@ fn publishable(manifest: &str) -> bool {
 
 #[test]
 fn publishable_crates_version_their_path_dependencies() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("..");
     let mut bad = Vec::new();
     for entry in fs::read_dir(crates).unwrap() {
         let manifest_path = entry.unwrap().path().join("Cargo.toml");

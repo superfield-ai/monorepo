@@ -686,7 +686,7 @@ fn golden_request() -> NativeCiRequest {
 fn the_job_spec_is_the_golden_file_the_real_server_test_drives() {
     let s = serve(true, true);
     let spec = host(&s).spec(&golden_request());
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("tests/fixtures/native_ci_job_spec.json");
     let golden: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
@@ -960,7 +960,7 @@ fn forbidden_links(manifest: &str) -> Vec<String> {
 }
 
 fn ctl_manifests() -> Vec<PathBuf> {
-    let ctl = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ctl = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../..");
     let mut out = vec![ctl.join("Cargo.toml")];
     for e in std::fs::read_dir(ctl.join("crates")).unwrap().flatten() {
         let m = e.path().join("Cargo.toml");

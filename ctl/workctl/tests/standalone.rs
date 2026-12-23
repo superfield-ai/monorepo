@@ -26,7 +26,7 @@ use std::process::{Command, Output};
 // --- Locating the binaries under test ---
 
 fn workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 /// `forgectl` belongs to another package, so `CARGO_BIN_EXE` does not cover

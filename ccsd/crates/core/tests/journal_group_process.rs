@@ -95,7 +95,7 @@ impl Drop for Ccsd {
 impl Ccsd {
     fn start(socket: &Path, store: &Path, how: &[String], env: &[(&str, &Path)]) -> Ccsd {
         let uid = me().to_string();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])

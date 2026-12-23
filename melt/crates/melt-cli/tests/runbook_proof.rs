@@ -42,7 +42,7 @@ impl Rig {
     }
 
     fn command(&self, env: &str, digest: &str, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         c.env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("MELT_ENV", env)
@@ -540,7 +540,8 @@ fn runbook_attest_refuses_the_insecure_auth_variable_even_with_a_valid_proof() {
 #[test]
 fn runbook_design_doc_lists_the_proof_command_and_its_limits() {
     let doc = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/runbooks.md"),
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("../../docs/design/runbooks.md"),
     )
     .unwrap();
     assert!(

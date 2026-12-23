@@ -29,16 +29,20 @@ fn two_processes_retain_confirm_and_core_accepts_the_receipt() {
     std::fs::write(&seed_file, hex(&SEED)).unwrap();
     std::fs::set_permissions(&seed_file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    let mut sink_proc = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-sink"))
-        .args([
-            "--dir",
-            sink_dir.to_str().unwrap(),
-            "--socket",
-            sock.to_str().unwrap(),
-        ])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut sink_proc = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-sink")
+            .unwrap()
+            .leak(),
+    )
+    .args([
+        "--dir",
+        sink_dir.to_str().unwrap(),
+        "--socket",
+        sock.to_str().unwrap(),
+    ])
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
     let mut line = String::new();
     BufReader::new(sink_proc.stdout.as_mut().unwrap())
         .read_line(&mut line)
@@ -59,32 +63,36 @@ fn two_processes_retain_confirm_and_core_accepts_the_receipt() {
     assert_eq!(remote.sequences(c.stream).unwrap(), vec![1, 2]);
 
     let run = |seq: u64| {
-        Command::new(env!("CARGO_BIN_EXE_ccsd-audit-verifier"))
-            .args([
-                "--sink",
-                sock.to_str().unwrap(),
-                "--seed-file",
-                seed_file.to_str().unwrap(),
-                "--key-id",
-                &hex(&KEY_ID),
-                "--audit-key",
-                &hex(&c.signer.public_key()),
-                "--stream",
-                &format!(
-                    "{}:{}:{}",
-                    hex(&STORE),
-                    c.stream.incarnation,
-                    c.stream.epoch
-                ),
-                "--sequence",
-                &seq.to_string(),
-                "--hash",
-                &hex(&c.hash(seq)),
-                "--now",
-                "5000",
-            ])
-            .output()
-            .unwrap()
+        Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-audit-verifier")
+                .unwrap()
+                .leak(),
+        )
+        .args([
+            "--sink",
+            sock.to_str().unwrap(),
+            "--seed-file",
+            seed_file.to_str().unwrap(),
+            "--key-id",
+            &hex(&KEY_ID),
+            "--audit-key",
+            &hex(&c.signer.public_key()),
+            "--stream",
+            &format!(
+                "{}:{}:{}",
+                hex(&STORE),
+                c.stream.incarnation,
+                c.stream.epoch
+            ),
+            "--sequence",
+            &seq.to_string(),
+            "--hash",
+            &hex(&c.hash(seq)),
+            "--now",
+            "5000",
+        ])
+        .output()
+        .unwrap()
     };
 
     let ok = run(2);

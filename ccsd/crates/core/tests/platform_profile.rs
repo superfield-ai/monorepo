@@ -6,7 +6,7 @@
 use std::process::Command;
 
 fn ccsd(extra: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args(["--socket", "/nonexistent-dir/s", "--allow-uid", "1000"])
         .args(extra)
         .output()

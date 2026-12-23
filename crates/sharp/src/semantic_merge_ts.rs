@@ -245,7 +245,8 @@ mod tests {
                  (the CI image does this at build time)"
             );
         };
-        let bridge_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ts-bridge");
+        let bridge_dir =
+            Path::new((&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())).join("ts-bridge");
         // `require.resolve` under `-e` exits 0 even when nothing resolves, so
         // the probe asks `Bun.resolveSync` from the bridge's own directory.
         let probe = format!(

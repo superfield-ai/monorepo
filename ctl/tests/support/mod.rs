@@ -115,7 +115,7 @@ pub fn scratch_home() -> PathBuf {
 /// `tests/scratch_home_guard.rs` checks for.
 #[allow(dead_code)]
 pub fn forgectl() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak());
     let home = scratch_home();
     cmd.env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join("config"))

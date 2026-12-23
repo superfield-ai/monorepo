@@ -64,7 +64,7 @@ impl Site {
         let out = std::fs::File::create(&log).unwrap();
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() }.to_string();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         c.arg("--socket")
             .arg(self.path("s"))
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])

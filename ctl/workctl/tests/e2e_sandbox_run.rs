@@ -92,7 +92,7 @@ const DENIED_HOST: &str = "example.com";
 fn ctl_root() -> PathBuf {
     // `workctl/`'s parent. Not `current_dir`: cargo runs a test from the
     // workspace root, which is the monorepo's, not ctl's.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .expect("workctl has a parent directory")
         .to_path_buf()
@@ -180,13 +180,13 @@ macro_rules! gate_image_or_skip {
 // --- Binaries and scratch state ---
 
 fn workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 /// `forgectl` belongs to another package, so `CARGO_BIN_EXE` does not cover
 /// it — it sits beside this test binary in the target directory.
 fn forgectl() -> PathBuf {
-    let mut path = PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+    let mut path = PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak());
     path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),

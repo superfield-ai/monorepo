@@ -5,7 +5,7 @@
 //! process, and `set_current_dir` is process-wide, so such a read lands in a
 //! scratch repo whenever the scheduler interleaves it with a chdir — a
 //! NotFound that appears only under CI's parallelism and never on a quiet
-//! host. Repository files are read through `env!("CARGO_MANIFEST_DIR")`.
+//! host. Repository files are read through `(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())`.
 //!
 //! This scans `tests/*.rs` by text. It is deliberately narrow: only string
 //! literals handed straight to `std::fs` readers or `Path::new`, and only in
@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 fn tests_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests")
 }
 
 fn changes_cwd(src: &str) -> bool {
@@ -37,7 +37,7 @@ fn cwd_relative_repo_reads(src: &str) -> Vec<(usize, String)> {
         "Path::new(\"",
         "PathBuf::from(\"",
     ];
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let mut hits = Vec::new();
     for (i, line) in src.lines().enumerate() {
         let trimmed = line.trim_start();
@@ -115,7 +115,7 @@ fn the_detector_flags_the_original_race_and_accepts_the_fix() {
     assert_eq!(hits[0].1, "docs/technical/multimaster-forge.md");
 
     let fixed = r#"
-        let doc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/technical/multimaster-forge.md");
+        let doc_path = Path::new((&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())).join("docs/technical/multimaster-forge.md");
         let doc = std::fs::read_to_string(&doc_path).unwrap();
         let scratch = Path::new("feature/x");
         let abs = std::fs::read_to_string("/etc/hostname");

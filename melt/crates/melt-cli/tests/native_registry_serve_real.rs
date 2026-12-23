@@ -149,7 +149,7 @@ struct MeltRegistry {
 
 impl MeltRegistry {
     fn start(store: &Path) -> MeltRegistry {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["registry", "serve", "--listen", "127.0.0.1:0", "--store"])
             .arg(store)
             .stdin(Stdio::null())
@@ -218,7 +218,7 @@ fn pull_only() -> (String, Arc<Mutex<Vec<String>>>) {
 
 /// The shipped `fastenv` binary, built into this test's own target directory.
 fn fastenv_binary() -> PathBuf {
-    let melt = Path::new(env!("CARGO_BIN_EXE_melt"));
+    let melt = Path::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     let target = melt.ancestors().nth(2).unwrap();
     let built = Command::new(env!("CARGO"))
         .args([
@@ -230,7 +230,7 @@ fn fastenv_binary() -> PathBuf {
             "--target-dir",
         ])
         .arg(target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .status()
         .unwrap();
     assert!(built.success(), "building fastenv failed");
@@ -259,7 +259,7 @@ fn service_layout(dir: &Path) -> (PathBuf, String) {
         .unwrap();
     assert!(status.success(), "building the static probe failed");
     let layout = dir.join("layout");
-    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["image", "build", "--binary"])
         .arg(&bin)
         .arg("--out")
@@ -407,7 +407,7 @@ impl Run {
             .args(["--principal", PRINCIPAL, "--out"])
             .arg(r.join("token"))
             .arg("--")
-            .arg(env!("CARGO_BIN_EXE_melt"))
+            .arg(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("deploy")
             .arg(&spec)
             .output()

@@ -1806,18 +1806,29 @@ fn the_installed_registry_transport_serves_a_pull_and_a_launch_or_names_its_skip
 
 #[test]
 fn every_test_that_can_skip_is_declared() {
-    let tsv = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ci/skips.tsv"))
-        .expect("ci/skips.tsv is in the checkout");
+    let tsv = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/../../ci/skips.tsv"
+        )
+        .leak(),
+    )
+    .expect("ci/skips.tsv is in the checkout");
     for t in CAN_SKIP {
         assert!(
             skip_is_declared(&tsv, &format!("registry_live_source::{t}")),
             "{t} can skip and ci/skips.tsv does not declare it with a reason"
         );
     }
-    let source = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/registry_live_source.rs"
-    ))
+    let source = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/tests/registry_live_source.rs"
+        )
+        .leak(),
+    )
     .expect("this file is in the checkout");
     for t in CAN_SKIP {
         assert!(

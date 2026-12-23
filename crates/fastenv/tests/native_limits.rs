@@ -64,13 +64,24 @@ fn launcher() -> Launcher {
 fn volumes_dir() -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("native-limits-volumes")
-        .join(format!(
-            "{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
+    let d = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("native-limits-volumes")
+    .join(format!(
+        "{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -499,8 +510,19 @@ fn defeat_a_retained_mount_or_member_is_found_by_the_inventory_readers() {
     assert!(mounts_naming(&table, "").is_empty());
 
     // A cgroup directory that is gone has no members; one with a member lists it.
-    let dir =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("members-{}", std::process::id()));
+    let dir = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("members-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(cgroup_members(&dir).unwrap(), None);
     std::fs::create_dir_all(&dir).unwrap();

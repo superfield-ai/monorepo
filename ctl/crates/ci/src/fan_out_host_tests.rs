@@ -634,7 +634,7 @@ fn golden_json(passing: bool) -> serde_json::Value {
 #[test]
 fn the_outcome_and_the_evidence_equal_the_fixture_captured_before_the_change() {
     let got = serde_json::json!({ "green": golden_json(true), "red": golden_json(false) });
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/job_run_golden.json");
+    let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src/testdata/job_run_golden.json");
     let want: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(got, want);

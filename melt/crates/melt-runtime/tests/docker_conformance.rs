@@ -385,10 +385,14 @@ fn the_defeat_runs_are_detected_on_a_real_engine_or_name_their_skip() {
 
 #[test]
 fn every_test_that_can_skip_is_declared() {
-    let tsv = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../ci/skips.tsv"
-    ))
+    let tsv = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/../../../ci/skips.tsv"
+        )
+        .leak(),
+    )
     .expect("ci/skips.tsv is in the checkout");
     for t in CAN_SKIP {
         assert!(

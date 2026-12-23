@@ -21,14 +21,14 @@ fn forgectl() -> PathBuf {
     static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
-            let workctl = PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+            let workctl = PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak());
             let path = workctl.with_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
             let mut args = vec!["build", "-p", "forgectl", "--bin", "forgectl"];
             if workctl.to_string_lossy().contains("/release/") {
                 args.push("--release");
             }
             let status = Command::new(env!("CARGO"))
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
                 .args(&args)
                 .status()
                 .expect("failed to run cargo build");
@@ -40,8 +40,19 @@ fn forgectl() -> PathBuf {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("workctl-queue-cli-{name}-{}", std::process::id()));
+    let root = PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("workctl-queue-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -146,7 +157,7 @@ fn queue_json_agrees_with_forgectl_scores_on_one_plan_commit() {
     let scores = json(&run(&forge, &repo, &store, &["scores", "--json"]));
     let before = snapshot(&root);
     let queue = json(&run(
-        Path::new(env!("CARGO_BIN_EXE_workctl")),
+        Path::new(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak()),
         &repo,
         &store,
         &["queue", "--json"],

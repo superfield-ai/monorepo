@@ -7,7 +7,7 @@ use crate::parse::parse_flow_yaml_named;
 use std::path::{Path, PathBuf};
 
 fn fixtures_dir(kind: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("src/convert_fixtures")
         .join(kind)
 }

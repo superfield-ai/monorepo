@@ -23,7 +23,7 @@ fn a_flowd_layout_or_worktrees_root_under_the_real_home_is_refused() {
 /// forgot it would run under the operator's real home.
 #[test]
 fn every_test_binary_installs_the_scratch_home() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dir = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests");
     let needle = concat!("forge_core::scratch_home_", "ctor!();");
     let offenders: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()

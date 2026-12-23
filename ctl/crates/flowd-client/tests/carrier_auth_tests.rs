@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests/fixtures")
 }
 
 async fn start_test_server(
@@ -305,7 +305,7 @@ fn test_wire_serialization_correlation_only() {
 
 #[test]
 fn test_dependency_packaging_single_production_carrier() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
 
     let output = std::process::Command::new("cargo")

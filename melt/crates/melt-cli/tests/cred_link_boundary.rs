@@ -57,7 +57,9 @@ fn violations(package: &str, in_ccsd: bool, tree: &str) -> Vec<String> {
 fn cargo(args: &[&str]) -> String {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(cargo)
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+        .current_dir(
+            Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../.."),
+        )
         .args(args)
         .output()
         .expect("cargo runs");

@@ -297,7 +297,7 @@ mod tests {
     /// root moves.
     #[test]
     fn every_socket_call_goes_through_uds() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../..");
         let mut offenders = Vec::new();
         for top in ["crates", "src", "workctl/src"] {
             walk(&root.join(top), &mut offenders);

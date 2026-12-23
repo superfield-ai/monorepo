@@ -64,7 +64,7 @@ impl Drop for Cleanup {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let dir = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("bind-exp-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

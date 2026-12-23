@@ -43,7 +43,7 @@ fn probe() -> Probe<'static> {
 /// A scratch directory under this crate's build tree in `$HOME`, never
 /// the system temp directory.
 fn scratch(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let d = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("build-cleanup-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

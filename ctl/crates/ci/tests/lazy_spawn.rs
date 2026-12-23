@@ -85,7 +85,11 @@ fn blank_flowd_bin_and_path() -> EnvOverlay {
 /// each test copies the built fixture to a scratch path outside any
 /// `target/debug` directory once, and points `$FLOWD_BIN` at the copy.
 fn fixture_binary(scratch: &Path) -> PathBuf {
-    let built = PathBuf::from(env!("CARGO_BIN_EXE_fake_flowd_fixture"));
+    let built = PathBuf::from(
+        &*std::env::var("CARGO_BIN_EXE_fake_flowd_fixture")
+            .unwrap()
+            .leak(),
+    );
     let copy = scratch.join("fake-flowd-fixture-copy");
     std::fs::copy(&built, &copy).expect("copy fixture binary out of target/debug");
     use std::os::unix::fs::PermissionsExt;

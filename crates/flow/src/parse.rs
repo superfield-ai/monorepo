@@ -1398,7 +1398,7 @@ mod tests {
         // A fixture, not a live workflow: the repository's former
         // .github/workflows/ci.yml, kept unchanged after `ctl-remove-gh-actions`
         // so the parser keeps proving it reads a real workflow file.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .join("src/convert_fixtures/ok/github_actions_ci.yml");
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(

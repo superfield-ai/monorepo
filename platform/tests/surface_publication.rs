@@ -42,7 +42,19 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let d = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!(
             "surfaces-{tag}-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
@@ -89,7 +101,11 @@ impl Drop for Api {
 }
 
 fn platform(dir: &Dir, host: &str, port: u16, password: &str, db: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", dir.0.join("data"))
         .env_remove("PLATFORM_PUBLIC_ORIGIN")

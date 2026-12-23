@@ -21,7 +21,7 @@ const FROZEN_VERDICT_VECTORS: [&str; 7] = [
 ];
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)

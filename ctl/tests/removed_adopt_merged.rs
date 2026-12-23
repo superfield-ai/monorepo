@@ -241,7 +241,7 @@ impl Fixture {
     fn load(version: &str) -> Fixture {
         let root = root(&format!("fixture-{version}"));
         let repo = code_repo(&root);
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let fixture = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .join("tests/fixtures")
             .join(format!("ctl-{version}"));
         let staging = root.join("staging");
@@ -358,7 +358,7 @@ fn a_store_written_by_ctl_0_24_0_with_a_pending_merge_completes_on_its_last_tick
 
 #[test]
 fn the_module_and_its_three_test_files_are_gone_and_nothing_calls_the_old_function() {
-    let ctl = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ctl = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     for gone in [
         "crates/core/src/adopt.rs",
         "tests/adopt_merged_command.rs",
@@ -434,9 +434,10 @@ fn removal_follows_deprecation(changelog: &str) -> Result<(), String> {
 
 #[test]
 fn the_changelog_lists_the_removal_after_a_released_deprecation() {
-    let changelog =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("CHANGELOG.md"))
-            .unwrap();
+    let changelog = std::fs::read_to_string(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("CHANGELOG.md"),
+    )
+    .unwrap();
     removal_follows_deprecation(&changelog).unwrap();
 }
 

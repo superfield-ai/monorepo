@@ -185,7 +185,7 @@ impl Node {
         assert!(self.child.is_none(), "already running");
         let from = self.log.lock().unwrap().len();
         let me = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(&self.socket)
             .args(["--allow-uid", &me, "--admin", &me, "--responder", &me])
@@ -486,7 +486,7 @@ fn count(recs: &[AuditRecord], action: AuditAction) -> usize {
 /// Runs `ccsd-ctl` with `input` on its standard input, and asserts that
 /// neither of its outputs holds a value.
 fn ctl<A: AsRef<OsStr>>(args: &[A], input: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::piped())
@@ -1349,7 +1349,7 @@ fn racing_syncs_leave_each_path_active_once() {
     }
     let before = dst.counter();
     let spawn = || {
-        Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .args(sync_args(src.sock(), dst.sock(), PREFIX, &[]))
             .env_clear()
             .stdin(Stdio::null())

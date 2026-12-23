@@ -40,7 +40,7 @@ fn bins() -> &'static (PathBuf, PathBuf) {
                 "ccsd-seal-service",
                 "--message-format=json",
             ])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .stderr(Stdio::inherit())
             .output()
             .expect("run cargo build for ccsd");

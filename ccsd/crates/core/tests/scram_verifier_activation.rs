@@ -443,7 +443,7 @@ fn guide_policy(uid: u32) -> String {
 fn apply_with_ctl(c: &Core, policy: &str) {
     let file = c.dir.path().join("policy.json");
     std::fs::write(&file, policy).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let out = std::process::Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .arg("--socket")
         .arg(&c.socket)
         .args(["policy", "apply"])

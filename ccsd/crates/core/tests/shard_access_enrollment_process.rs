@@ -118,15 +118,19 @@ struct Service {
 impl Service {
     fn start(dir: &Path, socket: &Path, log: &Path) -> Service {
         let _ = std::fs::remove_file(socket);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"))
-            .arg("--dir")
-            .arg(dir)
-            .arg("--socket")
-            .arg(socket)
-            .stdin(Stdio::null())
-            .stderr(std::fs::File::create(log).unwrap())
-            .spawn()
-            .unwrap();
+        let mut child = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        )
+        .arg("--dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stderr(std::fs::File::create(log).unwrap())
+        .spawn()
+        .unwrap();
         let start = Instant::now();
         while !socket.exists() {
             if let Some(s) = child.try_wait().unwrap() {
@@ -185,7 +189,7 @@ impl Ccsd {
     /// Starts the daemon. An early exit is an `Err` that holds its stderr.
     fn try_start(s: &Start) -> Result<Ccsd, String> {
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(s.socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--store"])
@@ -669,11 +673,17 @@ fn run(bin: &str, args: &[&str]) -> Output {
 }
 
 fn ctl(args: &[&str]) -> Output {
-    run(env!("CARGO_BIN_EXE_ccsd-ctl"), args)
+    run(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak(),
+        args,
+    )
 }
 
 fn approver(args: &[&str]) -> Output {
-    run(env!("CARGO_BIN_EXE_ccsd-approver"), args)
+    run(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-approver").unwrap().leak(),
+        args,
+    )
 }
 
 fn out(o: &Output) -> String {

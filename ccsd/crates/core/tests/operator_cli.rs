@@ -146,7 +146,7 @@ fn policy_json(store_id: &[u8; 16], epoch: u64, uids: &[u32]) -> String {
 
 /// Runs `ccsd-ctl` with `args` as this test's UID.
 fn ctl(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::null())
@@ -242,7 +242,7 @@ struct Ccsd {
 
 impl Ccsd {
     fn start(socket: &Path, args: &[String]) -> Ccsd {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(socket)
             .args(args)
@@ -677,7 +677,7 @@ fn defeat_run_without_the_administrator_check_a_non_administrator_binds_a_sessio
 
 #[test]
 fn the_scaffold_guide_policy_compiles() {
-    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let guide_path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../../melt/crates/melt-cli/templates/deploy-guide.md");
     let guide = std::fs::read_to_string(&guide_path).unwrap();
     // The heredoc's lines, up to its `EOF`, without the list item's indent.
@@ -750,7 +750,7 @@ fn import_args(socket: &Path, owner: u32) -> Vec<String> {
 /// Runs `ccsd-ctl` with `args`, `stdin` piped in, and `env` as its whole
 /// environment.
 fn ctl_with(args: &[String], stdin: &[u8], env: &[(&str, &str)]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .envs(env.iter().copied())
@@ -1136,7 +1136,7 @@ fn a_terminal_prompt_reads_the_value_once_with_echo_off() {
             .open(&terminal)
             .unwrap()
     };
-    let child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(import_args(&ccsd.socket, me()))
         .env_clear()
         .stdin(open())
@@ -1198,7 +1198,7 @@ fn defeat_run_the_no_value_scan_finds_a_planted_value() {
 
 /// The scaffold guide's text.
 fn scaffold_guide() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../../melt/crates/melt-cli/templates/deploy-guide.md");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }

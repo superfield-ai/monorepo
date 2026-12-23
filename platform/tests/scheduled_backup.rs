@@ -63,7 +63,11 @@ fn app_role(pg: &TestPg, db: &str) -> Connection {
 }
 
 fn platform(data: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", data)
         .env("PLATFORM_GIT_PUSH_BURST", "100000")
@@ -278,12 +282,16 @@ fn the_sweep_takes_a_backup_audits_each_run_and_the_backup_restores() {
     let newest = backups(&out).pop().unwrap();
     assert!(ms_of(&newest) >= ms_of(&label));
     let restored = tmp.0.join("restored");
-    let r = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .args(["restore", out.join(&newest).to_str().unwrap()])
-        .env("PLATFORM_DATA_DIR", &restored)
-        .env("PLATFORM_BACKUP_KEY", &key)
-        .output()
-        .unwrap();
+    let r = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .args(["restore", out.join(&newest).to_str().unwrap()])
+    .env("PLATFORM_DATA_DIR", &restored)
+    .env("PLATFORM_BACKUP_KEY", &key)
+    .output()
+    .unwrap();
     let text = String::from_utf8_lossy(&r.stdout).to_string();
     assert!(
         r.status.success(),

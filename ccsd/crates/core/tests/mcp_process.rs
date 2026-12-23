@@ -6,7 +6,8 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ccsd-mcp");
+static BIN: std::sync::LazyLock<&str> =
+    std::sync::LazyLock::new(|| &*std::env::var("CARGO_BIN_EXE_ccsd-mcp").unwrap().leak());
 
 fn me() -> u32 {
     // SAFETY: geteuid has no preconditions.
@@ -14,7 +15,7 @@ fn me() -> u32 {
 }
 
 fn run(args: &[&str], stdin: &str) -> (Option<i32>, String, String) {
-    let mut c = Command::new(BIN)
+    let mut c = Command::new(*BIN)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

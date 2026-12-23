@@ -53,7 +53,8 @@ mod tests {
     #[test]
     fn the_install_script_carries_the_same_pin() {
         let script = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-chrome.sh"),
+            std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+                .join("scripts/install-chrome.sh"),
         )
         .expect("crates/cdp-runner/scripts/install-chrome.sh");
         assert!(

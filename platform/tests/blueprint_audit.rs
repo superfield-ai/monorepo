@@ -39,7 +39,19 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let d = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!(
             "blueprint-{tag}-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
@@ -68,7 +80,11 @@ fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
 }
 
 fn platform(pg: &TestPg, db: &str, data_dir: &Path, env: &[(&str, String)]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", data_dir)
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
@@ -168,7 +184,7 @@ fn restart(api: &mut Api, pg: &TestPg, db: &str, env: &[(&str, String)]) {
 
 /// The monorepo checkout this test runs in. Its Blueprint is the one the release is cut from.
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .unwrap()
         .to_path_buf()
@@ -209,14 +225,18 @@ fn node_path() -> String {
 
 /// Cut a release of `rev` in `repo` with the real command. Answers the directory and the digest to pin.
 fn cut_release(repo: &Path, rev: &str, out: &Path) -> String {
-    let res = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .env("NODE_PATH", node_path())
-        .args(["blueprint-release", "--repo"])
-        .arg(repo)
-        .args(["--rev", rev, "--out"])
-        .arg(out)
-        .output()
-        .unwrap();
+    let res = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .env("NODE_PATH", node_path())
+    .args(["blueprint-release", "--repo"])
+    .arg(repo)
+    .args(["--rev", rev, "--out"])
+    .arg(out)
+    .output()
+    .unwrap();
     assert!(
         res.status.success(),
         "{}",

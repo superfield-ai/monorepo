@@ -346,7 +346,7 @@ fn stale_forgectl_caps_prints_one_note_and_changes_nothing() {
 /// Static guard: the old gate's entry points never come back under `src/`.
 #[test]
 fn no_capability_gate_code_remains_in_src() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src");
     let mut files = BTreeMap::new();
     walk(&src, &src, &mut files);
     assert!(!files.is_empty(), "read nothing under {}", src.display());

@@ -60,7 +60,7 @@ fn prost_dependents_but_anomaly(inverse: &str) -> Vec<String> {
 }
 
 fn cargo_tree(args: &[&str]) -> String {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../..");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(cargo)
         .current_dir(root)

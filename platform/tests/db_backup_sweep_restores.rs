@@ -183,7 +183,11 @@ fn start_platform_env(
         .local_addr()
         .unwrap()
         .to_string();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", data)
         .env("PLATFORM_GIT_PUSH_BURST", "100000")
@@ -227,12 +231,16 @@ fn melt_binary() -> PathBuf {
     if let Some(p) = std::env::var_os("MELT_BIN") {
         return PathBuf::from(p);
     }
-    let platform = PathBuf::from(env!("CARGO_BIN_EXE_superfield-platform"));
+    let platform = PathBuf::from(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     let profile_dir = platform.parent().unwrap().to_path_buf();
     let mut cargo = Command::new(env!("CARGO"));
     cargo
         .args(["build", "--quiet", "-p", "melt-cli", "--bin", "melt"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     if profile_dir.file_name().is_some_and(|n| n == "release") {
         cargo.arg("--release");
     }
@@ -347,7 +355,11 @@ fn host(tag: &str, corrupt_dumps: bool) -> Host {
     pg.psql(&format!("create database {APP_DB}")).unwrap();
     let c = certs(&tmp.0);
     let seeded = {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        );
         cmd.arg("seed")
             .env("PLATFORM_TOKEN", TOKEN)
             .env("PLATFORM_DATA_DIR", &data)
@@ -769,11 +781,15 @@ fn defeat_a_backup_damaged_on_disk_is_refused_by_restore_and_the_database_is_unt
 // second host.
 
 fn platform_cmd(cmd: &str, args: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .arg(cmd)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .arg(cmd)
+    .args(args)
+    .output()
+    .unwrap();
     (
         out.status.code().unwrap_or(-1),
         format!(

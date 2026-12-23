@@ -284,7 +284,7 @@ impl Ccsd {
     fn start(w: &World, store: &Path) -> Ccsd {
         let socket = w.p("c.sock");
         let uid = me().to_string();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
@@ -326,7 +326,7 @@ impl Ccsd {
 
     /// `vault import` through the daemon: one vault commit, so one checkpoint.
     fn import(&self, path: &str) {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .args(["--socket", self.socket.to_str().unwrap()])
             .args(["vault", "import", "--path", path])
             .args(["--owner-uid", &me().to_string(), "--tier", "1"])
@@ -369,7 +369,7 @@ fn ctl_restore(
     let t = private(&w.p(name));
     private(&t.join("kek"));
     std::fs::copy(primary.join("kek/software.kek"), t.join("kek/software.kek")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .arg("restore")
         .args(["--backup", backup.to_str().unwrap()])
         .args(["--store", t.to_str().unwrap()])

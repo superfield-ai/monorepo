@@ -348,10 +348,14 @@ fn defeat_runs_the_suite_rejects_each_overclaim() {
 
 #[test]
 fn every_test_that_can_skip_is_declared() {
-    let tsv = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../ci/skips.tsv"
-    ))
+    let tsv = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/../../../ci/skips.tsv"
+        )
+        .leak(),
+    )
     .expect("ci/skips.tsv is in the checkout");
     for t in CAN_SKIP {
         assert!(

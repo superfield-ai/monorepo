@@ -170,11 +170,17 @@ fn run(bin: &str, args: &[&str]) -> Output {
 }
 
 fn ctl(args: &[&str]) -> Output {
-    run(env!("CARGO_BIN_EXE_ccsd-ctl"), args)
+    run(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak(),
+        args,
+    )
 }
 
 fn approver(args: &[&str]) -> Output {
-    run(env!("CARGO_BIN_EXE_ccsd-approver"), args)
+    run(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-approver").unwrap().leak(),
+        args,
+    )
 }
 
 fn out(o: &Output) -> String {
@@ -206,15 +212,19 @@ struct Service {
 impl Service {
     fn start(dir: &Path, socket: &Path) -> Service {
         let _ = std::fs::remove_file(socket);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"))
-            .arg("--dir")
-            .arg(dir)
-            .arg("--socket")
-            .arg(socket)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        )
+        .arg("--dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
         let start = Instant::now();
         while !socket.exists() {
             if let Some(s) = child.try_wait().unwrap() {
@@ -365,7 +375,7 @@ impl Node {
     ) -> Result<(), String> {
         let _ = std::fs::remove_file(&self.sock);
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(&self.sock)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
@@ -1074,7 +1084,7 @@ fn the_audit_key_rotates_while_core_runs_and_a_kill_leaves_a_verifiable_journal(
         let mut a = Node::new(&format!("r8k{i}"), None, Some(&pins), PW_A);
         a.grant_code();
         let sock = a.sock.display().to_string();
-        let mut rot = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        let mut rot = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .args(["--socket", &sock, "audit", "rotate-key"])
             .env_clear()
             .stdin(Stdio::null())
@@ -1341,7 +1351,7 @@ fn a_kill_during_kek_rotation_leaves_one_valid_vault() {
     {
         let mut a = Node::new(&format!("r6a{i}"), None, None, PW_A);
         let sock = a.sock.display().to_string();
-        let mut rot = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        let mut rot = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .args(["--socket", &sock, "seal", "rotate-kek"])
             .env_clear()
             .stdin(Stdio::null())

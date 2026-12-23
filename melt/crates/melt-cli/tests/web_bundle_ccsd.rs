@@ -55,7 +55,7 @@ fn binaries() -> &'static (PathBuf, PathBuf, PathBuf) {
             .args(["build", "-q", "-p", "ccsd-core", "--bin", "ccsd"])
             .args(["--bin", "ccsd-ctl", "--bin", "ccsd-seal-service"])
             .arg("--message-format=json")
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .stderr(Stdio::inherit())
             .output()
             .expect("run cargo build for ccsd, ccsd-ctl and ccsd-seal-service");
@@ -258,7 +258,7 @@ impl Site {
 
     /// `melt` with a home, a temporary and a working directory inside the test directory.
     fn melt_command(&self, args: &[String]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         c.args(args)
             .env("HOME", self.path("home"))
             .env("TMPDIR", self.path("tmp"))
@@ -332,7 +332,7 @@ fn a_bundle_signed_through_ccsd_verifies_and_is_in_the_audit_log() {
         )
     );
 
-    let verified = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let verified = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["web-bundle", "verify", "--bundle", path_str(&bundle)])
         .args(["--trusted-key", path_str(&pem)])
         .args(["--env", "dev", "--name", "web"])

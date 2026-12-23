@@ -19,7 +19,7 @@ mod v2 {
     const INSTALLATION: &str = "inst-v2";
 
     fn fixture(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .join("../flowd-client/tests/fixtures")
             .join(name)
     }

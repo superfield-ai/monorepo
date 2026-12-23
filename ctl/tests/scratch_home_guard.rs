@@ -80,7 +80,7 @@ fn a_child_given_the_real_home_panics_before_sweeping() {
 /// Every spawn of the binary goes through `support::forgectl()`.
 #[test]
 fn no_test_spawns_forgectl_around_the_helper() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dir = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests");
     let needle = concat!("Command::new(env!(\"CARGO_BIN_EXE_", "forgectl\"))");
     let mut offenders = Vec::new();
     let mut stack = vec![dir];

@@ -746,7 +746,8 @@ mod tests {
     #[test]
     fn the_frozen_digest_is_the_one_the_research_program_pins() {
         let doc = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../blueprint/docs/research-program.md"),
+            Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+                .join("../blueprint/docs/research-program.md"),
         )
         .unwrap();
         assert!(
@@ -756,7 +757,8 @@ mod tests {
             "the research program pins another digest"
         );
         let file = std::fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../blueprint/evaluation/thresholds.json"),
+            Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+                .join("../blueprint/evaluation/thresholds.json"),
         )
         .unwrap();
         use sha2::Digest as _;

@@ -152,7 +152,19 @@ impl PromptPort for Port {
 }
 
 fn log_path(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pending_adopt");
+    let dir = PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("pending_adopt");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}-{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&path);

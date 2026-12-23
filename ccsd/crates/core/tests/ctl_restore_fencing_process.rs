@@ -198,7 +198,7 @@ impl World {
     /// The same with `key` as the `--checkpoint-key` on argv.
     fn restore_with_key(&self, name: &str, key: &str, extra: &[&str]) -> (bool, String, PathBuf) {
         let t = private(&self.p(name));
-        let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .arg("restore")
             .args(["--backup", self.backup.to_str().unwrap()])
             .args(["--store", t.to_str().unwrap()])
@@ -232,7 +232,7 @@ impl World {
     fn daemon(&self, store: &Path, tag: &str, fence: bool) -> (Proc, PathBuf) {
         let socket = self.p(&format!("{tag}.sock"));
         let uid = me().to_string();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         c.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
@@ -306,7 +306,11 @@ fn world() -> World {
     eprintln!("ONE UID {} (a second user needs root)", me());
     // The seal service, the sink and the checkpoint store.
     let seal_sock = r.join("seal.sock");
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"));
+    let mut c = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+            .unwrap()
+            .leak(),
+    );
     c.arg("--dir")
         .arg(private(&r.join("seal")))
         .arg("--socket")

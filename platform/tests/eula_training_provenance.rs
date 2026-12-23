@@ -29,7 +29,19 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let d = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!(
             "eula-{tag}-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
@@ -821,7 +833,7 @@ fn eula_acceptance_withdrawal_and_dataset_provenance_lifecycle() {
     #[cfg(unix)]
     std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    let sf_out = Command::new(env!("CARGO_BIN_EXE_sf"))
+    let sf_out = Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .args(["eula", "--status"])
         .env("SF_STATE", &state_file)
         .output()

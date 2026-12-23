@@ -68,11 +68,15 @@ fn data_dir(tmp: &Dir) -> PathBuf {
 }
 
 fn copy_cmd(cmd: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .arg(cmd)
-        .args(args)
-        .output()
-        .unwrap()
+    Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .arg(cmd)
+    .args(args)
+    .output()
+    .unwrap()
 }
 
 #[test]
@@ -105,12 +109,16 @@ fn a_restore_from_the_off_host_copy_matches_a_restore_from_the_local_backup() {
         (tmp.0.join("local-backup"), &restored_local),
         (fetched.clone(), &restored_remote),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-            .args(["restore", s(&dir)])
-            .env("PLATFORM_DATA_DIR", target)
-            .env("PLATFORM_BACKUP_KEY", &key)
-            .output()
-            .unwrap();
+        let out = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        )
+        .args(["restore", s(&dir)])
+        .env("PLATFORM_DATA_DIR", target)
+        .env("PLATFORM_BACKUP_KEY", &key)
+        .output()
+        .unwrap();
         let t = must_succeed(out);
         assert!(t.contains("restore complete:"), "{t}");
     }

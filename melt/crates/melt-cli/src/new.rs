@@ -858,7 +858,7 @@ mod tests {
     /// `melt/vX.Y.Z` tag whose section is the newest in `changelog` and names a full sha on the trunk.
     /// A missing git or a checkout without the tag or its section is an error, never a pass.
     fn tag_on_the_trunk(tag: &str, changelog: &str) -> Result<(), String> {
-        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let here = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .current_dir(here)
@@ -902,8 +902,11 @@ mod tests {
     }
 
     fn melt_changelog() -> String {
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md"))
-            .expect("melt/CHANGELOG.md must exist")
+        fs::read_to_string(
+            Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+                .join("../../CHANGELOG.md"),
+        )
+        .expect("melt/CHANGELOG.md must exist")
     }
 
     /// The default pin must name a release tag that is public: it exists and sits on the trunk, or it is the pending
@@ -2074,7 +2077,8 @@ mod tests {
     /// `melt/docs/design/deploy.md`'s by-hand paragraph names the daemon's broker supervisor (ccsd ADR 0013).
     #[test]
     fn the_deploy_design_doc_names_the_daemon_broker_supervisor() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/deploy.md");
+        let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("../../docs/design/deploy.md");
         let doc = fs::read_to_string(&path).unwrap();
         assert!(
             !doc.contains("CCSD's daemon does not start or supervise a broker"),

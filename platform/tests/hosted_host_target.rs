@@ -244,7 +244,7 @@ fn hosted_target_defeat_runs_a_stopped_edge_fails_the_probe_by_name_and_a_broken
 
 #[test]
 fn the_host_is_configuration_and_no_document_names_a_vendor_host() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let arch = fs::read_to_string(root.join("docs/architecture.md")).unwrap();
     let section = arch
         .split("## Running Platform on a host")

@@ -269,7 +269,7 @@ fn entries(dir: &Path) -> Vec<String> {
 
 /// The shipped `melt`, with no `TARGET_DIGEST` of this test's own environment.
 fn melt() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     cmd.env_remove("TARGET_DIGEST");
     cmd
 }
@@ -2701,14 +2701,14 @@ const CCSD_RELAY: &str = r#"[{"name": "api-health", "class": "health",
 /// The directory of `ccsd`, `ccsd-ctl` and `ccsd-pg-broker`, built into the target directory of the `melt` under test,
 /// beside it.
 fn ccsd_bins() -> PathBuf {
-    let bins = Path::new(env!("CARGO_BIN_EXE_melt"))
+    let bins = Path::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .parent()
         .expect("the directory of melt");
     let target = bins.parent().expect("a target directory");
     let status = Command::new(env!("CARGO"))
         .args(["build", "-q", "-p", "ccsd-core", "--bins", "--target-dir"])
         .arg(target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .status()
         .expect("run cargo build for the ccsd programs");
     assert!(status.success(), "cargo build -p ccsd-core --bins failed");

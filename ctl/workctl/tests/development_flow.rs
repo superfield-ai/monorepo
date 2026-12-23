@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 /// `forgectl` is another package's binary, built beside this test binary.
@@ -46,7 +46,8 @@ fn forgectl() -> PathBuf {
 /// *that* file, not a copy of its text. `CARGO_MANIFEST_DIR` is
 /// `ctl/workctl`, so the repository root is two levels up.
 fn committed_flow() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/workctl-flows/develop-feature.yaml")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../ci/workctl-flows/develop-feature.yaml")
 }
 
 const FEATURE: &str = "demo-feat";
@@ -438,7 +439,7 @@ fn an_unknown_placeholder_fails_the_dry_run_by_name() {
 /// else that drives feature work.
 #[test]
 fn ctl_ships_no_development_flow_of_its_own() {
-    let flows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../flows");
+    let flows = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../flows");
     let mut names: Vec<String> = std::fs::read_dir(&flows)
         .expect("read ctl/flows")
         .map(|e| {

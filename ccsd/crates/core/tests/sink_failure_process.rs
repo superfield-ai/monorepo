@@ -136,7 +136,7 @@ fn start(trusted_issuer: bool, extra: &[&str]) -> Ccsd {
 }
 
 fn spawn_ccsd(args: &[String]) -> Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::null())

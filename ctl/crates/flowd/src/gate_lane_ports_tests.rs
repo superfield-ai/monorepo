@@ -24,7 +24,7 @@ mod gate_lane_ports {
     // --- fixtures ------------------------------------------------------------
 
     fn fixture_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/gate_lane_golden")
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests/gate_lane_golden")
     }
 
     fn record_mode() -> bool {
@@ -425,7 +425,7 @@ mod gate_lane_ports {
         let dir = fixture_dir();
         if record_mode() {
             std::fs::create_dir_all(&dir).unwrap();
-            let parent = git(Path::new(env!("CARGO_MANIFEST_DIR")), &["rev-parse", "HEAD"]);
+            let parent = git(Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()), &["rev-parse", "HEAD"]);
             let mut digests = std::collections::BTreeMap::new();
             for (name, text) in &files {
                 std::fs::write(dir.join(name), text).unwrap();
@@ -509,7 +509,7 @@ mod gate_lane_ports {
         );
         let ancestor = Command::new("git")
             .args(["merge-base", "--is-ancestor", &parent, "HEAD"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .status();
         // Exit 1 is "not an ancestor". Any other failure means the history is
         // not available here (no git, a shallow clone), which proves nothing.
@@ -1029,7 +1029,7 @@ mod gate_lane_ports {
     #[test]
     fn no_engine_in_flowd_only_the_driver_call_picks_and_runs_steps() {
         let mut files = Vec::new();
-        source_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        source_files(&Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src"), &mut files);
         assert!(files.len() > 20, "the scan found {} files", files.len());
         let mut runner_sites: Vec<(String, usize)> = Vec::new();
         for file in &files {
@@ -1056,7 +1056,7 @@ mod gate_lane_ports {
             ],
             "the step runner has an unexpected caller"
         );
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src");
         let exec = std::fs::read_to_string(src.join("execution.rs")).unwrap();
         let site = exec.find("step_runner.run(").unwrap();
         let builder = exec.find("fn run_confined_builder").unwrap();

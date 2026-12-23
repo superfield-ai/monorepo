@@ -139,10 +139,21 @@ const NOT_RUN: &[&str] = &[
 fn target_dir() -> PathBuf {
     match std::env::var_os("CARGO_TARGET_DIR") {
         Some(d) => PathBuf::from(d),
-        None => Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .parent()
-            .expect("target dir")
-            .to_path_buf(),
+        None => Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .parent()
+        .expect("target dir")
+        .to_path_buf(),
     }
 }
 
@@ -159,7 +170,7 @@ fn run_component(c: &Component) -> Result<u32, String> {
             "--exact",
             c.test,
         ])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .env("CARGO_TARGET_DIR", target_dir())
         .output()
         .map_err(|e| format!("could not start cargo: {e}"))?;
@@ -194,7 +205,7 @@ fn run_component(c: &Component) -> Result<u32, String> {
 fn git(args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .output()
         .expect("run git");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -449,7 +460,19 @@ fn the_stage_5_customer_journey_is_accepted_at_the_advisory_tier() {
         "not_run": NOT_RUN,
     });
     let text = serde_json::to_string_pretty(&evidence).unwrap();
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hosting-ui-acceptance-evidence.json");
+    let path = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("hosting-ui-acceptance-evidence.json");
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     std::fs::write(&path, &text).expect("write the evidence record");
     println!("{text}");

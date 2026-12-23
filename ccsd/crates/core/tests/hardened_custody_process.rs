@@ -70,7 +70,7 @@ impl Env {
         let prog = self.t.path().join("shipper.sh");
         std::fs::write(&prog, "#!/bin/sh\nexec sleep 3600\n").unwrap();
         std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         c.arg("--socket")
             .arg(&self.sock)
             .args([

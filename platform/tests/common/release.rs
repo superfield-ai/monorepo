@@ -101,7 +101,7 @@ pub fn tagged_repo(repo: &Path, tag: &str) -> String {
 /// sets it to `<workspace>/.forge-tmp` in CI), the copy would otherwise descend into itself until a name passes
 /// the 255 byte limit.
 pub fn tagged_source_repo(repo: &Path, tag: &str) -> String {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("..");
     std::fs::create_dir_all(repo).unwrap();
     let dest = repo.canonicalize().unwrap();
     copy_tree(&root, repo, &dest);
@@ -150,7 +150,11 @@ pub fn openssl_key(path: &Path) -> PathBuf {
 
 /// The release tool on `repo`, ready to run. It builds `sf` from a clean clone of the tag.
 pub fn release_command(repo: &Path, version: &str, key: &Path, out: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.arg("release")
         .args(["--version", version, "--key"])
         .arg(key)

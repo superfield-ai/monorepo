@@ -36,11 +36,23 @@ pub fn launcher() -> Launcher {
     choose(
         std::env::var_os("FASTENV_HOST_GRANT"),
         std::env::var_os("FASTENV_THROWAWAY_NS"),
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .ancestors()
             .nth(2)
             .unwrap()
             .to_path_buf(),
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
+        Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join("fastenv-ns-build"),
     )
 }

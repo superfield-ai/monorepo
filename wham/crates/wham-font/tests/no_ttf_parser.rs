@@ -6,7 +6,7 @@ use std::path::Path;
 
 #[test]
 fn lock_file_has_no_ttf_parser_or_fontdue() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let lock = manifest
         .ancestors()
         .map(|dir| dir.join("Cargo.lock"))

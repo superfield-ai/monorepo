@@ -88,7 +88,11 @@ impl Drop for Api {
 fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        );
         cmd.env("PLATFORM_TOKEN", TOKEN)
             .env("PLATFORM_DATA_DIR", &dir.0)
             .env_remove("PLATFORM_PUBLIC_ORIGIN")
@@ -153,7 +157,7 @@ fn browser_pairing(port: u16) -> String {
 }
 
 fn sf_ok(args: &[&str], socket: &Path, state: &Path) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_sf"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .args(args)
         .env("SF_CCSD_SOCKET", socket)
         .env("SF_STATE", state)

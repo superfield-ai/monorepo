@@ -1472,7 +1472,9 @@ fn a_lane_line_is_refused_under_an_executor_trust_policy() {
 /// `fail`: it parses and reads red. The same line as a pass runs the picker.
 #[test]
 fn the_real_picker_and_the_real_writer_agree_with_batch_record() {
-    let monorepo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let monorepo = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .parent()
+        .unwrap();
     let picker = std::fs::read_to_string(monorepo.join("scripts/ci-scope.sh")).unwrap();
     let b = Batch::lane(
         "lane-real",
@@ -1535,7 +1537,9 @@ fn the_real_picker_and_the_real_writer_agree_with_batch_record() {
 /// The real picker calls a document that trunk's shipped code embeds code.
 #[test]
 fn the_real_picker_refuses_a_docs_pass_on_an_embedded_document() {
-    let monorepo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let monorepo = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .parent()
+        .unwrap();
     let picker = std::fs::read_to_string(monorepo.join("scripts/ci-scope.sh")).unwrap();
     let b = Batch::lane("lane-real-embed", Some(&picker), "a.md", &[]);
     std::fs::create_dir_all(b.repo.join("src")).unwrap();

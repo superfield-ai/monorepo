@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 const BANNED_TOKENS: [&str; 3] = ["fabric/", "testkit/", "chord-server-ts/"];
 
 fn crate_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

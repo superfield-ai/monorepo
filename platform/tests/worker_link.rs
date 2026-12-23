@@ -57,10 +57,14 @@ fn start() -> Api {
         uuid::Uuid::new_v4()
     ));
     let (child, port) = common::spawn_ready(
-        Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-            .env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", &dir)
-            .stderr(Stdio::null()),
+        Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        )
+        .env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", &dir)
+        .stderr(Stdio::null()),
     );
     Api { child, port, dir }
 }

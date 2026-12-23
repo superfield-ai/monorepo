@@ -1048,7 +1048,7 @@ fn fastenv_bin() -> PathBuf {
                 "fastenv",
                 "--message-format=json",
             ])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .stderr(Stdio::inherit())
             .output()
             .expect("run cargo build for fastenv-cli");

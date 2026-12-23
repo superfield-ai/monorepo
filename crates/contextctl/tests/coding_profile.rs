@@ -841,7 +841,19 @@ const RECORD_PATH_ENV: &str = "CONTEXTCTL_CODING_EVAL_RECORD";
 fn publish(text: &str) -> PathBuf {
     let path = match std::env::var_os(RECORD_PATH_ENV).filter(|n| !n.is_empty()) {
         Some(named) => PathBuf::from(named),
-        None => Path::new(env!("CARGO_TARGET_TMPDIR")).join("coding-evaluation.md"),
+        None => Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join("coding-evaluation.md"),
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();

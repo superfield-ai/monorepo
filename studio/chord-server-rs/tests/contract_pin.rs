@@ -23,7 +23,7 @@ const VERDICT_VECTORS: [&str; 7] = [
 ];
 
 fn studio_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .expect("chord-server-rs must live directly under studio/")
         .to_path_buf()

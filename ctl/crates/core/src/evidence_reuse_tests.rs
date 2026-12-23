@@ -205,7 +205,7 @@ fn an_unplaceable_read_makes_the_fingerprint_unknown_for_every_package_that_hold
             "include macro",
         ),
         (
-            r#"Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()"#,
+            r#"Path::new((&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())).parent().unwrap()"#,
             "CARGO_MANIFEST_DIR",
         ),
         (r#"git(&["rev-parse", "--show-toplevel"])"#, "top level"),

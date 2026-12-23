@@ -353,7 +353,7 @@ impl Drop for Proc {
 }
 
 fn ctl_cmd(args: &[&str], stdin: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::piped())
@@ -486,7 +486,11 @@ fn ccsd_args(store: &Path, extra: &[String]) -> Vec<String> {
 }
 
 fn spawn_broker(sock: &Path, provider: SocketAddr, flags: &[&str]) -> Proc {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-provider-broker"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-provider-broker")
+            .unwrap()
+            .leak(),
+    );
     cmd.arg("--core-socket")
         .arg(sock)
         .arg("--broker-uid")
@@ -502,7 +506,7 @@ fn spawn_broker(sock: &Path, provider: SocketAddr, flags: &[&str]) -> Proc {
 }
 
 fn start_ccsd(sock: &Path, args: &[String]) -> Proc {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
     cmd.arg("--socket").arg(sock).args(args);
     Proc::spawn(cmd, Some("listening on"))
 }
@@ -1179,7 +1183,7 @@ fn the_daemon_refuses_an_unknown_rotation_provider_at_start() {
             "--create-store".to_string(),
         ];
         args.extend(extra.iter().map(|s| s.to_string()));
-        Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .args(args)
             .env_clear()
             .stdin(Stdio::null())
@@ -1201,7 +1205,7 @@ fn the_daemon_refuses_an_unknown_rotation_provider_at_start() {
     // No store was created by the refused start.
     assert!(!store.path().join("s").exists());
     // Without a store the flag has nothing to fill.
-    let o = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args([
             "--socket",
             "/nonexistent/x.sock",
@@ -1307,18 +1311,22 @@ fn the_ctl_refuses_a_bad_command_line_before_it_asks_core() {
 #[test]
 fn the_broker_binary_refuses_to_start_as_another_uid() {
     let sock_dir = private_dir();
-    let o = Command::new(env!("CARGO_BIN_EXE_ccsd-provider-broker"))
-        .args([
-            "--core-socket",
-            sock_dir.path().join("core.sock").to_str().unwrap(),
-            "--broker-uid",
-            &OTHER.to_string(),
-            "--rotation-fixture-addr",
-            "127.0.0.1:9",
-        ])
-        .env_clear()
-        .output()
-        .unwrap();
+    let o = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-provider-broker")
+            .unwrap()
+            .leak(),
+    )
+    .args([
+        "--core-socket",
+        sock_dir.path().join("core.sock").to_str().unwrap(),
+        "--broker-uid",
+        &OTHER.to_string(),
+        "--rotation-fixture-addr",
+        "127.0.0.1:9",
+    ])
+    .env_clear()
+    .output()
+    .unwrap();
     assert_eq!(o.status.code(), Some(2), "{:?}", text(&o));
     assert!(text(&o).1.contains(&OTHER.to_string()), "{:?}", text(&o));
 }

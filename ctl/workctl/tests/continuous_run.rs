@@ -23,14 +23,15 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 /// `forgectl` belongs to another package, so `CARGO_BIN_EXE` does not cover
 /// it — it sits beside this test binary in the target directory, the same
 /// lookup `standalone.rs`/`merge_contract.rs` already use.
 fn forgectl() -> PathBuf {
-    let mut path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+    let mut path =
+        std::path::PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak());
     path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),

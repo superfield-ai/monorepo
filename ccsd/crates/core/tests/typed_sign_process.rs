@@ -34,7 +34,7 @@ impl Daemon {
     fn start_with(dir: &Path, uid: u32, policy: &Path, more: &[&std::ffi::OsStr]) -> Self {
         let socket = dir.join("ccsd.sock");
         let _ = std::fs::remove_file(&socket);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid.to_string()])

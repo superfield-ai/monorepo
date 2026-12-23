@@ -132,7 +132,7 @@ impl Ccsd {
     /// without it a new one is created.
     fn start(dir: &Path, store_id: Option<&str>, admin: bool) -> Ccsd {
         let socket = dir.join("core.sock");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &me().to_string()])
@@ -224,7 +224,7 @@ impl Drop for Ccsd {
 /// Runs `ccsd-ctl` with `input` on its standard input, and asserts that
 /// neither of its outputs holds a value.
 fn ctl<A: AsRef<OsStr>>(args: &[A], input: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::piped())
@@ -687,7 +687,7 @@ impl Prompted {
     /// `controlling`, the terminal is its controlling terminal, as under
     /// `ssh -t`, so closing it also signals the command.
     fn start(ccsd: &Ccsd, terminal: &Terminal, controlling: bool) -> Prompted {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
         cmd.args(store_args(ccsd.sock(), PATH))
             .env_clear()
             .stdin(terminal.line.try_clone().unwrap())

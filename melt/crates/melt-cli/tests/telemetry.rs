@@ -107,7 +107,7 @@ fn setup() -> Scope {
 /// `user` is a role stem, such as `app_rw`. It runs as the scope's role of that name, in the scope's database, over
 /// TCP with a password, so in the lower-security opt-in. `tests/telemetry_broker.rs` covers the default broker mode.
 fn melt(pg: &Scope, user: &str, scopes: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_melt"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .arg("telemetry")
         .args(args)
         .env_clear()
@@ -258,7 +258,7 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
 
     // Failure: the database is unreachable, which is an error and not a refusal.
-    let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["telemetry", "trace", "--raw", TRACE_A])
         .env_clear()
         .env("MELT_DB_HOST", "127.0.0.1")

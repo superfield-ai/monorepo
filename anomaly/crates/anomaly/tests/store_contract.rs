@@ -214,15 +214,29 @@ fn the_probe_module_is_reachable_and_validates() {
 
 #[test]
 fn anomaly_links_no_sibling_crate_and_is_openly_licensed() {
-    let manifest =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let manifest = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/Cargo.toml"
+        )
+        .leak(),
+    )
+    .unwrap();
     assert!(
         !manifest.contains("path ="),
         "anomaly must have no path dependency"
     );
     assert!(!manifest.contains("melt"));
     assert!(manifest.contains("license.workspace = true"));
-    let root = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Cargo.toml"))
-        .unwrap();
+    let root = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/../../../Cargo.toml"
+        )
+        .leak(),
+    )
+    .unwrap();
     assert!(root.contains("license = \"MIT OR Apache-2.0\""));
 }

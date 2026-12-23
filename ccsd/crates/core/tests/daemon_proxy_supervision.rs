@@ -116,7 +116,7 @@ struct Ccsd {
 
 impl Ccsd {
     fn start(socket: &Path, args: &[String]) -> Ccsd {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(socket)
             .args(args)
@@ -301,7 +301,7 @@ fn deploy(
             "--proxy-workload".into(),
             file.display().to_string(),
             "--proxy-bin".into(),
-            env!("CARGO_BIN_EXE_ccsd-proxy").into(),
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-proxy").unwrap().leak()).into(),
         ]);
     }
     let ccsd = Ccsd::start(&sock.path().join("core.sock"), &args);
@@ -353,7 +353,7 @@ fn deploy(
 /// `ccsd-ctl session bind` for [`WORKLOAD`] as this UID, the administrator.
 /// Returns the session ID.
 fn ctl_bind(socket: &Path) -> [u8; 16] {
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .arg("--socket")
         .arg(socket)
         .args(["session", "bind", "--workload", WORKLOAD])
@@ -699,7 +699,7 @@ fn a_proxy_under_another_uid_without_the_capabilities_refuses_to_start_by_name()
     let conf = private_dir();
     let listen: SocketAddr = "127.0.0.1:18444".parse().unwrap();
     let run = |file: &Path, pg_broker: u32| -> (Option<i32>, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .args(["--socket", &socket.display().to_string()])
             .args(["--allow-uid", &uid, "--allow-uid", &other.to_string()])
             .args([
@@ -970,7 +970,8 @@ async fn a_request_through_the_supervised_proxy_reaches_the_upstream_with_the_re
     let sup = Supervisor::start_targets(
         core_socket,
         Programs {
-            proxy: PathBuf::from(env!("CARGO_BIN_EXE_ccsd-proxy")).into(),
+            proxy: PathBuf::from(&*std::env::var("CARGO_BIN_EXE_ccsd-proxy").unwrap().leak())
+                .into(),
             ..Default::default()
         },
         vec![Target::Proxy(workload)],

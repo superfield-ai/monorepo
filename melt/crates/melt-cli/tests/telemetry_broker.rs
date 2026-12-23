@@ -75,7 +75,7 @@ fn serial() -> MutexGuard<'static, ()> {
 
 /// `melt telemetry top` with only the broker's settings, `extra`, `PATH` and the read role.
 fn top(db: &BrokeredPg, extra: &[(&str, &str)]) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     c.args(["telemetry", "top"])
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())

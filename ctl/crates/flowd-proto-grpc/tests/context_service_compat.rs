@@ -8,7 +8,8 @@ forge_core::scratch_home_ctor!();
 
 fn services() -> std::collections::BTreeMap<String, Vec<String>> {
     let text = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("proto/flowd.proto"),
+        std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("proto/flowd.proto"),
     )
     .unwrap();
     let mut out = std::collections::BTreeMap::new();

@@ -7,7 +7,7 @@
 /// The path of the `fastenv` program.
 #[cfg(feature = "redesign-pending")]
 pub fn path() -> &'static str {
-    env!("CARGO_BIN_EXE_fastenv")
+    (&*std::env::var("CARGO_BIN_EXE_fastenv").unwrap().leak())
 }
 
 /// The path of the `fastenv` program, built first.
@@ -26,9 +26,20 @@ fn build() -> String {
         .parent()
         .and_then(Path::parent)
         .expect("a profile directory");
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .parent()
-        .expect("a target directory");
+    let target = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .parent()
+    .expect("a target directory");
     let profile = match profile_dir.file_name().and_then(|n| n.to_str()) {
         Some("debug") => "dev",
         Some(name) => name,
@@ -39,7 +50,7 @@ fn build() -> String {
     cmd.args(["build", "--locked", "-p", "fastenv-cli", "--bin", "fastenv"])
         .args(["--profile", profile, "--target-dir"])
         .arg(target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let parent = profile_dir.parent().expect("a parent of the profile");
     if parent != target {
         cmd.arg("--target")

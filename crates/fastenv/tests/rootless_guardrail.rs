@@ -382,7 +382,7 @@ fn cap_hits_with(src: &str, strings: bool) -> Vec<(usize, String)> {
 // ── The tree ─────────────────────────────────────────────────────────────
 
 fn crate_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
 }
 
 /// Every .rs file under src, as (path relative to the crate, contents).

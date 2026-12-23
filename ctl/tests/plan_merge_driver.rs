@@ -101,7 +101,7 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
 /// so the clone has `.gitattributes` (committed content) but neither the
 /// node-local merge driver nor a committer identity until this runs.
 fn configure_driver(bare: &Path) {
-    let exe = env!("CARGO_BIN_EXE_forgectl");
+    let exe = &*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak();
     git_ok(bare, &["config", "user.email", "test@example.invalid"]);
     git_ok(bare, &["config", "user.name", "forgectl test"]);
     git_ok(

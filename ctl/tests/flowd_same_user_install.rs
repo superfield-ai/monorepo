@@ -33,7 +33,8 @@ fn installing_uid() -> u32 {
 }
 
 fn installer() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-flowd.sh")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("scripts/install-flowd.sh")
 }
 
 struct Fixture {

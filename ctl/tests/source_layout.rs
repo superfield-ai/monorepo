@@ -20,7 +20,7 @@ fn rust_sources(root: &Path, found: &mut Vec<PathBuf>) {
 /// literally; a test's cleanup of a container it made itself is exempt.
 #[test]
 fn no_production_source_removes_a_container_without_its_volumes() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let mut sources = Vec::new();
     for dir in ["src", "crates", "workctl"] {
         rust_sources(&root.join(dir), &mut sources);
@@ -54,7 +54,7 @@ fn no_production_source_removes_a_container_without_its_volumes() {
 
 #[test]
 fn every_workspace_source_file_stays_below_the_navigation_ceiling() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let mut sources = Vec::new();
     for directory in ["src", "crates", "workctl"] {
         rust_sources(&root.join(directory), &mut sources);
@@ -82,7 +82,7 @@ fn every_workspace_source_file_stays_below_the_navigation_ceiling() {
 
 #[test]
 fn oversized_entrypoints_delegate_to_named_domains() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let forgectl = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
     assert!(forgectl.contains("mod cmd;"));
     assert!(forgectl.contains("cmd::execute(db, command, agent, now)"));
@@ -136,7 +136,7 @@ fn oversized_entrypoints_delegate_to_named_domains() {
 /// twice.
 #[test]
 fn every_integration_test_file_is_a_module_of_exactly_one_test_executable() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         manifest.contains("autotests = false"),

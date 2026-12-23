@@ -48,7 +48,7 @@ impl Base {
 }
 
 fn check(base: &Path) -> (Option<i32>, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["dev", "check-clean", "--base"])
         .arg(base)
         .output()
@@ -247,7 +247,7 @@ fn a_base_that_is_no_directory_and_a_call_without_one_are_refused() {
     let base = Base::new();
     let (code, output) = check(&base.0.join("absent"));
     assert_eq!(code, Some(2), "{output}");
-    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["dev", "check-clean"])
         .output()
         .unwrap();

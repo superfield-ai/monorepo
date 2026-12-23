@@ -22,7 +22,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn flowd_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_flowd"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_flowd").unwrap().leak())
 }
 
 fn docker_available() -> bool {

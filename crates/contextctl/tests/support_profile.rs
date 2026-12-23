@@ -34,10 +34,12 @@ struct Reference {
 }
 
 fn reference() -> Reference {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
+    let path = &*format!(
+        "{}{}",
+        std::env::var("CARGO_MANIFEST_DIR").unwrap(),
         "/../../ctl/examples/support/reference.json"
-    );
+    )
+    .leak();
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

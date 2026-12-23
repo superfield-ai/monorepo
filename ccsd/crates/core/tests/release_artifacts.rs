@@ -20,23 +20,55 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const BINS: &[(&str, &str)] = &[
-    ("ccsd", env!("CARGO_BIN_EXE_ccsd")),
-    ("ccsd-pg-broker", env!("CARGO_BIN_EXE_ccsd-pg-broker")),
-    ("ccsd-monitor", env!("CARGO_BIN_EXE_ccsd-monitor")),
-    ("ccsd-proxy", env!("CARGO_BIN_EXE_ccsd-proxy")),
-    (
-        "ccsd-provider-broker",
-        env!("CARGO_BIN_EXE_ccsd-provider-broker"),
-    ),
-    ("ccsd-mcp", env!("CARGO_BIN_EXE_ccsd-mcp")),
-    ("ccsd-seal-service", env!("CARGO_BIN_EXE_ccsd-seal-service")),
-    ("ccsd-ctl", env!("CARGO_BIN_EXE_ccsd-ctl")),
-    ("ccsd-approver", env!("CARGO_BIN_EXE_ccsd-approver")),
-];
+static BINS: std::sync::LazyLock<&[(&str, &str)]> = std::sync::LazyLock::new(|| {
+    Vec::leak(vec![
+        (
+            "ccsd",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak()),
+        ),
+        (
+            "ccsd-pg-broker",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                .unwrap()
+                .leak()),
+        ),
+        (
+            "ccsd-monitor",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-monitor").unwrap().leak()),
+        ),
+        (
+            "ccsd-proxy",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-proxy").unwrap().leak()),
+        ),
+        (
+            "ccsd-provider-broker",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-provider-broker")
+                .unwrap()
+                .leak()),
+        ),
+        (
+            "ccsd-mcp",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-mcp").unwrap().leak()),
+        ),
+        (
+            "ccsd-seal-service",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak()),
+        ),
+        (
+            "ccsd-ctl",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak()),
+        ),
+        (
+            "ccsd-approver",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-approver").unwrap().leak()),
+        ),
+    ])
+});
 
 fn ctl(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .output()
         .unwrap()
@@ -58,10 +90,11 @@ fn s(p: &Path) -> &str {
 fn signed_set(root: &Path, name: &str) -> (PathBuf, String) {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
-    for (n, src) in BINS {
+    for (n, src) in *BINS {
         std::fs::copy(src, dir.join(n)).unwrap();
     }
-    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Cargo.lock");
+    let lock = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../../Cargo.lock");
     let o = ctl(&[
         "artifacts",
         "sbom",

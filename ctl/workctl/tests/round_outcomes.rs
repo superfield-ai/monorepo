@@ -17,7 +17,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 fn workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 const BRANCH: &str = "feature/f";

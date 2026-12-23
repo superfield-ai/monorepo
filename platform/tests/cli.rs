@@ -78,7 +78,11 @@ fn start_api(pg: Option<(&TestPg, &str)>) -> Api {
     let dir = Dir::new("api");
     // No PLATFORM_PUBLIC_ORIGIN: the server defaults it to the address it bound.
     let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        );
         cmd.env("PLATFORM_TOKEN", TOKEN)
             .env("PLATFORM_DATA_DIR", &dir.0)
             .env_remove("PLATFORM_PUBLIC_ORIGIN")
@@ -184,7 +188,7 @@ fn browser_pairing_with(port: u16, raw: &[u8]) -> (String, String) {
 // ---- The sf binary ----
 
 fn sf(args: &[&str], socket: &Path, state: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sf"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .args(args)
         .env("SF_CCSD_SOCKET", socket)
         .env("SF_STATE", state)

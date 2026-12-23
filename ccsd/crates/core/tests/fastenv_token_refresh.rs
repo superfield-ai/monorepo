@@ -684,7 +684,7 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
     .unwrap();
     let socket = d.path().join("core.sock");
     let uid = me().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(&socket)
         .args(["--allow-uid", &uid, "--test-software-seal", "--store"])
@@ -694,7 +694,11 @@ fn ccsd(tag: &str, fe: &Fastenv) -> Ccsd {
         .arg("--pg-workload")
         .arg(&workload)
         .arg("--pg-broker-bin")
-        .arg(env!("CARGO_BIN_EXE_ccsd-pg-broker"))
+        .arg(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                .unwrap()
+                .leak(),
+        )
         .arg("--fastenv")
         .arg(&enrollment)
         .env_clear()

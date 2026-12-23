@@ -17,23 +17,55 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-const BINS: &[(&str, &str)] = &[
-    ("ccsd", env!("CARGO_BIN_EXE_ccsd")),
-    ("ccsd-pg-broker", env!("CARGO_BIN_EXE_ccsd-pg-broker")),
-    ("ccsd-monitor", env!("CARGO_BIN_EXE_ccsd-monitor")),
-    ("ccsd-proxy", env!("CARGO_BIN_EXE_ccsd-proxy")),
-    (
-        "ccsd-provider-broker",
-        env!("CARGO_BIN_EXE_ccsd-provider-broker"),
-    ),
-    ("ccsd-mcp", env!("CARGO_BIN_EXE_ccsd-mcp")),
-    ("ccsd-seal-service", env!("CARGO_BIN_EXE_ccsd-seal-service")),
-    ("ccsd-ctl", env!("CARGO_BIN_EXE_ccsd-ctl")),
-    ("ccsd-approver", env!("CARGO_BIN_EXE_ccsd-approver")),
-];
+static BINS: std::sync::LazyLock<&[(&str, &str)]> = std::sync::LazyLock::new(|| {
+    Vec::leak(vec![
+        (
+            "ccsd",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak()),
+        ),
+        (
+            "ccsd-pg-broker",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                .unwrap()
+                .leak()),
+        ),
+        (
+            "ccsd-monitor",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-monitor").unwrap().leak()),
+        ),
+        (
+            "ccsd-proxy",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-proxy").unwrap().leak()),
+        ),
+        (
+            "ccsd-provider-broker",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-provider-broker")
+                .unwrap()
+                .leak()),
+        ),
+        (
+            "ccsd-mcp",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-mcp").unwrap().leak()),
+        ),
+        (
+            "ccsd-seal-service",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak()),
+        ),
+        (
+            "ccsd-ctl",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak()),
+        ),
+        (
+            "ccsd-approver",
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-approver").unwrap().leak()),
+        ),
+    ])
+});
 
 fn data(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("tests/data/program_surface")
         .join(name)
 }
@@ -42,7 +74,18 @@ fn run(exe: &str, args: &[&OsStr]) -> Output {
     Command::new(exe)
         .args(args)
         .stdin(Stdio::null())
-        .current_dir(env!("CARGO_TARGET_TMPDIR"))
+        .current_dir(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
         .output()
         .expect("start the binary")
 }
@@ -78,7 +121,7 @@ fn each_binary_answers_as_it_did_before_the_move() {
         ("no-arguments", &[]),
         ("unknown-argument", &["--no-such-argument"]),
     ];
-    for (name, exe) in BINS {
+    for (name, exe) in *BINS {
         for (case, args) in cases {
             let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
             assert_recorded(name, case, &run(exe, &args));
@@ -89,7 +132,7 @@ fn each_binary_answers_as_it_did_before_the_move() {
 #[test]
 fn ccsd_ctl_refuses_an_argument_that_is_not_utf8_without_showing_it() {
     let out = run(
-        env!("CARGO_BIN_EXE_ccsd-ctl"),
+        &*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak(),
         &[OsStr::from_bytes(b"\xff")],
     );
     assert_eq!(out.status.code(), Some(2));
@@ -136,7 +179,7 @@ fn library_unit_tests() -> BTreeSet<String> {
             "CARGO_TARGET_DIR",
             exe.ancestors().nth(3).expect("a target directory"),
         )
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let out = cmd.output().expect("run cargo");
     assert!(
         out.status.success(),

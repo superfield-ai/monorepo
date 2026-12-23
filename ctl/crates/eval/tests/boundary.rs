@@ -60,7 +60,7 @@ const FORBIDDEN: &[&str] = &[
 fn tree(extra: &[&str]) -> Vec<String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(cargo)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .args([
             "tree",
             "--offline",
@@ -135,7 +135,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 fn no_network_use_and_no_process_spawn_in_the_shipped_source() {
     let mut files = Vec::new();
     walk(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src"),
         &mut files,
     );
     assert!(!files.is_empty());
@@ -161,7 +161,10 @@ fn no_network_use_and_no_process_spawn_in_the_shipped_source() {
 #[test]
 fn the_crate_holds_rust_and_data_only() {
     let mut files = Vec::new();
-    walk(Path::new(env!("CARGO_MANIFEST_DIR")), &mut files);
+    walk(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()),
+        &mut files,
+    );
     for f in files {
         let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
         assert!(
@@ -175,7 +178,10 @@ fn the_crate_holds_rust_and_data_only() {
 #[test]
 fn every_source_file_stays_under_the_navigation_ceiling() {
     let mut files = Vec::new();
-    walk(Path::new(env!("CARGO_MANIFEST_DIR")), &mut files);
+    walk(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()),
+        &mut files,
+    );
     for f in files
         .iter()
         .filter(|f| f.extension().is_some_and(|e| e == "rs"))

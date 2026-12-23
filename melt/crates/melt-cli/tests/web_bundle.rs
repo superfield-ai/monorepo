@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use support::*;
 
 fn melt(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_melt"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .arg("web-bundle")
         .args(args)
         .env_clear()
@@ -282,7 +282,7 @@ fn sign_names_a_file_with_no_content_type() {
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let sign = || {
-        Command::new(env!("CARGO_BIN_EXE_melt"))
+        Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["web-bundle", "sign", "--dist"])
             .arg(&dist)
             .arg("--out")

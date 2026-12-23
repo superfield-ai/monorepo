@@ -30,8 +30,19 @@ struct Root(PathBuf);
 
 impl Root {
     fn new(tag: &str) -> Root {
-        let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("leak-{tag}-{}", generate(8)));
+        let dir = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!("leak-{tag}-{}", generate(8)));
         fs::create_dir_all(dir.join("secrets")).unwrap();
         Root(fs::canonicalize(dir).unwrap())
     }
@@ -57,7 +68,7 @@ impl Root {
 
     /// `melt dev scan` of this root as a caller runs it: a real scan, which reads every process of the user.
     fn scan_command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut command = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         command
             .args(["dev", "scan", "--root"])
             .arg(&self.0)
@@ -90,7 +101,7 @@ impl Root {
     }
 
     fn private_keys(&self, allow: Option<&Path>) -> Run {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut command = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         command.args(["dev", "private-keys", "--root"]).arg(&self.0);
         if let Some(allow) = allow {
             command.arg("--allow").arg(allow);
@@ -729,7 +740,7 @@ fn a_scan_whose_values_are_emptied_misses_its_control_and_fails() {
 fn arguments_that_name_no_directory_are_refused_and_never_printed_back() {
     let root = Root::new("refused");
     let secret = root.secret("token");
-    let melt = || Command::new(env!("CARGO_BIN_EXE_melt"));
+    let melt = || Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     let missing = root.path("absent");
     let mut no_root = melt();
     no_root

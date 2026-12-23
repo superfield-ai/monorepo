@@ -65,7 +65,7 @@ impl Daemon {
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
         let log = std::fs::File::create(dir.path().join("ccsd.log")).unwrap();
         let uid = me().to_string();
-        let child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(dir.path().join("s"))
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])

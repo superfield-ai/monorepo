@@ -358,7 +358,7 @@ fn defeat_run_without_the_agent_switch_the_job_frames_are_refused() {
 /// live domain watchdog holds the domain, and this rig runs none (a finding, recorded in the seam document). The
 /// memory, cpus, pids and disk bounds, the tier, image, network and credentials are ctl's, verbatim.
 fn ctl_spec() -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../ctl/crates/sandbox/tests/fixtures/native_ci_job_spec.json");
     let mut spec: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("ctl's spec"))

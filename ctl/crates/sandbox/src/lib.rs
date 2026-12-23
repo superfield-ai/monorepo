@@ -965,7 +965,7 @@ pub fn confine_retained_in(
 /// Confined CI runs share one cargo target cache across every feature
 /// worktree and the trunk checkout. Cargo does not rebuild a test binary
 /// when only the workspace path changed, and a binary that baked
-/// `env!("CARGO_MANIFEST_DIR")` into its code then runs against *another*
+/// `(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())` into its code then runs against *another*
 /// checkout's path — which does not exist inside this run's container. The
 /// cure is to make the path the compiler sees identical for every run:
 /// the working directory is bind-mounted here, not at its host path, so

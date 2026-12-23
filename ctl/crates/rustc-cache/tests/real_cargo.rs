@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn wrapper() -> &'static str {
-    env!("CARGO_BIN_EXE_forge-rustc-cache")
+    &*std::env::var("CARGO_BIN_EXE_forge-rustc-cache")
+        .unwrap()
+        .leak()
 }
 
 fn scratch(name: &str) -> PathBuf {

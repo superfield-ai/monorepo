@@ -58,7 +58,8 @@ use std::time::{Duration, Instant};
 /// it — it sits beside this test binary in the target directory, exactly as
 /// `merge_contract.rs`'s own copy of this function documents.
 fn forgectl() -> PathBuf {
-    let mut path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+    let mut path =
+        std::path::PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak());
     path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),
@@ -69,7 +70,7 @@ fn forgectl() -> PathBuf {
 }
 
 fn workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 fn scratch(name: &str) -> PathBuf {

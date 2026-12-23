@@ -71,7 +71,11 @@ const STORED_KEY: &str = r#"(async function () {
 })()"#;
 
 fn platform(pg: &TestPg) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())
         .env("MELT_DB_USER", USER)
@@ -97,7 +101,7 @@ impl Drop for Api {
 }
 
 fn sf(args: &[&str], socket: &Path, state: &Path) {
-    let out = Command::new(env!("CARGO_BIN_EXE_sf"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .args(args)
         .env("SF_CCSD_SOCKET", socket)
         .env("SF_STATE", state)

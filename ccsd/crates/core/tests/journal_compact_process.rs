@@ -146,7 +146,7 @@ fn other_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 fn ctl(dir: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(["journal", "compact", "--store"])
         .arg(dir)
         .env_clear()
