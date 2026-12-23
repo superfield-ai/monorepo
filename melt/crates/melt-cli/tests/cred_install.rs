@@ -3,7 +3,8 @@
 //!
 //! REAL: the `melt` program, started as `melt cred core` and `melt cred ctl`, and the facts of this host. Nothing is a
 //! double. One UID, which owns the `melt` under test, so the program control always fails here on that file. A host
-//! that meets it is proven with injected facts in `ccsd/crates/core/src/install_tests.rs`.
+//! that meets it is proven with injected facts in `ccsd/crates/core/src/install_tests.rs`, and by hand, in a container
+//! whose root owns `melt`, in `cred_hardened_install_hand_run.rs`.
 //!
 //! Defeat runs, by hand: make `install check` ignore `--audit-shipper-bin`, and
 //! `install_check_inspects_the_shipper_flags_program_and_no_sibling` fails on the path of `ccsd-audit-shipper`. Make
