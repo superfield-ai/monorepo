@@ -46,24 +46,63 @@ Some Rust tests read a document and compare a statement in it with code. A docs 
 
 ## Tree proofs
 
-A passing check records a proof of the exact tree and toolchain it ran on. A later run on the same tree ends that check `reused`.
+A passing check records a proof of the exact tree and toolchain it ran on. A later run on the same tree ends that check `reused` and prints the run that passed. In force. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`. `scripts/gate-proofs.py` writes and reads the proofs. They are kept in `~/tmp/monorepo-gate-proofs/`.
 
-- In force today, for gate steps run through `scripts/ci-image-hand-run.sh` only ("Result reuse on an identical tree is on" in [the strategy](../engineering-strategy.md)).
-- Planned: proofs for host runs, keyed by tree, host toolchain and step, and one proof per passing test binary of a package job. A proof from the CI image is never reused on the host, or the other way round. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`.
+- **In the CI image.** A step of `scripts/ci-gates.sh` run through `scripts/ci-image-hand-run.sh` is keyed by tree, image id and step ("Result reuse on an identical tree is on" in [the strategy](../engineering-strategy.md)).
+- **On the host.** A step of a host run is keyed by tree, host toolchain id and step. The toolchain id covers the versions of rustc, cargo and the other tools the steps run. `CI_HOST_PROOFS=off` turns this off.
+- **Per test binary.** A package job writes one proof for each test binary that printed `test result: ok` with at least one executed test. This holds for `cargo test` and for nextest. A pass under one runner is never reused under the other.
+
+Every doubt runs the check:
+
+- A proof from the CI image is never reused on the host, or the other way round.
+- One changed file, tracked or untracked, is a new tree. No step is reused on it.
+- A failed, refused, killed or empty run writes no proof. A tree that changes during a run gets none.
+- A log that cannot be read with certainty writes no proof. A test that passed only on a retry gives its binary no proof.
+- A binary that fails loses the pass it had on that tree.
+- A proof of the docs lane never stands for the same step of another mode, because that lane leaves checks out of some steps.
 
 forgectl's own reuse across different trees stays in shadow mode ("Per-check evidence carry-forward" in [the strategy](../engineering-strategy.md)).
 
 ## Failed-only reruns
 
-A rerun after a failure starts only the checks that have no pass. A package job where one test binary of many failed reruns that binary, not the whole selection. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`. Not in force today: a rerun of `scripts/gate-packages.sh` covers the whole selection.
+A rerun after a failure starts only the checks that have no pass. In force for `scripts/gate-packages.sh`. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`.
+
+- Run the job again with the same packages. The tree and the CI image must be the same.
+- The rerun is one invocation for the non-ctl packages and one for ctl's, never one per package.
+- With `cargo test`, a target filter picks binaries by name across every package of the run. Where a filter would start a binary that has a pass, the rerun starts every binary of the package that holds the one with no pass. A package with only passes stays out.
+- With nextest, the rerun starts exactly the binaries with no pass.
+- The evidence line names the whole selection in `packages=`. It counts the reused binaries in `reused=`.
+- A CI image that changes during a job that reused a pass makes the result void.
+
+`CI_RERUN_FAILED_ONLY=off` starts every test binary of the job.
 
 ## The smallest test set
 
 A code change tests the packages it changes and the packages that depend on them.
 
-- In force today: `ci/select-packages.sh` picks by the package graph ("Package-scoped merge runs" in [the strategy](../engineering-strategy.md)).
-- Planned: a package job starts only the test binaries whose inputs changed since a recorded pass. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`.
-- In force today: a document outside every package selects only the packages that embed that exact file or declare it. A document no package embeds or declares selects no package. Feature: `ci-select-packages-doc-edit-scope`.
+- In force: `ci/select-packages.sh` picks by the package graph ("Package-scoped merge runs" in [the strategy](../engineering-strategy.md)).
+- In force: a package job starts only the test binaries whose inputs changed since a recorded pass. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`.
+- In force: a document outside every package selects only the packages that embed that exact file or declare it. A document no package embeds or declares selects no package. Feature: `ci-select-packages-doc-edit-scope`.
+
+The inputs of a test binary are:
+
+- the files of its package and of every package it depends on, tests included;
+- the files those packages embed, and the `reads` and `scans` paths they declare;
+- the global inputs, such as `Cargo.lock` and `ci/`;
+- the CI image, the runner and the skip args.
+
+The selector and the document globs come from trunk, so a branch cannot shrink the list. A binary whose inputs cannot be told always starts on a new tree. `CI_CLOSURE_SELECT=off` reuses passes of the same tree only.
+
+**Expect little reuse across trees today.** On 23 December 2026 the inputs could be told for 8 of the 61 packages CI tests. The other 53 start on every new tree. The cause is a source line, anywhere in the dependency closure, that builds a path with `..` or walks up from the package directory. No rule can say which file such a line reads. The most common ones:
+
+- `anomaly/crates/anomaly/tests/store_contract.rs`, for nearly all melt, ccsd and platform packages;
+- `crates/contextctl/src/policy.rs` and `ctl/crates/core/build/git_watch_tests.rs`, for many ctl packages;
+- `ccsd/crates/protocol/src/request/tests.rs`, for several ccsd packages.
+
+Two risks stay, and the release gate is what catches them:
+
+- A test can read a file at run time in a way the scan does not see. A change to that file then leaves the test out.
+- Cargo unifies features over the packages of one run. A narrowed run can build a shared crate with fewer features than the whole run.
 
 ## Measuring waste
 
@@ -152,7 +191,7 @@ A state is `planned` or `in force`. A feature that lands a rule changes its row 
 
 Each new rule has an environment switch that restores the old behaviour. The table above names each switch and the script that reads it. A switch of a `planned` rule does nothing yet. When a rule reads `in force`, the check fails unless the named script reads the switch.
 
-`CI_FULL=1` already runs everything again, with no reused result.
+`CI_FULL=1` runs everything again, with no reused result.
 
 ## No nightly run
 
@@ -164,4 +203,4 @@ No nightly or scheduled full run backs up the scoped runs. This is the owner dec
 - The fast gate still runs before every commit.
 - A run that did not run is not a pass. A lost outcome is `Unknown`.
 - A branch cannot lighten its own gate: the selector and the globs come from trunk.
-- A reused result comes from the identical tree and toolchain, or it is not reused.
+- A reused gate step comes from the identical tree and toolchain. A reused test binary comes from the identical toolchain, and from the identical tree or a tree where none of its known inputs differ.

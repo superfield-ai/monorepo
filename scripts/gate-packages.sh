@@ -364,7 +364,7 @@ nextest_run() {
   ending=$first
   if [ "$first" = refused ] || [ ${#docs[@]} -eq 0 ]; then return; fi
   echo "== doc tests: ${docs[*]}"
-  run_name="$label (doc tests): $(named "${docs[@]}")"
+  run_name="$label (doc tests): ${docs[*]}"
   GATE_PACKAGE_PLAN=$(plan_file doc) hand_run packages cargo test --doc --no-fail-fast "${docs[@]}" -- --test-threads="$threads" --exact "${skip_args[@]}"
   case "$first:$ending" in
     *:refused) ;;
