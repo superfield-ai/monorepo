@@ -16,13 +16,15 @@
 # a positive integer, else the job is refused (exit 2) before anything runs. Every test still runs.
 #
 # --runner nextest (default cargo) replaces steps 2 and 3, each with two runs:
-#   cargo nextest run --profile gate --no-fail-fast ... --test-threads=<n> -p <a> ... -- --exact <skip args>
+#   cargo nextest run --profile gate --no-fail-fast ... --test-threads=<n> -E <skip filter> -p <a> ... -- --exact <skip args>
 #   cargo test --doc --no-fail-fast -p <libs> ... -- --test-threads=<n> --exact <skip args>
 # nextest runs each test in its own process and runs test binaries at once, so <n> caps the whole run. It runs no doc
 # test, so the second run covers the named packages that have a doc-testable library. The `gate` profile and the
 # test groups are in .config/nextest.toml: a failed test is retried at most 2 times, and a slow one is stopped. A test
 # that passes on a retry does not fail the job. The job prints each one, and writes `flaky sha=<HEAD> test=<name>`
 # before the evidence line. A job whose CI image has no cargo-nextest is refused (exit 2) before the fast gate.
+# <skip filter> names the same skipped tests as the skip args, each by its exact name: `not (test(=<a>) | ...)`. It is
+# what skips them. cargo-nextest 0.9.143 ignores `--skip` beside `--exact` when no test is named to run.
 #
 # Name at least one package: a job with none is refused (exit 2) before anything runs.
 #
@@ -216,13 +218,17 @@ done
 # passed only on a retry go to `flaky`.
 flaky=()
 nextest_run() {
-  local a first name args=() docs=()
+  local a first name filter="" args=() docs=()
+  for a in "${skip_args[@]}"; do
+    [ "$a" = --skip ] || filter+="${filter:+ | }test(=$a)"
+  done
+  filter=${filter:+not ($filter)}
   for a in "$@"; do
     args+=(-p "$a")
     [[ "$doc_names" == *" $a "* ]] && docs+=(-p "$a")
   done
   hand_run nextest cargo nextest run --profile gate --no-fail-fast --no-tests=warn --color=never \
-    --test-threads="$threads" "${args[@]}" -- --exact "${skip_args[@]}"
+    --test-threads="$threads" -E "${filter:-all()}" "${args[@]}" -- --exact "${skip_args[@]}"
   while IFS= read -r name; do
     [[ " ${flaky[*]} " == *" ${name// /::} "* ]] || flaky+=("${name// /::}")
   done < <(sed -nE 's/^ *FLAKY +[0-9]+\/[0-9]+ +\[[^]]*\] +(\([^)]*\) +)?//p' "$run_out")

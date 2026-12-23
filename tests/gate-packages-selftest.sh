@@ -42,8 +42,8 @@
 #   nextest empty — a nextest run that starts no test is refused with reason=empty;
 #   no nextest — a CI image without cargo-nextest refuses the job (exit 2) before the fast gate;
 #   runner   — an unknown --runner value is refused (exit 2) before anything runs;
-#   doc defeat, flaky defeat — a copy that runs no doc test fails the nextest case, and a copy that reads no FLAKY
-#              line fails the flaky case.
+#   doc defeat, skip defeat, flaky defeat — a copy that runs no doc test and a copy with no skip filter fail the
+#              nextest case, and a copy that reads no FLAKY line fails the flaky case.
 # Wired into scripts/ci-gates.sh fast. Needs git and python3; no network, no Docker.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -283,11 +283,11 @@ sed "s/elif \[ \"\$kind\" = packages \] && ! grep -q 'test result:' \"\$run_out\
 cmp -s "$GP" "$T/defeat-empty.sh" && fail "empty defeat: the sed changed nothing"
 rm -f "$T/ev/empty.txt"
 if empty_case "$T/defeat-empty.sh"; then fail "empty defeat: the empty case passed without the test result count"; fi
-# nextest: the commands. alpha has a library with doc tests; beta and forgectl have none.
+# nextest: the commands. The -E filter is what skips: nextest ignores --skip beside --exact. alpha has a library with doc tests; beta and forgectl have none.
 nextest_case() {
   gp "$1" -- --evidence "$T/ev/nextest.txt" --runner nextest alpha forgectl beta
   [ "$rc" = 0 ] || return 1
-  local run="cargo nextest run --profile gate --no-fail-fast --no-tests=warn --color=never --test-threads=4"
+  local run="cargo nextest run --profile gate --no-fail-fast --no-tests=warn --color=never --test-threads=4 -E not (test(=some::row))"
   [ "$(cat "$T/log")" = "cargo nextest --version
 bash scripts/ci-gates.sh fast
 $run -p alpha -p beta -- --exact --skip some::row
@@ -327,7 +327,10 @@ gp "$GP" -- --runner pytest alpha
 sed 's/^  hand_run packages cargo test --doc .*/  ending=pass/' "$GP" >"$T/defeat-doc.sh"
 cmp -s "$GP" "$T/defeat-doc.sh" && fail "doc defeat: the sed changed nothing"
 if nextest_case "$T/defeat-doc.sh"; then fail "doc defeat: the nextest case passed with no doc test run"; fi
+sed 's/ -E "\${filter:-all()}"//' "$GP" >"$T/defeat-skip.sh"
+cmp -s "$GP" "$T/defeat-skip.sh" && fail "skip defeat: the sed changed nothing"
+if nextest_case "$T/defeat-skip.sh"; then fail "skip defeat: the nextest case passed with no skip filter"; fi
 sed 's/\*FLAKY +/*NOTFLAKY +/' "$GP" >"$T/defeat-flaky.sh"
 cmp -s "$GP" "$T/defeat-flaky.sh" && fail "flaky defeat: the sed changed nothing"
 if flaky_case "$T/defeat-flaky.sh"; then fail "flaky defeat: the flaky case passed without reading FLAKY lines"; fi
-echo "gate-packages-selftest: ok (nextest, flaky, nextest failure, doc failure, nextest empty, no nextest, runner, doc defeat, flaky defeat, order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
+echo "gate-packages-selftest: ok (nextest, flaky, nextest failure, doc failure, nextest empty, no nextest, runner, doc defeat, skip defeat, flaky defeat, order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
