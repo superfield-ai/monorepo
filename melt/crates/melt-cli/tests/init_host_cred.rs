@@ -601,13 +601,23 @@ fn root_and_unknown_users_are_refused() {
     let me = me();
     let start =
         |user: &str| format!("start: [{{role: seal-service}}, {{role: core, user: {user}}}]\n");
-    for user in ["0".to_string(), "\"0:0\"".into(), format!("\"{me}:0\"")] {
+    // Each case is looked at, so a broken check shows every one it lets through.
+    let wrong: Vec<String> = [
+        ("0".to_string(), "user"),
+        // A group that is not root's does not make root another user.
+        ("\"0:1\"".into(), "user"),
+        (format!("\"{me}:0\""), "group"),
+    ]
+    .into_iter()
+    .filter_map(|(user, what)| {
         let err = Site::with_users("", &start(&user)).refused();
-        assert!(
-            err.contains("core: ") && err.contains("root"),
-            "{user}: {err}"
+        let want = format!(
+            ": core: its user in start names root's {what} (0), and no CCSD role runs with it\n"
         );
-    }
+        (!err.ends_with(&want)).then(|| format!("{user}: {err}"))
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
     let unknown = (60_000..u32::MAX).find(|uid| !has_user(*uid)).unwrap();
     // The kernel takes the last UID for "no change", which would leave the role the caller's.
     for uid in [unknown, u32::MAX] {

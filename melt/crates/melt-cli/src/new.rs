@@ -1,7 +1,8 @@
 //! `melt new <name>`: writes the blueprint layout for a new app (ARCH-A-001, IMPL-ARCH-RS-011).
 //! M0 scope: layout, docs stubs, toolchain pin, ledger. CI is GitHub Actions by default, or forgectl with `--ci forgectl`.
 //! The deploy specs for `melt deploy` (`deploy/database.yaml`, `deploy/deploy.yaml`) and the first-deploy guide
-//! (`docs/deploy.md`) are written too (`docs/design/new.md`, "The deploy spec"), and so are the dev run's spec and
+//! (`docs/deploy.md`) are written too (`docs/design/new.md`, "The deploy spec"), with the CCSD settings files that guide
+//! uses (`deploy/cred.yaml`, `deploy/cred-seal.yaml`), and so are the dev run's spec and
 //! relay table with the runbook that brings them up (`docs/design/new.md`, "The dev deployment runbook").
 
 use std::fs;
@@ -91,6 +92,11 @@ const DEPLOY_SPEC: &str = include_str!("../templates/deploy.yaml");
 const DEPLOY_DATABASE: &str = include_str!("../templates/deploy-database.yaml");
 /// The app's `docs/deploy.md`: the first deploy end to end, `melt init-host` included.
 const DEPLOY_GUIDE: &str = include_str!("../templates/deploy-guide.md");
+/// The CCSD settings of the serving host, which `melt cred` and `melt init-host` read. A value only the host knows
+/// starts with `FILL-IN-`.
+const CRED: &str = include_str!("../templates/cred.yaml");
+/// The CCSD settings of the control host, which runs the seal service alone.
+const CRED_SEAL: &str = include_str!("../templates/cred-seal.yaml");
 /// The spec of a dev run, the one `runbooks/deployment-dev.yaml` brings up with `melt dev up`. `provider: fastenv`,
 /// one service, no database. `__NAME__` is the app name.
 const DEPLOY_DEV: &str = include_str!("../templates/deploy-dev.yaml");
@@ -522,6 +528,8 @@ fn files(
     };
     add("deploy/database.yaml".into(), fill(DEPLOY_DATABASE));
     add("deploy/deploy.yaml".into(), fill(DEPLOY_SPEC));
+    add("deploy/cred.yaml".into(), fill(CRED));
+    add("deploy/cred-seal.yaml".into(), fill(CRED_SEAL));
     add("deploy/dev.yaml".into(), fill(DEPLOY_DEV));
     add("deploy/dev.relay.json".into(), DEPLOY_DEV_RELAY.into());
     add("docs/deploy.md".into(), fill(DEPLOY_GUIDE));
@@ -637,6 +645,7 @@ pub fn adopt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cred::settings::{self, Settings, Start};
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("melt-new-{tag}-{}", std::process::id()));
@@ -1730,12 +1739,13 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(guide.matches(&limit).count(), 2, "{guide}");
-        assert!(guide.contains("--ccsd-socket"), "{guide}");
+        // `melt init-host` takes CCSD's socket from `deploy/cred.yaml`.
+        assert!(!guide.contains("--ccsd-socket"), "{guide}");
         assert!(guide.contains("ccsd-env-lower-security"), "{guide}");
         // The operator steps are commands (feature `ccsd-operator-cli`): the guide applies the policy with
-        // `ccsd-ctl`, and binds a session and starts a broker for every workload with a `database` block.
-        assert!(guide.contains("core.sock policy apply"), "{guide}");
-        // The admin password reaches CCSD through `ccsd-ctl vault import` (feature `ccsd-ctl-imports-admin-password`),
+        // `melt cred ctl`, and binds a session and starts a broker for every workload with a `database` block.
+        assert!(guide.contains("melt cred ctl policy apply"), "{guide}");
+        // The admin password reaches CCSD through `vault import` (feature `ccsd-ctl-imports-admin-password`),
         // before the database deploy that asks CCSD for its verifier, and no step writes a password file.
         let at = |s: &str| {
             guide
@@ -1813,6 +1823,8 @@ mod tests {
             for p in [
                 "deploy/database.yaml",
                 "deploy/deploy.yaml",
+                "deploy/cred.yaml",
+                "deploy/cred-seal.yaml",
                 "docs/deploy.md",
             ] {
                 assert!(
@@ -1871,66 +1883,184 @@ mod tests {
         out
     }
 
-    /// Why `guide` does not start CCSD on the remote operator seal (feature
-    /// `melt-host-guide-uses-remote-operator-seal`, ccsd ADR 0022 profile `operator-seal-remote-ssh`), or nothing:
-    /// every `ccsd` command names `--seal-service`, `--seal-service-uid` and `--seal-service-key`, and the guide
-    /// starts `ccsd-seal-service` and an `ssh -N -R` with `ExitOnForwardFailure=yes`.
-    fn remote_seal_problems(guide: &str) -> Vec<String> {
+    /// `text`, a template, as `melt new` writes it for `demo` with the host dir `/h`.
+    fn scaffolded(text: &str) -> String {
+        text.replace("__NAME__", "demo")
+            .replace("__HOST_DIR__", "/h")
+    }
+
+    /// The settings of `template` with every placeholder replaced, as the settings reader takes them.
+    fn cred_settings(template: &str) -> Settings {
+        let text = scaffolded(template)
+            .replace("FILL-IN-OPERATOR-UID", "1000")
+            .replace("FILL-IN-SEAL-KEY", &"ab".repeat(32))
+            .replace("FILL-IN-HOME", "/home/op");
+        settings::parse("cred.yaml", &text).unwrap_or_else(|e| panic!("{e}: {text}"))
+    }
+
+    fn start_of<'a>(s: &'a Settings, role: &str) -> Option<&'a Start> {
+        s.start.iter().find(|e| e.role == role)
+    }
+
+    /// Every `melt cred` command of `guide`, in a block or in prose, as the words after `melt cred`. A command of a
+    /// block ends with its joined line, and one of prose with its backquote.
+    fn cred_commands(guide: &str) -> Vec<Vec<String>> {
+        let prose = guide.lines().flat_map(|l| l.split('`').skip(1).step_by(2));
+        let blocks: Vec<String> = guide_commands(guide).iter().map(|c| c.join(" ")).collect();
+        let mut out = Vec::new();
+        for text in blocks.iter().map(String::as_str).chain(prose) {
+            for command in text.split("melt cred ").skip(1) {
+                out.push(command.split_whitespace().map(String::from).collect());
+            }
+        }
+        out
+    }
+
+    /// Why `guide` or a settings template makes the operator manage a CCSD program beside `melt`, or nothing.
+    fn other_program_problems(guide: &str) -> Vec<String> {
+        let mut problems: Vec<String> = guide_commands(guide)
+            .iter()
+            .filter(|c| c.iter().any(|w| w == "ccsd" || w.starts_with("ccsd-")))
+            .map(|c| format!("a command names a CCSD program: {}", c.join(" ")))
+            .collect();
+        let install: Vec<&str> = guide
+            .split(['\n', '.'])
+            .filter(|s| s.contains("each install "))
+            .collect();
+        match install[..] {
+            [one] if one.contains("`melt`") && one.matches('`').count() == 2 => {}
+            _ => problems.push(format!("the install sentence: {install:?}")),
+        }
+        problems
+    }
+
+    /// Feature `melt-new-deploy-guide-uses-melt-cred`: the operator installs and starts one program, `melt`.
+    #[test]
+    fn the_guide_installs_only_melt() {
+        let guide = scaffolded(DEPLOY_GUIDE);
+        assert_eq!(other_program_problems(&guide), Vec::<String>::new());
+        assert!(
+            guide.contains("sha256sum \"$(command -v melt)\"\n"),
+            "{guide}"
+        );
+        for template in [CRED, CRED_SEAL] {
+            let s = cred_settings(template);
+            assert!(!s.start.is_empty());
+            for entry in &s.start {
+                for flag in ["--audit-shipper-bin", "--create-store", "--store-id"] {
+                    assert!(!entry.args.iter().any(|a| a == flag), "{flag}: {entry:?}");
+                }
+            }
+        }
+    }
+
+    /// Defeat run: a CCSD program put back in the guide's policy step, or in its install sentence, fails the check.
+    #[test]
+    fn defeat_run_a_ccsd_program_in_the_guide_fails_the_one_program_check() {
+        let guide = scaffolded(DEPLOY_GUIDE);
+        for (now, before) in [
+            (
+                "   melt cred ctl policy apply",
+                "   ccsd-ctl --socket \"$sock\" policy apply",
+            ),
+            (
+                "from the build host, `melt`,",
+                "from the build host, `melt` and `ccsd`,",
+            ),
+        ] {
+            let old = guide.replacen(now, before, 1);
+            assert_ne!(old, guide, "{now}");
+            assert_eq!(other_program_problems(&old).len(), 1, "{before}");
+        }
+    }
+
+    #[test]
+    fn every_guide_cred_command_names_a_role() {
+        let guide = scaffolded(DEPLOY_GUIDE);
+        let commands = cred_commands(&guide);
+        for role in ["ctl", "pg-broker"] {
+            assert!(commands.iter().any(|c| c[0] == role), "no {role} command");
+        }
+        for c in &commands {
+            // `ROLE` stands for the role where the guide explains the command.
+            assert!(
+                c[0] == "ROLE" || crate::cred::is_role(&c[0]),
+                "melt cred {} names no role",
+                c.join(" ")
+            );
+            assert!(
+                c[0] != "ctl" || !c.iter().any(|w| w == "--socket"),
+                "melt cred {}",
+                c.join(" ")
+            );
+        }
+    }
+
+    /// Why the scaffold does not start CCSD on the remote operator seal (feature
+    /// `melt-host-guide-uses-remote-operator-seal`, ccsd ADR 0022 profile `operator-seal-remote-ssh`), or nothing: the
+    /// serving host's settings start `core` and name the seal's socket, UID and pinned key, and no local seal. The
+    /// guide starts the control host's seal service and an `ssh -N -R` with `ExitOnForwardFailure=yes`.
+    fn remote_seal_problems(cred: &Settings, guide: &str) -> Vec<String> {
         let commands = guide_commands(guide);
         let mut problems = Vec::new();
-        let ccsd: Vec<&Vec<String>> = commands.iter().filter(|c| c[0] == "ccsd").collect();
-        if ccsd.is_empty() {
-            problems.push("no ccsd command".to_string());
-        }
-        for c in ccsd {
-            for flag in ["--seal-service", "--seal-service-uid", "--seal-service-key"] {
-                if !c.iter().any(|w| w == flag) {
-                    problems.push(format!("a ccsd command lacks {flag}: {}", c.join(" ")));
-                }
-            }
-            // The retired software seal's flags (feature `ccsd-software-seal-retired`).
-            for flag in ["--kek-dir", "--dev-software-seal", "--test-software-seal"] {
-                if c.iter().any(|w| w == flag) {
-                    problems.push(format!("a ccsd command names {flag}: {}", c.join(" ")));
+        match start_of(cred, "core") {
+            None => problems.push("core is not in the start list".to_string()),
+            Some(core) => {
+                // The retired software seal's flags (feature `ccsd-software-seal-retired`).
+                for flag in ["--kek-dir", "--dev-software-seal", "--test-software-seal"] {
+                    if core.args.iter().any(|a| a == flag) {
+                        problems.push(format!("core gets {flag}"));
+                    }
                 }
             }
         }
-        if !commands.iter().any(|c| c[0] == "ccsd-seal-service") {
-            problems.push("no ccsd-seal-service command".to_string());
+        if start_of(cred, "seal-service").is_some() || cred.seal_dir.is_some() {
+            problems.push("the serving host holds the seal".to_string());
         }
-        let forward = commands.iter().any(|c| {
-            c[0] == "ssh"
-                && ["-N", "-R", "ExitOnForwardFailure=yes"]
-                    .iter()
-                    .all(|w| c.iter().any(|x| x == w))
-        });
-        if !forward {
+        for (key, there) in [
+            ("seal.socket", cred.seal_socket.is_some()),
+            ("seal.uid", cred.seal_uid.is_some()),
+            ("seal.key", cred.seal_key.is_some()),
+        ] {
+            if !there {
+                problems.push(format!("the settings lack {key}"));
+            }
+        }
+        let has = |words: &[&str]| {
+            commands
+                .iter()
+                .any(|c| words.iter().all(|w| c.iter().any(|x| x == w)))
+        };
+        if !has(&["init-host", "--cred-only", "deploy/cred-seal.yaml"]) {
+            problems.push("the guide starts no seal service".to_string());
+        }
+        if !has(&["ssh", "-N", "-R", "ExitOnForwardFailure=yes"]) {
             problems.push("no ssh -N -R with ExitOnForwardFailure=yes".to_string());
         }
         problems
     }
 
-    /// The guide `melt new` writes starts CCSD only on the remote operator seal: never with the software key beside
-    /// the vault on the serving host.
+    /// The files `melt new` writes start CCSD only on the remote operator seal: never with the key beside the vault on
+    /// the serving host.
     #[test]
     fn the_deploy_guide_starts_ccsd_only_on_the_remote_operator_seal() {
-        let guide = files(
-            "demo",
-            &MeltSource::default(),
-            false,
-            CiMode::Forgectl,
-            TEST_HOST_DIR,
-        )
-        .unwrap()
-        .into_iter()
-        .find(|(p, _)| p == "docs/deploy.md")
-        .map(|(_, text)| text)
-        .expect("docs/deploy.md is written");
-        assert_eq!(remote_seal_problems(&guide), Vec::<String>::new());
+        let guide = scaffolded(DEPLOY_GUIDE);
+        let cred = cred_settings(CRED);
+        assert_eq!(remote_seal_problems(&cred, &guide), Vec::<String>::new());
+        let seal = cred_settings(CRED_SEAL);
+        assert_eq!(seal.start.len(), 1);
+        assert!(start_of(&seal, "seal-service").is_some());
+        // The forward joins the two files' sockets.
+        let forward = format!(
+            "\"{}:$HOME{}\"",
+            cred.seal_socket.unwrap(),
+            seal.seal_socket.unwrap().strip_prefix("/home/op").unwrap()
+        );
+        assert!(guide.contains(&forward), "{forward}");
         // The first start and the restart of the move both count.
         let starts = guide_commands(&guide)
             .into_iter()
-            .filter(|c| c[0] == "ccsd")
+            .filter(|c| c.join(" ") == "melt init-host --cred-only")
             .count();
         assert_eq!(starts, 2, "{guide}");
         for step in [
@@ -1942,67 +2072,54 @@ mod tests {
         }
     }
 
-    /// Defeat run: the guide with `--seal-service SOCKET` taken out of its ccsd command fails the check above.
+    /// Defeat run: the settings template without `seal.socket` fails the check above.
     #[test]
-    fn defeat_run_a_guide_ccsd_without_seal_service_fails_the_remote_seal_check() {
-        let guide = DEPLOY_GUIDE
-            .replace("__NAME__", "demo")
-            .replace("__HOST_DIR__", "/h");
-        let cut = guide.replacen(" --seal-service /h/ccsd/seal.sock", "", 1);
-        assert_ne!(cut, guide, "the guide names --seal-service");
-        let problems = remote_seal_problems(&cut);
-        assert!(
-            problems.iter().any(|p| p.contains("lacks --seal-service:")),
-            "{problems:?}"
+    fn defeat_run_settings_without_the_seal_socket_fail_the_remote_seal_check() {
+        let cut = CRED.replacen("  socket: __HOST_DIR__/ccsd/seal.sock\n", "", 1);
+        assert_ne!(cut, CRED, "the template names seal.socket");
+        assert_eq!(
+            remote_seal_problems(&cred_settings(&cut), &scaffolded(DEPLOY_GUIDE)),
+            ["the settings lack seal.socket"]
         );
     }
 
-    /// Why `guide` does not ship and verify CCSD's audit records so that its journal compacts (feature
-    /// `ccsd-journal-compacts-on-a-melt-deployed-host`, ccsd ADR 0024), or nothing: every first `ccsd` start names
-    /// `--audit-shipper` and `--receipt-issuer-key`, the guide starts `ccsd-audit-sink` and `ccsd-audit-verifier
-    /// --serve` with `--core-socket`, makes the verifier's key with `ccsd-ctl verifier-key create`, states the 60 s
-    /// deadline, the off-host choice and its trade, and no longer says the journal is never compacted.
-    fn audit_shipping_problems(guide: &str) -> Vec<String> {
-        let commands = guide_commands(guide);
+    /// Why the scaffold does not ship and verify CCSD's audit records so that its journal compacts (feature
+    /// `ccsd-journal-compacts-on-a-melt-deployed-host`, ccsd ADR 0024), or nothing: the settings start the sink and
+    /// the verifier before `core`, which gets `--audit-shipper` and `--receipt-issuer-key`. The guide makes the
+    /// verifier's key, states the 60 s deadline, the off-host choice and its trade, and no longer says the journal is
+    /// never compacted.
+    fn audit_shipping_problems(cred: &Settings, guide: &str) -> Vec<String> {
         let mut problems = Vec::new();
-        let first = commands
-            .iter()
-            .find(|c| c[0] == "ccsd" && c.iter().any(|w| w == "--create-store"));
-        match first {
-            None => problems.push("no first ccsd start".to_string()),
-            Some(c) => {
-                for flag in ["--audit-shipper", "--receipt-issuer-key"] {
-                    if !c.iter().any(|w| w == flag) {
-                        problems.push(format!(
-                            "the first ccsd start lacks {flag}: {}",
-                            c.join(" ")
-                        ));
-                    }
+        let at = |role: &str| cred.start.iter().position(|e| e.role == role);
+        match (at("audit-sink"), at("audit-verifier"), at("core")) {
+            (Some(sink), Some(verifier), Some(core)) if sink < verifier && verifier < core => {}
+            order => problems.push(format!("the start order is {order:?}")),
+        }
+        let wanted: [(&str, &[&str]); 3] = [
+            ("core", &["--audit-shipper", "--receipt-issuer-key"]),
+            ("audit-sink", &["--dir", "--socket"]),
+            (
+                "audit-verifier",
+                &[
+                    "--serve",
+                    "--sink",
+                    "--core-socket",
+                    "--core-uid",
+                    "--seed-file",
+                    "--key-id",
+                ],
+            ),
+        ];
+        for (role, flags) in wanted {
+            let args = start_of(cred, role).map_or(&[][..], |e| &e.args);
+            for flag in flags {
+                if !args.iter().any(|a| a == flag) {
+                    problems.push(format!("{role} lacks {flag}"));
                 }
             }
         }
-        let has = |program: &str, flags: &[&str]| {
-            commands
-                .iter()
-                .any(|c| c[0] == program && flags.iter().all(|f| c.iter().any(|w| w == f)))
-        };
-        if !has("ccsd-audit-sink", &["--dir", "--socket"]) {
-            problems.push("no ccsd-audit-sink command".to_string());
-        }
-        if !has(
-            "ccsd-audit-verifier",
-            &[
-                "--serve",
-                "--core-socket",
-                "--core-uid",
-                "--seed-file",
-                "--key-id",
-            ],
-        ) {
-            problems.push("no ccsd-audit-verifier --serve with --core-socket".to_string());
-        }
-        if !guide.contains("ccsd-ctl verifier-key create") {
-            problems.push("no ccsd-ctl verifier-key create".to_string());
+        if !guide.contains("melt cred ctl verifier-key create") {
+            problems.push("no verifier-key create".to_string());
         }
         for (said, why) in [
             ("60 seconds", "the 60 s deadline"),
@@ -2026,49 +2143,47 @@ mod tests {
         problems
     }
 
-    /// Criterion 6 of `ccsd-journal-compacts-on-a-melt-deployed-host`: the guide `melt new` writes ships and
-    /// verifies CCSD's audit records, so that its journal compacts.
+    /// Criterion 6 of `ccsd-journal-compacts-on-a-melt-deployed-host`: what `melt new` writes ships and verifies
+    /// CCSD's audit records, so that its journal compacts.
     #[test]
     fn the_deploy_guide_ships_and_verifies_ccsds_audit_so_its_journal_compacts() {
-        let guide = files(
-            "demo",
-            &MeltSource::default(),
-            false,
-            CiMode::Forgectl,
-            TEST_HOST_DIR,
-        )
-        .unwrap()
-        .into_iter()
-        .find(|(p, _)| p == "docs/deploy.md")
-        .map(|(_, text)| text)
-        .expect("docs/deploy.md is written");
-        assert_eq!(audit_shipping_problems(&guide), Vec::<String>::new());
+        let guide = scaffolded(DEPLOY_GUIDE);
+        assert_eq!(
+            audit_shipping_problems(&cred_settings(CRED), &guide),
+            Vec::<String>::new()
+        );
     }
 
-    /// Defeat run: the guide with `--receipt-issuer-key` taken out of its ccsd start, and with the old Limits line put
-    /// back, fails the check above.
+    /// Defeat run: the settings template without the pinned issuer key, and the guide with the old Limits line put
+    /// back, each fail the check above.
     #[test]
-    fn defeat_run_a_guide_without_the_pinned_issuer_key_fails_the_audit_shipping_check() {
-        let guide = DEPLOY_GUIDE
-            .replace("__NAME__", "demo")
-            .replace("__HOST_DIR__", "/h");
-        let cut = guide.replacen(
-            " \\\n     --receipt-issuer-key \"$(cat /h/ccsd/audit/issuer.key)\"",
+    fn defeat_run_settings_without_the_pinned_issuer_key_fail_the_audit_shipping_check() {
+        let guide = scaffolded(DEPLOY_GUIDE);
+        let cut = CRED.replacen(
+            ",\n      \"--receipt-issuer-key\", \"FILL-IN-RECEIPT-ISSUER-KEY\"",
             "",
             1,
         );
-        assert_ne!(cut, guide, "the guide pins the issuer key");
-        let problems = audit_shipping_problems(&cut);
-        assert!(
-            problems
-                .iter()
-                .any(|p| p.contains("lacks --receipt-issuer-key")),
-            "{problems:?}"
+        assert_ne!(cut, CRED, "the template pins the issuer key");
+        assert_eq!(
+            audit_shipping_problems(&cred_settings(&cut), &guide),
+            ["core lacks --receipt-issuer-key"]
         );
         let stale = format!("{guide}\nThe journal is never compacted.\n");
-        assert!(audit_shipping_problems(&stale)
+        assert!(audit_shipping_problems(&cred_settings(CRED), &stale)
             .iter()
             .any(|p| p.contains("never compacted")));
+    }
+
+    /// CCSD opens a store an unclean stop left only with a responder, so `core` gets the operator as one, and the
+    /// guide names the command that confirms.
+    #[test]
+    fn core_gets_a_responder_and_the_guide_says_how_to_confirm() {
+        let cred = cred_settings(CRED);
+        let core = start_of(&cred, "core").unwrap();
+        assert_eq!(core.args[..2], ["--responder", "1000"]);
+        assert_eq!(cred.users_allow, [1000]);
+        assert!(scaffolded(DEPLOY_GUIDE).contains("`melt cred ctl reconcile confirm`"));
     }
 
     /// `melt/docs/design/deploy.md`'s by-hand paragraph names the daemon's broker supervisor (ccsd ADR 0013).
