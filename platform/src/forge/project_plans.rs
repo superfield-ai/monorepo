@@ -85,6 +85,63 @@ pub struct PlanPrograms {
     pub timeout: Duration,
     /// The deployment's flowd, for every plan service this worker starts. `None` connects none.
     pub flowd: Option<PlanFlowd>,
+    /// Sharp as the composer of every plan service this worker starts. `None` leaves plain Git.
+    pub sharp: Option<PlanSharp>,
+}
+
+// Plan: forge prototype plan section 4.5 and 4.9 step 6, checklist "Next, in order" item 1 (owner decision 23)
+// Intent: every plan service this worker starts composes its candidates with Sharp, by a rule and with no operator
+//         step for a project.
+// Approach: the operator names the `sharp` program once. The plan service runs it (`forgectl-hosted-plan --sharp`), so
+//           ctl links no Sharp crate. Sharp's gate runs a ticket's code, so it needs a sandbox launcher, and Sharp
+//           refuses without one. `gate_by_queue_run` says that flowd's run of the candidate is the gate, and Sharp is
+//           then asked to run none. It needs `flowd`, because nothing else makes that run. Without it and without
+//           `check_sandbox`, a tree that has a gate is refused by Sharp, and the queue's reply says so.
+// Status: implemented, compile only, untested. Off unless the file has `project_plans.sharp`. Ran once on the
+//         development host's demo.
+/// `project_plans.sharp` of the forge's file, checked.
+#[derive(Debug, Clone)]
+pub struct PlanSharp {
+    /// The `sharp` program.
+    pub program: PathBuf,
+    /// flowd's run of a candidate is its gate, and Sharp runs none.
+    pub gate_by_queue_run: bool,
+    /// The sandbox launcher Sharp's own gate runs in (`SHARP_CHECK_SANDBOX`).
+    pub check_sandbox: Option<PathBuf>,
+}
+
+impl PlanSharp {
+    fn check(&self, has_flowd: bool) -> Result<(), String> {
+        if !self.program.is_absolute() || !self.program.is_file() {
+            return Err("project_plans.sharp.program must be the absolute path of a file".to_string());
+        }
+        if self.gate_by_queue_run && !has_flowd {
+            return Err(
+                "project_plans.sharp.gate_by_queue_run needs project_plans.flowd: flowd's run of a candidate is the gate"
+                    .to_string(),
+            );
+        }
+        if self.gate_by_queue_run && self.check_sandbox.is_some() {
+            return Err(
+                "project_plans.sharp takes one of gate_by_queue_run and check_sandbox".to_string(),
+            );
+        }
+        match &self.check_sandbox {
+            Some(path) if !path.is_absolute() || !path.is_file() => Err(
+                "project_plans.sharp.check_sandbox must be the absolute path of a file".to_string(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// One line for the guide: how a candidate is composed and what gates it here.
+    pub fn note(&self) -> &'static str {
+        match (self.gate_by_queue_run, self.check_sandbox.is_some()) {
+            (true, _) => "Sharp composes each candidate (sharp compose-candidate). It runs no compile gate of its own here: the queue's run of the landing workflow on the candidate is the gate.",
+            (false, true) => "Sharp composes each candidate (sharp compose-candidate) and runs its compile gate in a sandbox.",
+            (false, false) => "Sharp composes each candidate (sharp compose-candidate). This server names no sandbox for Sharp's compile gate, so a tree with Cargo.toml, tsconfig.json, go.mod or a gate command in .sharp/policy.toml is refused as composition_failed with sandbox_unavailable.",
+        }
+    }
 }
 
 // Plan: forge prototype plan, owner decision 21 (23 December 2026): a project Platform starts is connected to the
@@ -176,6 +233,9 @@ impl PlanPrograms {
         }
         if let Some(flowd) = &self.flowd {
             flowd.check()?;
+        }
+        if let Some(sharp) = &self.sharp {
+            sharp.check(self.flowd.is_some())?;
         }
         Ok(())
     }
@@ -309,6 +369,11 @@ impl ProjectPlans {
     }
 
     /// What the operator says a step runs in.
+    /// How the plan services this worker starts compose a candidate, for the guide. `None` is plain Git.
+    pub fn composer_note(&self) -> Option<&'static str> {
+        self.settings.sharp.as_ref().map(PlanSharp::note)
+    }
+
     pub fn runner_note(&self) -> Option<&str> {
         self.settings.flowd.as_ref()?.runner_note.as_deref()
     }
@@ -704,6 +769,15 @@ impl ProjectPlans {
                 command
                     .arg("--prototype-only-landing-unprotected-key")
                     .arg(flowd.first_key_id());
+            }
+        }
+        if let Some(sharp) = &self.settings.sharp {
+            command.arg("--sharp").arg(&sharp.program);
+            if sharp.gate_by_queue_run {
+                command.arg("--sharp-gate-by-queue-run");
+            }
+            if let Some(launcher) = &sharp.check_sandbox {
+                command.env("SHARP_CHECK_SANDBOX", launcher);
             }
         }
         command

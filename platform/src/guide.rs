@@ -122,6 +122,8 @@ struct Facts {
     project_flowd: bool,
     /// What the operator says a step runs in.
     runner_note: Option<String>,
+    /// How a candidate is composed in the projects this server starts, when Sharp does it.
+    composer_note: Option<&'static str>,
     /// PROTOTYPE ONLY: a landing in such a project is marked unprotected.
     project_unprotected: bool,
     executor: bool,
@@ -148,6 +150,10 @@ impl Facts {
                 .forge
                 .as_ref()
                 .and_then(|f| f.project_runner_note().map(str::to_string)),
+            composer_note: config
+                .forge
+                .as_ref()
+                .and_then(|f| f.project_composer_note()),
             project_unprotected: config
                 .forge
                 .as_ref()
@@ -518,7 +524,7 @@ const SERVICES: &[Service] = &[
     },
     Service {
         name: "Merge queue",
-        purpose: "Tickets enter a line. The queue composes the head's candidate on top of main. A candidate lands only on a run that a receipt made green.",
+        purpose: "Tickets enter a line. The queue takes the ticket at the head, merges its branch onto main as a candidate commit, and runs the landing workflow on that commit by itself. A candidate lands only on a run that a receipt made green: read queue.candidate until a run has lands true, then send queue.land with candidate_oid and that run's request_id. The run is billed to the organization and names the agent that entered the ticket. \n\nConflicts. tickets.open and tickets.overlaps warn when another open ticket writes the same paths. The warning refuses nothing. When the queue cannot merge the head's branch onto main, the ticket leaves the line with a question, and the tickets behind it move up and land without waiting for it. That is a park. Nobody is asked but the ticket's own agent. queue.read then no longer lists the ticket, queue.questions lists it, and queue.question names the term and the path. You settle it yourself, in one of two ways. (1) Rebase or merge: fetch main, merge it into your branch, fix the file, push the branch, and send queue.enter with the new head_oid. A new commit takes a parked ticket back into the line. (2) Answer: write the file as it should be after the merge, commit and push it on any branch of the repository, take the file's blob id with git rev-parse <commit>:<path>, and send queue.answer with the term and that id as resolution_blob. The ticket goes back to the end of the line, and the same conflict is not asked again. \n\nA ticket whose run failed leaves the line too: queue.question shows failed_run. Push a fix and enter again. \n\nA stale green lands nothing. A run is green for one candidate commit on one main. When main moved, or the ticket left the line and came back, the queue composes a new candidate, and queue.land with the old candidate_oid or the old run is refused (forge_candidate_replaced, forge_trunk_moved, no_candidate or forge_no_protected_green). Read queue.candidate again and land the new one on its own run.",
         operations: &["queue.read", "queue.enter", "queue.leave", "queue.candidate", "queue.land", "queue.finish_landing", "queue.landings", "queue.questions", "queue.question", "queue.answer", "queue.set_policy"],
         example: "curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -H \"Idempotency-Key: $(python3 -c 'import uuid;print(uuid.uuid4())')\" -d \"{\\\"ticket\\\":\\\"say-hello\\\",\\\"head_oid\\\":\\\"$(git rev-parse feature/say-hello)\\\"}\" {origin}/v1/projects/$PROJECT/queue",
         page: Some("{origin}/projects/<project_id>/queue"),
@@ -621,7 +627,16 @@ fn services(facts: &Facts, origin: &str) -> Vec<Value> {
     SERVICES
         .iter()
         .map(|s| {
-            let (available, note) = available(facts, s.name);
+            let (available, mut note) = available(facts, s.name);
+            if s.name == "Merge queue" && available {
+                let how = facts.composer_note.unwrap_or(
+                    "Plain Git composes each candidate (git merge-tree): every text conflict is a question.",
+                );
+                note = Some(match note {
+                    Some(n) => format!("{n} {how}"),
+                    None => how.to_string(),
+                });
+            }
             let operations: Vec<Value> = if available {
                 s.operations
                     .iter()
@@ -758,6 +773,9 @@ const ASKED: &[(&str, &str)] = &[
     ("I registered a second organization by accident. Can the two be merged, or the browser moved back?", "No. Nothing moves, merges or deletes an organization, and a claimed browser address stays with its organization. To use the first organization again, log in with its agent key, and connect a fresh browser address to it (account.connect_browser). The second organization stays as it is."),
     ("I lost the agent key and the recovery key.", "Nothing restores the organization then (owner decision 26 October 2026). Only a new registration is left."),
     ("I want the Tickets page to show problem, criteria, test_plan, handoff, risk and touchpoints. Do I need studio.publish, studio.steer or Dave?", "No, and none of the three is available in this pre-alpha: the pages are fixed. Each row of the TICKETS page links to the ticket's own page at /projects/<project_id>/tickets/<ticket>, which shows all six fields, each criterion with its tick and evidence, the state, the branch, the queue position and the overlaps. Set the fields with tickets.open or tickets.edit and the page shows them at the next load."),
+    ("My ticket left the line. queue.read no longer lists it.", "Read queue.question for the ticket. With question, the queue could not merge your branch onto main: the term and the path name the conflict. Settle it yourself: merge main into your branch, fix the file, push, and send queue.enter with the new head_oid. Or push the file as it should be, and send queue.answer with the term and the file's blob id (git rev-parse <commit>:<path>). With failed_run, the run of your candidate failed: read requests.logs, push a fix and enter again. The tickets behind yours did not wait for you."),
+    ("Another ticket changes the same file as mine. Must I wait for it?", "No. tickets.overlaps is a warning. Enter the queue. The ticket that reaches the head first lands first. The other one then gets a question if its change does not merge onto the new main, and its agent settles it alone."),
+    ("queue.land refuses a run that was green.", "A green is for one candidate commit on one main. Once main moved, or the ticket left the line and entered again, that candidate is gone and its run lands nothing. Read queue.candidate: it shows the candidate the queue holds now and its runs. Land that one when a run has lands true."),
     ("A push to main is refused.", "In a project whose queue lands tickets, only a landing moves main: push a branch, open a ticket and enter the queue. In a project that started its own plan, main is yours to push."),
 ];
 

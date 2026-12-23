@@ -202,6 +202,7 @@ pub fn follow(op: &str) -> &'static [Hint] {
         "queue.enter" => &[
             Hint { op: "queue.read", when: "where the ticket stands in the line" },
             Hint { op: "queue.candidate", when: "the candidate the queue composed for it, and its runs" },
+            Hint { op: "queue.question", when: "when the line no longer lists the ticket: the conflict or the failed run that took it out" },
             Hint { op: "workflows.list", when: "the workflows that can test it" },
         ],
         "queue.candidate" => &[
@@ -218,8 +219,9 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "queue.enter", when: "enter it again at the new head" },
         ],
         "queue.questions" | "queue.question" => &[
-            Hint { op: "git.push", when: "push a blob with the resolved text" },
-            Hint { op: "queue.answer", when: "answer with the term and that blob's id" },
+            Hint { op: "git.push", when: "push a commit, on any branch, that holds the file as it should be after the merge" },
+            Hint { op: "queue.answer", when: "answer with the term and that file's blob id (git rev-parse <commit>:<path>)" },
+            Hint { op: "queue.enter", when: "or merge main into the ticket's branch, fix the file, push, and enter at the new head_oid" },
         ],
         "queue.answer" | "queue.set_policy" | "queue.landings" | "queue.set_landing_workflow" => {
             &[Hint { op: "queue.read", when: "the line as it is now" }]
@@ -412,8 +414,20 @@ pub const ADVICE: &[Advice] = &[
       &[h("queue.candidate", "read the candidate's runs"), h("ci.submit", "run the landing workflow on the candidate's commit")], None),
     a("candidate_name_taken", "Another candidate holds this name.", &[h("queue.read", "the line as it is now")], None),
     a("dependency_not_ahead", "The ticket depends on one that is not ahead of it in the line.", &[h("queue.read", "the line and what each ticket waits for")], None),
-    a("composition_failed", "The queue could not merge the ticket onto main.",
-      &[h("queue.questions", "the conflict to answer"), h("queue.leave", "or leave, rebase the branch on main, push and enter again")], None),
+    a("composition_failed", "The queue could not compose a candidate. The detail is the composer's own reason. With sandbox_unavailable, Sharp's compile gate has no sandbox on this server, and nothing merged in its place: only whoever runs this server can change that. Any other detail is about the branches.",
+      &[h("queue.questions", "a conflict to answer, if the ticket left the line"), h("queue.leave", "or leave, merge main into the branch, push and enter again")], None),
+    a("question_open", "The ticket is out of the line with an open question: the queue could not merge its branch onto main.",
+      &[h("queue.question", "the term and the path of the conflict"), h("queue.answer", "answer with the term and the blob id of the file as it should be, pushed on any branch"), h("queue.enter", "or merge main into the branch, fix the file, push, and enter at the new head_oid")], None),
+    a("no_such_question", "The ticket has no open question with this term. It may be answered already, or the queue composed again and named a new term.",
+      &[h("queue.question", "the open question, if any"), h("queue.read", "the line, if the ticket is back in it")], None),
+    a("resolution_missing", "resolution_blob is not a blob in the repository. Commit the file as it should be, push the commit on any branch, and send the id that git rev-parse <commit>:<path> prints.",
+      &[h("git.push", "push a commit that holds the file"), h("queue.answer", "then answer with that blob id")], None),
+    a("line_changed", "A ticket of this candidate left the line or its branch moved, so this candidate is gone and its green run lands nothing.",
+      &[h("queue.candidate", "read the candidate the queue holds now"), h("queue.land", "land that one when a run has lands true")], None),
+    a("trunk_moved", "main moved since this candidate's run, so the run is stale and lands nothing.",
+      &[h("queue.candidate", "read the candidate the queue composed on the new main"), h("queue.land", "land that one when a run has lands true")], None),
+    a("candidate_replaced", "The queue holds another candidate for this ticket now. The one you named, and any green run of it, lands nothing.",
+      &[h("queue.candidate", "read the new candidate and its runs"), h("queue.land", "land it when a run has lands true")], None),
     a("run_failed", "The run failed.", &[h("requests.logs", "its logs"), h("queue.leave", "leave the line, push a fix and enter again")], None),
     // ---- Workflows and CI ----
     a("forge_workflow_registration_unbuilt", "This project's plan service has no flowd behind it, so it registers and runs no workflow. The tickets and the queue's line work without one.",

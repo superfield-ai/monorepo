@@ -89,6 +89,13 @@
 //! its tickets and its queue. It has no flowd, so it registers no workflow, runs no queue of its own and lands nothing.
 //! Without the field a project the file does not name is refused, as before.
 //!
+//! `project_plans.sharp` is optional (forge prototype plan section 4.5, checklist "Next, in order" item 1):
+//! `{ "program": "/usr/bin/sharp", "gate_by_queue_run": true }`. With it every plan service this worker starts composes
+//! its candidates with Sharp (`forgectl-hosted-plan --sharp`). Without it plain Git composes. Sharp's compile gate runs a
+//! ticket's code, so it runs only in the sandbox launcher that `check_sandbox` names, and Sharp refuses a tree that has a
+//! gate without one. `gate_by_queue_run` says instead that flowd's run of the candidate is the gate: Sharp runs none,
+//! and it needs `project_plans.flowd`. The two exclude each other.
+//!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
 //!
@@ -180,6 +187,20 @@ struct FileProjectPlans {
     /// The deployment's flowd, for every plan service this worker starts (owner decision 21). Absent connects none.
     #[serde(default)]
     flowd: Option<FilePlanFlowd>,
+    /// Sharp composes the candidates of every plan service this worker starts. Absent leaves plain Git.
+    #[serde(default)]
+    sharp: Option<FilePlanSharp>,
+}
+
+/// `project_plans.sharp`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePlanSharp {
+    program: PathBuf,
+    #[serde(default)]
+    gate_by_queue_run: bool,
+    #[serde(default)]
+    check_sandbox: Option<PathBuf>,
 }
 
 /// `project_plans.flowd`.
@@ -588,6 +609,11 @@ impl ForgeConfig {
                         runner_note: f.runner_note,
                         gate_socket: f.gate_socket,
                     }),
+                    sharp: p.sharp.map(|s| super::project_plans::PlanSharp {
+                        program: s.program,
+                        gate_by_queue_run: s.gate_by_queue_run,
+                        check_sandbox: s.check_sandbox,
+                    }),
                 };
                 settings.check()?;
                 Some(ProjectPlans::new(settings))
@@ -633,6 +659,11 @@ impl ForgeConfig {
     pub fn may_run_queues(&self) -> bool {
         self.projects.values().any(|p| p.runs_queue)
             || self.project_plans.as_ref().is_some_and(|p| p.has_flowd())
+    }
+
+    /// How a candidate of such a project is composed, when Sharp does it. `None` is plain Git.
+    pub fn project_composer_note(&self) -> Option<&'static str> {
+        self.project_plans.as_ref()?.composer_note()
     }
 
     /// What the operator says a step of such a project runs in.
