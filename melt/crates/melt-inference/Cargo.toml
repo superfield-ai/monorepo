@@ -21,11 +21,6 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
 tokio = { version = "=1.54.1", features = ["time"] }
 zeroize = "=1.9.0"
-# PDF text extraction for grounding (src/pdf.rs). Untrusted input: src/pdf.rs bounds size, pages, inflated bytes and time.
-# Default features off, and never `font_embedding`: lopdf 0.42 linked ttf-parser (RUSTSEC-2026-0192, unmaintained),
-# 0.45 and later do not. tests/no_ttf_parser.rs holds it (melt/docs/decisions.md, 2026-11-06).
-lopdf = { version = "=0.47.0", default-features = false }
-flate2 = "=1.1.9"
 # The provisional import (option D, melt/docs/decisions.md 2026-11-04). Off by default. Only src/bought.rs names it.
 rig-core = { version = "=0.46.0", default-features = false, optional = true }
 

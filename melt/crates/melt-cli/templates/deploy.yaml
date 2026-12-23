@@ -1,6 +1,6 @@
 # The full deploy spec of __NAME__: `melt deploy deploy/deploy.yaml`. The first deploy is in docs/deploy.md.
 #
-# Order, by `after`: the initdb job, then the postgres service, then the seed job, then the server, then the worker.
+# Order, by `after`: the initdb job, then the postgres service, then the schema job, then the server, then the worker.
 # Limits of melt deploy today: every workload is on the host network, every address is 127.0.0.1, and the whole
 # release runs on one host. No secret value is in this file. A secret is a host file, mounted at /run/secrets/<name>.
 # A database password is never a file: it is held by CCSD, and each workload with a `database` block reaches Postgres
@@ -31,17 +31,17 @@ jobs:
     volumes_of: postgres
     volumes: { data: /var/lib/postgresql/data }
     skip_if_exists: /var/lib/postgresql/data/PG_VERSION
-  - name: seed
+  - name: schema
     after: postgres
     image: registry.example/__NAME__-migrate:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
     layout: __HOST_DIR__/images/__NAME__-migrate
     entrypoint: [/app/melt]
-    args: [migrate, seed, --file, /app/web/seed.json]
+    args: [migrate, schema, --file, /app/web/schema.json]
     user: "65532:65532"
     network: host
     timeout_secs: 300
     # The admin role, through its own CCSD Postgres broker. melt deploy sets MELT_DB_* from this block.
-    database: { role: postgres, name: superfield_app, endpoint: __HOST_DIR__/ccsd/pg/seed, socket: 5432 }
+    database: { role: postgres, name: superfield_app, endpoint: __HOST_DIR__/ccsd/pg/schema, socket: 5432 }
 services:
   - name: postgres
     after: initdb
@@ -73,7 +73,7 @@ services:
         deadline_secs: 120,
       }
   - name: server
-    after: seed
+    after: schema
     image: registry.example/__NAME__-server:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
     layout: __HOST_DIR__/images/__NAME__-server
     entrypoint: [/app/__NAME__-server]

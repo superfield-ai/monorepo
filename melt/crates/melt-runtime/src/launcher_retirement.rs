@@ -84,7 +84,7 @@ pub const LAUNCHER_INVENTORY: &[LauncherItem] = &[
         disposition: Disposition::MovedToFastenv,
     },
     LauncherItem {
-        path: "melt/crates/melt-runtime/src/testpg.rs, testmail.rs and testrt.rs",
+        path: "melt/crates/melt-runtime/src/testpg.rs and testrt.rs",
         disposition: Disposition::RetainAsProviderClient,
     },
     LauncherItem {

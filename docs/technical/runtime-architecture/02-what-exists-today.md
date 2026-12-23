@@ -8,7 +8,7 @@ The design starts from code that runs, not from a blank page. This baseline was 
 - Its own OCI image layout store and a distribution client. Pull by digest only. Every blob hashed on read.
 - A default seccomp filter, Docker's default capability set, `close_range` of inherited descriptors, a read-only root, and a child that allocates nothing between `clone` and `execve`.
 - Lifecycle spans and cgroup gauges through `anomaly` (`usage.rs`, `telemetry.rs`).
-- Used by `melt deploy`, `testpg`, `testmail`, and Platform's deploy tests. CI runs it on the unprivileged tier as uid 1003 with no grant.
+- Used by `melt deploy`, `testpg`, and Platform's deploy tests. CI runs it on the unprivileged tier as uid 1003 with no grant.
 - Design: `melt/docs/design/runtime.md` and `runtime-unprivileged.md`.
 
 ## fastenv

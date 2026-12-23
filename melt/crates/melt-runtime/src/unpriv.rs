@@ -406,7 +406,7 @@ pub(crate) fn launch(l: Launch<'_>) -> Result<Container> {
     }
     let dir = l.containers.join(&l.id);
     let volumes: Vec<String> = process
-        .and_then(|p| p.volumes().clone())
+        .and_then(|p| p.volumes.clone())
         .unwrap_or_default()
         .iter()
         .map(|v| v.trim_matches('/').to_string())
@@ -462,7 +462,7 @@ fn start(
 
     // The environment: the image's, then the spec's, with the image's own PATH moved into the tree.
     let mut env: Vec<(String, String)> = Vec::new();
-    for kv in process.and_then(|p| p.env().clone()).unwrap_or_default() {
+    for kv in process.and_then(|p| p.env.clone()).unwrap_or_default() {
         if let Some((k, v)) = kv.split_once('=') {
             set_env(&mut env, k, v);
         }
@@ -544,7 +544,7 @@ fn start(
     cmd.args(&argv[1..]);
     cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     let workdir = process
-        .and_then(|p| p.working_dir().clone())
+        .and_then(|p| p.working_dir.clone())
         .filter(|w| w.starts_with('/') && w != "/")
         .and_then(|w| plain::resolve_in(root, &w))
         .filter(|p| p.is_dir())
@@ -1056,7 +1056,7 @@ mod tests {
 
     #[test]
     fn an_entrypoint_override_drops_the_image_command() {
-        let config: oci_spec::image::Config =
+        let config: fastenv::oci_image::Config =
             serde_json::from_str(r#"{"Entrypoint":["docker-entrypoint.sh"],"Cmd":["postgres"]}"#)
                 .unwrap();
         let c = Some(&config);

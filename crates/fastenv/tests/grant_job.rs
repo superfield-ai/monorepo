@@ -24,6 +24,9 @@
 // - `the_shipped_serve_grants_one_job_and_denies_another`
 // - `a_job_token_holds_no_replica_family`
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -136,6 +139,8 @@ struct Rig {
 }
 
 fn rig(tag: &str, rec: Record) -> Rig {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let root = private_dir(tag);
     let host = fixture::Host::new(&root.path().join("host")).unwrap();
     let job = root.path().join("job");
@@ -574,7 +579,7 @@ fn run_grant_cli(
     ttl: u64,
     out: &Path,
 ) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    Command::new(fastenv_bin::path())
         .arg("grant-job")
         .arg("--wire-config")
         .arg(cfg)
@@ -646,7 +651,7 @@ fn the_shipped_serve_grants_one_job_and_denies_another() {
         return;
     }
     let v1 = dir.path().join("v1.sock");
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    let mut serve = Command::new(fastenv_bin::path())
         .arg("serve")
         .arg("--wire-config")
         .arg(&cfg)

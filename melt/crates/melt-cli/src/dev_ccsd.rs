@@ -9,8 +9,8 @@
 //! by that service (ccsd ADR 0022: no software seal is left, feature `ccsd-software-seal-retired`), applies the policy [`policy_for`] derives from the
 //! spec, imports a generated admin password over the daemon's socket, starts one admin broker per admin endpoint,
 //! each with its session renewed, and hands `ccsd` its fastenv watcher token. The admin password is in no file,
-//! argument or environment variable: it is made in memory, sent over the socket and zeroized. The melt binary links no
-//! ccsd crate, so `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service` are programs on `PATH`, and the policy's canonical encoding
+//! argument or environment variable: it is made in memory, sent over the socket and zeroized. This stage does not start
+//! `melt cred` yet, so `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service` are programs on `PATH`, and the policy's canonical encoding
 //! stays in `ccsd-ctl`. [`CcsdGuard`] ends every process and removes `<root>/ccsd`, on drop too.
 //!
 //! With `--first-admin` the stage also imports the first administrator's password ([`FirstAdmin`]), which only the

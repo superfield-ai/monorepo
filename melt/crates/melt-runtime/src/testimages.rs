@@ -6,13 +6,12 @@
 
 use std::path::PathBuf;
 
-use crate::{plain, testmail, testpg};
+use crate::{plain, testpg};
 
 /// Each reference names its image by digest. The tag is for people.
 pub const PINNED: &[&str] = &[
     testpg::IMAGE,
     testpg::PGVECTOR_IMAGE,
-    testmail::IMAGE,
     // What ctl's container tests run (`ctl-import-ci-lane`).
     "registry-1.docker.io/library/alpine:3@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6",
     "registry-1.docker.io/library/docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c",
@@ -71,7 +70,7 @@ mod tests {
 
     #[test]
     fn the_pinned_list_holds_every_helper_pin() {
-        for pin in [testpg::IMAGE, testpg::PGVECTOR_IMAGE, testmail::IMAGE] {
+        for pin in [testpg::IMAGE, testpg::PGVECTOR_IMAGE] {
             assert!(
                 PINNED.contains(&pin),
                 "testimages::PINNED lacks the helper pin {pin}"

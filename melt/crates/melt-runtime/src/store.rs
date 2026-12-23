@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oci_spec::image::{Config, Descriptor, ImageConfiguration, ImageIndex, ImageManifest};
+use fastenv::oci_image::{Config, Descriptor, ImageConfiguration, ImageIndex, ImageManifest};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, Result};
@@ -73,7 +73,7 @@ pub struct ResolvedImage {
 
 impl ResolvedImage {
     pub(crate) fn process(&self) -> Option<&Config> {
-        self.config.config().as_ref()
+        self.config.config.as_ref()
     }
 
     /// Every blob this image needs, the top digest included.
@@ -291,14 +291,14 @@ impl ImageStore {
         match parse_top(&bytes, digest)? {
             Top::Index(index) => {
                 let chosen = select_platform(&index, digest)?;
-                self.fetch(src, &descriptor_digest(&chosen)?, Some(chosen.size()), caps)
+                self.fetch(src, &descriptor_digest(&chosen)?, Some(chosen.size), caps)
             }
             Top::Manifest(manifest) => {
-                let config = manifest.config();
+                let config = &manifest.config;
                 let layers = layers_of(&manifest)?;
                 let config_digest = descriptor_digest(config)?;
                 // Refuse by the declared sizes before any blob is requested.
-                let mut total = config.size();
+                let mut total = config.size;
                 for layer in &layers {
                     if layer.size > caps.blob {
                         return Err(Error::Invalid(format!(
@@ -318,7 +318,7 @@ impl ImageStore {
                     self.put_verified(
                         &mut src.blob(&config_digest)?,
                         &config_digest,
-                        Some(config.size()),
+                        Some(config.size),
                         MANIFEST_LIMIT,
                     )?;
                 }
@@ -347,12 +347,11 @@ impl ImageStore {
                     current = descriptor_digest(&select_platform(&index, &current)?)?;
                 }
                 Top::Manifest(manifest) => {
-                    let config_digest = descriptor_digest(manifest.config())?;
+                    let config_digest = descriptor_digest(&manifest.config)?;
                     let config_bytes = self.read_verified(&config_digest)?;
-                    let config = ImageConfiguration::from_reader(&config_bytes[..])
+                    let config = serde_json::from_slice::<ImageConfiguration>(&config_bytes)
                         .map_err(|e| Error::Invalid(format!("config {config_digest}: {e}")))?;
-                    let os = config.os().to_string();
-                    let arch = config.architecture().to_string();
+                    let (os, arch) = (&config.os, &config.architecture);
                     if os != "linux" || arch != host_arch() {
                         return Err(Error::Unsupported(format!(
                             "image {digest} is for {os}/{arch}, and this host is linux/{}",
@@ -413,11 +412,11 @@ pub(crate) fn parse_top(bytes: &[u8], digest: &Digest) -> Result<Top> {
         .unwrap_or("");
     let is_index = INDEX_TYPES.contains(&media) || value.get("manifests").is_some();
     if is_index {
-        ImageIndex::from_reader(bytes)
+        serde_json::from_slice::<ImageIndex>(bytes)
             .map(|i| Top::Index(Box::new(i)))
             .map_err(|e| Error::Invalid(format!("index {digest}: {e}")))
     } else if value.get("layers").is_some() {
-        ImageManifest::from_reader(bytes)
+        serde_json::from_slice::<ImageManifest>(bytes)
             .map(|m| Top::Manifest(Box::new(m)))
             .map_err(|e| Error::Invalid(format!("manifest {digest}: {e}")))
     } else {
@@ -428,16 +427,15 @@ pub(crate) fn parse_top(bytes: &[u8], digest: &Digest) -> Result<Top> {
 }
 
 pub(crate) fn descriptor_digest(d: &Descriptor) -> Result<Digest> {
-    Ok(Digest::parse(d.digest().as_ref())?)
+    Ok(Digest::parse(d.digest.as_str())?)
 }
 
 pub(crate) fn layers_of(manifest: &ImageManifest) -> Result<Vec<Layer>> {
     manifest
-        .layers()
+        .layers
         .iter()
         .map(|d| {
-            let media = d.media_type().to_string();
-            let compression = match media.as_str() {
+            let compression = match d.media_type.as_str() {
                 "application/vnd.oci.image.layer.v1.tar"
                 | "application/vnd.oci.image.layer.nondistributable.v1.tar" => Compression::None,
                 "application/vnd.oci.image.layer.v1.tar+gzip"
@@ -446,19 +444,19 @@ pub(crate) fn layers_of(manifest: &ImageManifest) -> Result<Vec<Layer>> {
                 m if m.contains("zstd") => {
                     return Err(Error::Unsupported(format!(
                         "layer {} is zstd compressed ({m}); rebuild the image with gzip layers",
-                        d.digest()
+                        d.digest
                     )))
                 }
                 m => {
                     return Err(Error::Unsupported(format!(
                         "layer {} has media type {m:?}",
-                        d.digest()
+                        d.digest
                     )))
                 }
             };
             Ok(Layer {
                 digest: descriptor_digest(d)?,
-                size: d.size(),
+                size: d.size,
                 compression,
             })
         })
@@ -478,10 +476,10 @@ pub(crate) fn host_arch() -> &'static str {
 
 pub(crate) fn select_platform(index: &ImageIndex, digest: &Digest) -> Result<Descriptor> {
     let mut seen = Vec::new();
-    for d in index.manifests() {
-        match d.platform() {
+    for d in &index.manifests {
+        match &d.platform {
             Some(p) => {
-                let (os, arch) = (p.os().to_string(), p.architecture().to_string());
+                let (os, arch) = (&p.os, &p.architecture);
                 if os == "linux" && arch == host_arch() {
                     return Ok(d.clone());
                 }
@@ -492,12 +490,12 @@ pub(crate) fn select_platform(index: &ImageIndex, digest: &Digest) -> Result<Des
     }
     // An index of exactly one manifest with no platform, as some layout writers emit, means that manifest.
     let unlabelled: Vec<&Descriptor> = index
-        .manifests()
+        .manifests
         .iter()
-        .filter(|d| d.platform().is_none())
+        .filter(|d| d.platform.is_none())
         .collect();
     if let [only] = unlabelled.as_slice() {
-        if index.manifests().len() == 1 {
+        if index.manifests.len() == 1 {
             return Ok((*only).clone());
         }
     }
@@ -659,6 +657,134 @@ mod tests {
         let (src, top) = fake(&layers, blobs());
         store.fetch(&src, &top, None, caps(16 * MIB)).unwrap();
         assert!(layers.iter().all(|(d, _)| store.has_blob(d)));
+    }
+
+    /// A source whose one top document is `document`, holding no blob.
+    fn only(document: &serde_json::Value) -> (Fake, Digest) {
+        let bytes = serde_json::to_vec(document).unwrap();
+        let top = Digest::of(&bytes);
+        (
+            Fake {
+                manifests: HashMap::from([(top.clone(), bytes)]),
+                blobs: HashMap::new(),
+                endless: None,
+                asked: Mutex::new(Vec::new()),
+            },
+            top,
+        )
+    }
+
+    #[test]
+    fn a_malformed_document_is_refused_before_any_blob_is_requested() {
+        let descriptor = |digest: String, size: serde_json::Value| {
+            serde_json::json!({
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": digest,
+                "size": size,
+                "platform": {"os": "linux", "architecture": host_arch()},
+            })
+        };
+        let index_of = |digest: String| serde_json::json!({"schemaVersion": 2, "manifests": [descriptor(digest, 1.into())]});
+        let good = Digest::of(b"a blob").to_string();
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "config": descriptor(good.clone(), 1.into()),
+            "layers": [descriptor(good.clone(), "1".into())],
+        });
+        for (case, document) in [
+            ("malformed digest", index_of("sha256:short".into())),
+            (
+                "sha512 digest",
+                index_of(format!("sha512:{}", "a".repeat(128))),
+            ),
+            ("string layer size", manifest),
+        ] {
+            let (src, top) = only(&document);
+            let dir = Scratch::new();
+            let store = ImageStore::open(&dir.0).unwrap();
+            assert!(
+                store
+                    .fetch(&src, &top, None, ImportCaps::default())
+                    .is_err(),
+                "{case}"
+            );
+            assert!(
+                src.asked.lock().unwrap().is_empty(),
+                "{case}: a blob was requested"
+            );
+            assert_eq!(
+                store.blobs().unwrap(),
+                vec![top],
+                "{case}: only the document itself is stored"
+            );
+            assert_eq!(
+                fs::read_dir(dir.0.join("layers")).unwrap().count(),
+                0,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configuration_without_rootfs_is_refused_by_resolve() {
+        let dir = Scratch::new();
+        let store = ImageStore::open(&dir.0).unwrap();
+        let put = |bytes: &[u8]| {
+            let digest = Digest::of(bytes);
+            store
+                .put_verified(&mut Cursor::new(bytes), &digest, None, MANIFEST_LIMIT)
+                .unwrap();
+            digest
+        };
+        let image = |config: serde_json::Value| {
+            let config = serde_json::to_vec(&config).unwrap();
+            let manifest = serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                           "digest": put(&config).to_string(), "size": config.len()},
+                "layers": [],
+            });
+            put(&serde_json::to_vec(&manifest).unwrap())
+        };
+        let mut config = serde_json::json!({"architecture": host_arch(), "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": []}});
+        store.resolve(&image(config.clone())).unwrap();
+        config.as_object_mut().unwrap().remove("rootfs");
+        match store.resolve(&image(config)) {
+            Err(Error::Invalid(m)) => assert!(m.contains("rootfs"), "{m}"),
+            other => panic!("expected the rootfs refusal, got {other:?}"),
+        }
+    }
+
+    /// The two indexes a real registry served (the fixtures of `fastenv::oci_image`).
+    #[test]
+    fn the_recorded_indexes_select_this_hosts_manifest() {
+        let docker: &[u8] = include_bytes!(
+            "../../../../crates/fastenv/tests/fixtures/oci/d6db42a4fc258fec0948b1ae7b579fd06947cc92087c162ec0597972a6c36850.blob"
+        );
+        let oci: &[u8] = include_bytes!(
+            "../../../../crates/fastenv/tests/fixtures/oci/294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6.blob"
+        );
+        let (docker_want, oci_want) = match host_arch() {
+            "amd64" => ("beb3cfe6ec69", "d56c381f961d"),
+            "arm64" => ("2c860adb6c25", "260479a1cfaf"),
+            other => panic!("no recorded choice for {other}"),
+        };
+        for (bytes, want) in [(docker, docker_want), (oci, oci_want)] {
+            let digest = Digest::of(bytes);
+            let Top::Index(index) = parse_top(bytes, &digest).unwrap() else {
+                panic!("not an index");
+            };
+            let chosen = select_platform(&index, &digest).unwrap();
+            assert!(
+                chosen
+                    .digest
+                    .as_str()
+                    .starts_with(&format!("sha256:{want}")),
+                "{}",
+                chosen.digest
+            );
+        }
     }
 
     #[test]

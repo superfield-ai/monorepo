@@ -670,14 +670,27 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
     edges_nodes=$(mktemp)
     git ls-files '*package.json' | grep -v node_modules >"$edges_nodes" || true
     python3 ci/affected-packages.py --metadata "$edges_meta" --nodes "$edges_nodes" --check-builds
-    rm -f "$edges_meta" "$edges_nodes"
+    # The default fastenv program builds from main.rs of crates/fastenv, in package fastenv-cli: the CI package list
+    # holds that package, and a change to main.rs selects it (fastenv-cli-own-package-no-clap-in-library).
+    # shellcheck source=../ci/select-packages.sh
+    . ci/select-packages.sh
+    ci_list=$(list_ci_packages)
+    grep -qx fastenv-cli <<<"$ci_list" || { echo "fastenv-cli is not in the CI package list" >&2; exit 1; }
+    echo crates/fastenv/src/main.rs >"$edges_nodes.changed"
+    main_rs=$(python3 ci/affected-packages.py --metadata "$edges_meta" --nodes "$edges_nodes" \
+      --changed "$edges_nodes.changed" --scope "$(paste -sd, <<<"$ci_list")" 2>/dev/null)
+    grep -qxE 'fastenv-cli|ALL' <<<"$main_rs" || {
+      echo "a change to crates/fastenv/src/main.rs does not select fastenv-cli" >&2
+      exit 1
+    }
+    rm -f "$edges_meta" "$edges_nodes" "$edges_nodes.changed"
   fi
 
   if step "fastenv release build" check; then
     # Every other step builds with debug assertions on, so code that compiles only with them (an unguarded use of the
     # debug-only `wire_server::Defeat`) would reach main unseen and break every release build
     # (`fastenv-release-build-compiles`).
-    cargo build --release --locked -p fastenv
+    cargo build --release --locked -p fastenv -p fastenv-cli
   fi
 
   if step "fastenv manifest gate" check; then
@@ -685,7 +698,7 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
     # report a false green. It reads one file and needs no database or network. It runs the default
     # build: `manifest` and its static gate (`manifest_lint`) stay out of the `redesign-pending` feature
     # (docs/engineering-strategy.md section 8, "Orphan code decisions").
-    cargo run -q -p fastenv --bin fastenv -- lint-manifest crates/fastenv/docs/examples/monorepo-ci.manifest.json
+    cargo run -q -p fastenv-cli --bin fastenv -- lint-manifest crates/fastenv/docs/examples/monorepo-ci.manifest.json
   fi
 
   if step "fastenv host grant selftest" check; then
