@@ -1892,9 +1892,65 @@ impl Forge {
 
     /// One page for a paired browser with the project reader role. Each read keeps its own answer, so a plan service
     /// that is down prints as unavailable and the rest of the page still shows.
+    /// The page of one ticket (owner decision 20). An unknown ticket is no page. Every other failed read prints as
+    /// unavailable in its own part of the page.
+    fn ticket_page(&self, who: &Who, input: &Value) -> Result<Answer, Answer> {
+        let (project, _) = self.project(who, text(input, "project"))?;
+        let id = text(input, "ticket");
+        let plan = self.plan(&project);
+        let detail = plan
+            .clone()
+            .and_then(|plan| plan.detail(&project, id));
+        let unknown = |e: &ForgeError| match e {
+            ForgeError::Refused { status, code, .. } => *status == 404 || code == "unknown_ticket",
+            _ => false,
+        };
+        if detail.as_ref().is_err_and(unknown) {
+            return Err(dave::not_found());
+        }
+        let place = plan.and_then(|plan| plan.line(&project)).map(|line: Vec<QueueEntry>| {
+            let of = line.len();
+            line.into_iter().enumerate().find(|(_, e)| e.ticket == id).map(|(i, e)| {
+                pages::QueuePlace { position: i + 1, of, head_oid: e.head_oid, waits_for: e.waits_for }
+            })
+        });
+        let overlaps = match self.overlaps(&project, id) {
+            Ok(doc) => {
+                let mut found = Vec::new();
+                for o in doc["overlaps"].as_array().into_iter().flatten() {
+                    let other = o["ticket"].as_str().unwrap_or("").to_string();
+                    for p in o["paths"].as_array().into_iter().flatten() {
+                        found.push((other.clone(), p.as_str().unwrap_or("").to_string()));
+                    }
+                }
+                let not_compared = doc["not_compared"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .collect();
+                Ok((found, not_compared))
+            }
+            Err((_, why)) => Err(ForgeError::failed(
+                "forge_overlaps_unavailable",
+                why["detail"].as_str().or(why["error"].as_str()).unwrap_or("the comparison failed"),
+            )),
+        };
+        let rows = pages::TicketRows {
+            detail: detail.map_err(printable),
+            place: place.map_err(printable),
+            overlaps: overlaps.map_err(printable),
+        };
+        let html = pages::ticket_html(project.project, &rows).map_err(refusal)?;
+        Ok((200, json!({ "html": html })))
+    }
+
     fn page(&self, who: &Who, input: &Value) -> Result<Answer, Answer> {
         // A page is for a person. An agent reads the API.
         who.address.as_ref().ok_or_else(dave::not_found)?;
+        if text(input, "page") == pages::TICKET.id {
+            return self.ticket_page(who, input);
+        }
         let model = pages::page(text(input, "page")).ok_or_else(dave::not_found)?;
         let (project, _) = self.project(who, text(input, "project"))?;
         let query = |key: &str| input["query"][key].as_str().filter(|v| !v.is_empty());

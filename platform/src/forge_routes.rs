@@ -54,7 +54,10 @@ pub fn routes(mut router: Router, api: &Arc<Api>) -> Router {
         };
     }
     let api = api.clone();
-    router.get("/projects/:id/:page", move |req| page(api.clone(), req))
+    let t = api.clone();
+    router
+        .get("/projects/:id/tickets/:ticket", move |req| page(t.clone(), req))
+        .get("/projects/:id/:page", move |req| page(api.clone(), req))
 }
 
 /// Whether the auth layer lets a request through because its route checks the caller itself. Only the forge's reads and
@@ -72,7 +75,16 @@ fn is_read(path: &str) -> bool {
 fn is_page(path: &str) -> bool {
     path.strip_prefix("/projects/")
         .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(id, page)| uuid_shape(id).is_some() && pages::page(page).is_some())
+        .is_some_and(|(id, page)| {
+            uuid_shape(id).is_some() && (pages::page(page).is_some() || ticket_of(page).is_some())
+        })
+}
+
+/// The ticket a page path names after `/projects/<id>/`: `tickets/<ticket>`, one segment of plain characters.
+fn ticket_of(rest: &str) -> Option<&str> {
+    let id = rest.strip_prefix("tickets/")?;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
+    (!id.is_empty() && id.len() <= 128 && id.bytes().all(plain)).then_some(id)
 }
 
 /// The caller as the worker reads it.
@@ -264,7 +276,9 @@ async fn page(api: Arc<Api>, req: Request) -> Response {
     let input = json!({
         "caller": caller_json(&Caller::Browser { address, scopes }),
         "project": req.param("id").unwrap_or("").to_ascii_lowercase(),
-        "page": req.param("page"),
+        // A ticket's page is the fifth model. The path names the ticket where the others name the page.
+        "page": if req.param("ticket").is_some() { Some(pages::TICKET.id) } else { req.param("page") },
+        "ticket": req.param("ticket"),
         "query": asked,
     });
     let trace = dave::trace_of(&req);

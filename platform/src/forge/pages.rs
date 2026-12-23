@@ -9,7 +9,7 @@ use super::build_cache::StoreStats;
 use super::ci::RunRow;
 use super::code::{BranchRow, CommitRow, SHORT_ID_LEN};
 use super::queue::{Question, QueueEntry};
-use super::tickets::Ticket;
+use super::tickets::{Ticket, TicketDetail, DEFAULT_TEMPLATE_FIELDS};
 use super::workflows::RegisteredWorkflow;
 use super::{Component, ForgeError, Unsupported};
 
@@ -206,6 +206,252 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
         },
     ],
 };
+
+// Plan: forge prototype plan, owner decision 20 (23 December 2026): one ticket is a fixed read-only page too.
+// Intent: a person reads what a ticket says (problem, criteria, test plan, handoff, risk, touchpoints) without a
+//         generated surface. `studio.publish` and `studio.steer` stay unsupported (owner decision 1).
+// Approach: a fifth model, reached from a TICKETS row and not from the tabs. A long field is wrapped by Platform
+//           into rows of one cell, because the model draws tables of single-line cells. Nothing of a ticket is markup.
+// Status: implemented, compile only, untested. Opened once by hand on the development host's demo.
+/// One ticket: what it is, where it stands in the queue, its criteria, each field, and the tickets it overlaps.
+pub const TICKET: ReadOnlyPageModel = ReadOnlyPageModel {
+    id: "ticket",
+    title: "TICKET",
+    entities: &[
+        EntityModel {
+            name: "Ticket",
+            read_operation: "tickets.read",
+            fields: &[
+                field("id", "ticket"),
+                field("state", "state"),
+                field("branch", "branch"),
+                field("title", "title"),
+            ],
+        },
+        EntityModel {
+            name: "QueueEntry",
+            read_operation: "queue.read",
+            fields: &[
+                field("position", "position"),
+                field("head_short_id", "head"),
+                field("waits_for", "waits for"),
+            ],
+        },
+        EntityModel {
+            name: "Criterion",
+            read_operation: "tickets.read",
+            fields: &[
+                field("done", "done"),
+                field("group", "group"),
+                field("item", "item"),
+                field("text", "criterion and evidence"),
+            ],
+        },
+        EntityModel {
+            name: "FieldText",
+            read_operation: "tickets.read",
+            fields: &[field("line", "text")],
+        },
+        EntityModel {
+            name: "Overlap",
+            read_operation: "tickets.overlaps",
+            fields: &[field("ticket", "other ticket"), field("path", "path both write")],
+        },
+    ],
+    views: &[
+        ViewModel { id: "ticket", title: "ticket", entity: "Ticket", columns: &["id", "state", "branch", "title"], opens: None },
+        ViewModel { id: "queue", title: "queue position", entity: "QueueEntry", columns: &["position", "head_short_id", "waits_for"], opens: None },
+        ViewModel { id: "problem", title: "problem", entity: "FieldText", columns: &["line"], opens: None },
+        ViewModel { id: "criteria", title: "criteria", entity: "Criterion", columns: &["done", "group", "item", "text"], opens: None },
+        ViewModel { id: "criteria_text", title: "criteria as written", entity: "FieldText", columns: &["line"], opens: None },
+        ViewModel { id: "test_plan", title: "test_plan", entity: "FieldText", columns: &["line"], opens: None },
+        ViewModel { id: "handoff", title: "handoff", entity: "FieldText", columns: &["line"], opens: None },
+        ViewModel { id: "risk", title: "risk", entity: "FieldText", columns: &["line"], opens: None },
+        ViewModel { id: "touchpoints", title: "touchpoints", entity: "FieldText", columns: &["line"], opens: None },
+        ViewModel { id: "overlaps", title: "overlaps", entity: "Overlap", columns: &["ticket", "path"], opens: None },
+    ],
+};
+
+/// The widest line of a wrapped field. The model cuts a cell at 72 characters.
+const WRAP: usize = 72;
+/// The most lines one field prints. The rest is read with `tickets.read`.
+const MAX_FIELD_LINES: usize = 200;
+
+/// `text` as lines of at most `width` characters. A line break stays one, and a long word is cut.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut now = String::new();
+        for word in line.split(' ') {
+            let mut word: Vec<char> = word.chars().collect();
+            if !now.is_empty() && now.chars().count() + 1 + word.len() > width {
+                out.push(std::mem::take(&mut now));
+            }
+            while word.len() > width {
+                out.push(word.drain(..width).collect());
+            }
+            if !now.is_empty() {
+                now.push(' ');
+            }
+            now.extend(word);
+        }
+        out.push(now);
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out
+}
+
+/// Where a ticket stands in the line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuePlace {
+    /// From 1.
+    pub position: usize,
+    pub of: usize,
+    pub head_oid: String,
+    pub waits_for: Option<String>,
+}
+
+/// What the ticket page shows. Each field is one read's answer.
+#[derive(Debug, Clone)]
+pub struct TicketRows {
+    pub detail: Answer<TicketDetail>,
+    /// `None` inside: the ticket is not in the queue.
+    pub place: Answer<Option<QueuePlace>>,
+    /// The other ticket and one path both write. Then the tickets that could not be compared.
+    pub overlaps: Answer<(Vec<(String, String)>, Vec<String>)>,
+}
+
+impl TicketRows {
+    fn content(&self, view: &str) -> ViewContent {
+        let gone = |e: &ForgeError| ViewContent::Unavailable(e.to_string());
+        let detail = match &self.detail {
+            Ok(d) => d,
+            Err(e) => return gone(e),
+        };
+        let lines = |text: &str| {
+            let mut rows: Vec<Vec<String>> = wrap(text, WRAP).into_iter().map(|l| vec![l]).collect();
+            if rows.len() > MAX_FIELD_LINES {
+                rows.truncate(MAX_FIELD_LINES);
+                rows.push(vec!["(cut here: an agent reads the whole field with tickets.read)".into()]);
+            }
+            if rows.is_empty() {
+                rows.push(vec!["(empty)".into()]);
+            }
+            ViewContent::Rows(rows)
+        };
+        match view {
+            "ticket" => {
+                let t = &detail.ticket;
+                ViewContent::Rows(vec![vec![
+                    t.id.clone(),
+                    t.state.as_str().to_string(),
+                    t.branch.clone(),
+                    t.title.clone(),
+                ]])
+            }
+            "queue" => match &self.place {
+                Err(e) => gone(e),
+                Ok(None) => ViewContent::Rows(vec![vec![
+                    "not in the queue".into(),
+                    String::new(),
+                    String::new(),
+                ]]),
+                Ok(Some(p)) => ViewContent::Rows(vec![vec![
+                    format!("{} of {}", p.position, p.of),
+                    short(&p.head_oid),
+                    p.waits_for.clone().unwrap_or_default(),
+                ]]),
+            },
+            "criteria" => {
+                let mut rows = Vec::new();
+                for c in &detail.criteria {
+                    let mark = if c.done { "[x]" } else { "[ ]" };
+                    let width = WRAP - 10;
+                    for (i, line) in wrap(&c.text, width).into_iter().enumerate() {
+                        let first = i == 0;
+                        rows.push(vec![
+                            if first { mark.to_string() } else { String::new() },
+                            if first { c.group.clone() } else { String::new() },
+                            if first { c.item.clone() } else { String::new() },
+                            line,
+                        ]);
+                    }
+                    let evidence = c.evidence.as_deref().filter(|e| !e.trim().is_empty());
+                    let proof = match (evidence, c.done) {
+                        (Some(e), _) => format!("evidence: {e}"),
+                        (None, true) => "evidence: none recorded".to_string(),
+                        (None, false) => "evidence: none yet".to_string(),
+                    };
+                    for line in wrap(&proof, width).into_iter().take(MAX_FIELD_LINES) {
+                        rows.push(vec![String::new(), String::new(), String::new(), format!("  {line}")]);
+                    }
+                }
+                ViewContent::Rows(rows)
+            }
+            "overlaps" => match &self.overlaps {
+                Err(e) => gone(e),
+                Ok((found, not_compared)) => {
+                    let mut rows: Vec<Vec<String>> =
+                        found.iter().map(|(t, p)| vec![t.clone(), p.clone()]).collect();
+                    for t in not_compared {
+                        rows.push(vec![t.clone(), "(not compared: its branch could not be read)".into()]);
+                    }
+                    ViewContent::Rows(rows)
+                }
+            },
+            "criteria_text" => lines(detail.fields.get("criteria").map(String::as_str).unwrap_or("")),
+            name if DEFAULT_TEMPLATE_FIELDS.contains(&name) => {
+                lines(detail.fields.get(name).map(String::as_str).unwrap_or(""))
+            }
+            _ => ViewContent::Unavailable("no such view".into()),
+        }
+    }
+}
+
+/// The ticket page as monospace text.
+pub fn ticket_text(data: &TicketRows) -> Result<String, ForgeError> {
+    let content: Vec<(&str, ViewContent)> = TICKET
+        .views
+        .iter()
+        .map(|view| (view.id, data.content(view.id)))
+        .collect();
+    TICKET
+        .render_text(&content)
+        .map_err(|e| ForgeError::failed("forge_page_model_invalid", e))
+}
+
+/// The ticket page as an HTML document: [`ticket_text`] in one `pre`, with the tabs and a link back. It holds no
+/// form, no button and no script, and every character of the ticket is escaped: a ticket's markup is shown as text.
+pub fn ticket_html(project: Uuid, data: &TicketRows) -> Result<String, ForgeError> {
+    let base = format!("/projects/{project}");
+    let tabs: Vec<String> = PAGES
+        .iter()
+        .map(|p| link(&format!("{base}/{}", p.id), p.title))
+        .collect();
+    let mut out = format!("{}\n\n", tabs.join("  "));
+    for line in ticket_text(data)?.lines() {
+        out.push_str(&escape(line));
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "\n{}\n\nThis page is read-only. An agent changes a ticket with tickets.edit and ticks a criterion with tickets.complete_criterion.\n",
+        link(&format!("{base}/tickets"), "all tickets")
+    ));
+    Ok(document(TICKET.title, &out))
+}
+
+fn document(title: &str, pre: &str) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"robots\" content=\"noindex\">\n<title>{}</title>\n\
+         <style>html {{ background: #fff; color: #000; }} pre {{ font: 14px/1.4 monospace; margin: 1rem; }} \
+         a {{ color: #000; }}</style>\n</head>\n<body>\n<pre>{pre}</pre>\n</body>\n</html>\n",
+        escape(title)
+    )
+}
 
 /// One landing Platform finished, as its audit record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,10 +693,28 @@ pub fn html(page: &ReadOnlyPageModel, data: &PageRows, nav: &Nav) -> Result<Stri
         (Some(Ok(rows)), Some(name)) => Some((rows, name)),
         _ => None,
     };
+    // A ticket's row leads to its page. The rows are in the order `content` sorted them in.
+    let ticket_ids: Vec<String> = match &data.tickets {
+        Some(Ok(tickets)) if page.id == TICKETS.id => {
+            let mut sorted: Vec<&Ticket> = tickets.iter().collect();
+            sorted.sort_by(|a, b| (a.state, &a.id).cmp(&(b.state, &b.id)));
+            sorted.into_iter().map(|t| t.id.clone()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut row_of_tickets: Option<usize> = None;
     let mut row_of_branches: Option<usize> = None;
     for line in body.lines() {
         if !line.starts_with(' ') {
             row_of_branches = (page.id == CODE.id && line == "branches").then_some(0);
+            row_of_tickets = (page.id == TICKETS.id && line == "tickets").then_some(0);
+        } else if let Some(n) = row_of_tickets {
+            row_of_tickets = Some(n + 1);
+            if let Some(id) = n.checked_sub(1).and_then(|i| ticket_ids.get(i)) {
+                let href = format!("{base}/tickets/{}", encode(id));
+                out.push_str(&format!("  {}\n", link(&href, line.trim_start())));
+                continue;
+            }
         } else if let (Some(n), Some((rows, name))) = (row_of_branches, branches) {
             row_of_branches = Some(n + 1);
             if let Some(row) = n.checked_sub(1).and_then(|i| rows.get(i)) {
@@ -472,14 +736,7 @@ pub fn html(page: &ReadOnlyPageModel, data: &PageRows, nav: &Nav) -> Result<Stri
             link(&format!("{base}/{}?{query}", page.id), label)
         ));
     }
-    Ok(format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <meta name=\"robots\" content=\"noindex\">\n<title>{}</title>\n\
-         <style>html {{ background: #fff; color: #000; }} pre {{ font: 14px/1.4 monospace; margin: 1rem; }} \
-         a {{ color: #000; }}</style>\n</head>\n<body>\n<pre>{out}</pre>\n</body>\n</html>\n",
-        escape(page.title)
-    ))
+    Ok(document(page.title, &out))
 }
 
 /// Everything wrong with the page models as data: a broken reference inside a model, an entity whose read is not
@@ -487,7 +744,7 @@ pub fn html(page: &ReadOnlyPageModel, data: &PageRows, nav: &Nav) -> Result<Stri
 /// says nothing about what a route answers.
 pub fn model_errors() -> Vec<String> {
     let mut errors = Vec::new();
-    for page in PAGES {
+    for page in PAGES.into_iter().chain([&TICKET]) {
         errors.extend(
             page.shape_errors()
                 .into_iter()
