@@ -1521,7 +1521,7 @@ mod tests {
         let step = a(&["step", "ci:code-readiness"]);
         let e = execute(&step, &get, &person(true)).unwrap_err();
         assert!(
-            e.contains("run the seed"),
+            e.contains("run the schema migration"),
             "an unseeded database is refused: {e}"
         );
 

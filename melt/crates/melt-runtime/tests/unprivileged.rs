@@ -370,6 +370,32 @@ fn a_service_cannot_write_the_merged_root_and_the_cache_layer_is_unchanged() {
 }
 
 #[test]
+fn a_volume_of_the_images_config_is_a_writable_directory() {
+    let Some(host) = Host::new("imagevolume") else {
+        return;
+    };
+    // Both images hold the directory. Only the first config names it as a volume.
+    for (name, volumes, want) in [
+        ("volume", vec!["/srv/state".to_string()], "ok"),
+        ("plain", vec![], "error 13"),
+    ] {
+        let mut image = hello_image(name);
+        image.layers.push(vec![file("srv/state/.keep", b"", 0o644)]);
+        image.volumes = volumes;
+        let (digest, _) = host.add(&image);
+        let port = free_port();
+        host.rt().deploy(&spec(name, &digest, port)).unwrap();
+        let target = host.container_dir(name).join("root/srv/state/f");
+        assert_eq!(
+            host.get(name, port, &format!("/write{}", target.display())),
+            want,
+            "{name}"
+        );
+        assert_eq!(target.exists(), want == "ok", "{name}");
+    }
+}
+
+#[test]
 fn volumes_and_mounts_are_writable_and_a_read_only_mount_is_not() {
     let Some(host) = Host::new("mounts") else {
         return;

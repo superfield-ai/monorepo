@@ -58,6 +58,8 @@ for p in meta["packages"]:
         print(p["name"])
     elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):
         print(p["name"])
+    elif p["name"] == "fastenv-cli" and os.path.dirname(rel) == os.path.join("crates", "fastenv-cli"):
+        print(p["name"])
     elif p["name"] == "forge-flow" and os.path.dirname(rel) == os.path.join("crates", "flow"):
         print(p["name"])
     elif p["name"] == "forge-flow-model" and os.path.dirname(rel) == os.path.join("crates", "flow-model"):

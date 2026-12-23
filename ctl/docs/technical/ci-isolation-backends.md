@@ -102,7 +102,7 @@ Per-run disk: the container list size in `docker system df` stayed at
 
 fastenv, built from `../fastenv` with
 `CARGO_TARGET_DIR=<scratch> cargo build --release --bin fastenv` (12 s, nothing
-installed), data root in scratch:
+installed), data root in scratch. That command predates the split of the programs: `build-base` and `fork` are `redesign-pending` verbs, so today it is `cargo build --release -p fastenv --features redesign-pending --bin fastenv`:
 
 - `fastenv --root <scratch> build-base <empty dir> --name b1`: succeeded
   (`elapsed_ms` 0, registry written, 64 KiB root).

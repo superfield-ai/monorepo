@@ -29,6 +29,7 @@ use crate::sys::{self, cstr, WaitStatus};
 use crate::unpack::{ensure_layer, remove_tree};
 use crate::unpriv::Tier;
 use crate::users;
+use fastenv::oci_image::Config;
 
 /// Which network namespace the container gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -103,20 +104,20 @@ impl From<WaitStatus> for Exit {
 /// else the image's `Cmd`). A spec entrypoint without arguments drops the image's `Cmd`, as `docker run
 /// --entrypoint` does, because that `Cmd` was written for the image's own entrypoint. Every tier uses this.
 pub(crate) fn command_line(
-    process: Option<&oci_spec::image::Config>,
+    process: Option<&Config>,
     entrypoint: Option<&[String]>,
     args: Option<&[String]>,
 ) -> Vec<String> {
     let mut argv: Vec<String> = match entrypoint {
         Some(e) => e.to_vec(),
         None => process
-            .and_then(|p| p.entrypoint().clone())
+            .and_then(|p| p.entrypoint.clone())
             .unwrap_or_default(),
     };
     match args {
         Some(a) => argv.extend(a.iter().cloned()),
         None if entrypoint.is_some() => {}
-        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
+        None => argv.extend(process.and_then(|p| p.cmd.clone()).unwrap_or_default()),
     }
     argv
 }
@@ -430,7 +431,7 @@ fn plan(
         )));
     }
     let mut env: Vec<(String, String)> = Vec::new();
-    for kv in process.and_then(|p| p.env().clone()).unwrap_or_default() {
+    for kv in process.and_then(|p| p.env.clone()).unwrap_or_default() {
         if let Some((k, v)) = kv.split_once('=') {
             set_env(&mut env, k, v);
         }
@@ -454,7 +455,7 @@ fn plan(
         .iter()
         .map(|hex| store.root().join("layers").join(hex))
         .collect();
-    let image_user = process.and_then(|p| p.user().clone());
+    let image_user = process.and_then(|p| p.user.clone());
     let user = users::resolve(
         spec.user.as_deref().or(image_user.as_deref()).unwrap_or(""),
         &layer_dirs,
@@ -463,7 +464,7 @@ fn plan(
         set_env(&mut env, "HOME", &user.home);
     }
     let workdir = process
-        .and_then(|p| p.working_dir().clone())
+        .and_then(|p| p.working_dir.clone())
         .filter(|w| !w.is_empty())
         .unwrap_or_else(|| "/".into());
     if !workdir.starts_with('/') {

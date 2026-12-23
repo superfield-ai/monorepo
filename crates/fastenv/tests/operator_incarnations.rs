@@ -18,6 +18,9 @@
 // - `a_job_token_cannot_list_or_stop_and_the_operator_socket_refuses_a_workload_peer` (defeat)
 // - `the_fastenv_commands_list_and_stop_and_are_refused_without_the_operator_socket`
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -121,6 +124,8 @@ struct Rig {
 }
 
 fn rig(tag: &str) -> Rig {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let root = private_dir(tag);
     let host: &'static fixture::Host = Box::leak(Box::new(
         fixture::Host::new(&root.path().join("host")).unwrap(),
@@ -337,7 +342,7 @@ fn operator_file(root: &Path) -> PathBuf {
 }
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    Command::new(fastenv_bin::path())
         .args(args)
         .output()
         .unwrap()

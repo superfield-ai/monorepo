@@ -31,7 +31,7 @@ melt is a reference implementation that apps build on. `melt new` writes an app 
 | Task queue | Redis, RabbitMQ, SQS | none, one Postgres table | blueprint task-queue and worker rules | `melt-queue`, `melt-worker` |
 | Data layer | ORMs, hosted KMS SDKs | JSON Schema, AES-GCM envelope | blueprint data rules | `melt-data`, `melt-cred` |
 | Authentication | Auth0, Clerk, jsonwebtoken | WebAuthn, JWT with pinned ES256 | blueprint auth rules | `melt-auth` |
-| ETL | Airbyte, Fivetran | IMAP, source adapter trait | blueprint etl rules | `melt-etl` |
+| ETL | Airbyte, Fivetran | Source adapter trait; HTTP API, Microsoft Graph and CSV adapters | blueprint etl rules | `melt-etl` |
 | Agent graphs | LangGraph, Temporal | the shared flow driver | `forge-flow-model` and `forge-flow` | `melt-flow` |
 | HTTP server and client | axum, actix, reqwest | HTTP/1.1, HTTP/2 | none, melt buys `hyper` and `hyper-util`'s client and writes the layers above | `melt-http` |
 | Model inference client | Anthropic SDK, OpenAI SDK | HTTP and JSON through `melt-http`, behind a provider-neutral `Provider` trait | none; rig-core's codec is a provisional exception behind a feature (`docs/decisions.md`, 2026-11-04) | `melt-inference` |

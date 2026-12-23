@@ -79,6 +79,15 @@ executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-package
 note = "fastenv-ci-regression-coverage: runnable unit and contract/integration tests run under `cargo test -p fastenv` in CI. Tests needing an unshared namespace or grant-host launcher are declared by name in ci/not-run-in-ci.tsv and ci/skips.tsv, and an empty test report is refused."
 
 [[unit]]
+path = "crates/fastenv-cli"
+kind = "crate"
+compiled_in_ci = true
+migrated_in_ci = false
+tests_executed_in_ci = 6
+executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
+note = "fastenv-cli-own-package-no-clap-in-library: the default fastenv and fastenv-throwaway programs. `cargo test -p fastenv-cli` runs the recorded command-line surface and holds that the fastenv library links no clap."
+
+[[unit]]
 path = "crates/cdp-runner"
 kind = "crate"
 compiled_in_ci = true
