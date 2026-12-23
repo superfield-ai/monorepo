@@ -1,11 +1,11 @@
 status 2
 stdout 0
-stderr 4194
+stderr 4226
 ccsd-ctl: unknown command
 usage:
   ccsd-ctl policy check FILE
   ccsd-ctl release-key create FILE
-  ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
+  ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] [--name NAME --version VERSION] --out FILE
   ccsd-ctl artifacts sign --dir DIR --key KEYFILE
   ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
   ccsd-ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH [--ccsd PATH]
