@@ -20,6 +20,14 @@ The served origin-level document is [`contracts/agent-discovery.v1.json`](../con
 
 The fingerprint is a high-entropy **pairing address**, not authorization after enrollment. Its stability is scoped to one browser installation. It may be shared intentionally with the local agent, so logs and analytics must treat it as sensitive pairing metadata. An unclaimed address expires; a claim consumes its one-time invitation. A recovery flow binds a new browser installation to an existing organization using its enrolled CCSD identity. The [recovery policy](#recovery-policy) in section 2 defines it. After a recovery the old address answers `410 pairing_address_revoked`, and the old browser key can never register again.
 
+**Coming back.** Owner decision, 23 December 2026 (forge prototype plan, decision 19): an agent can always come back to its account, and no pairing URL is a dead end. On the forge prototype branch, compile only and untested:
+
+- **A claimed address never expires.** Only an unclaimed address expires. Before this, a browser that opened `/` more than one pairing lifetime after its claim was answered `410`, and the bootstrap page replaced its key. That lost the owner's first browser key on the demo.
+- **Every pairing URL says its state.** The per-pairing document carries `pairing.state` (`unclaimed` or `claimed`) and `coming_back`: the state, a summary and `coming_back.guide`, from [`contracts/agent-coming-back-guide.md`](../contracts/agent-coming-back-guide.md). The guide has the exact calls, the bytes to sign and the effect of each way back: login, the recovery of a new browser, agent enrollment and the restore. A claimed address's document has no `registration`. A revoked or expired address answers `410` with `coming_back` in the same shape. With `Accept: text/markdown` an unclaimed address answers the registration guide and then the coming-back guide, and a claimed one the coming-back guide alone. The document never says which organization holds an address.
+- **The visible page.** The prompt now tells the agent to look for stored keys first. A claimed address adds one line: this browser is connected already, and the agent logs in. This goes past "contains only" above by that one line.
+- **A project page a browser may not read** shows that browser's own pairing URL, a copy button and the prompt. The URL is the fingerprint of the key the browser already holds, so the page reveals nothing.
+- **Store, and look before registering.** The registration guide tells the agent to search for `agent.pem`, `recovery.pem` and a stored organization ID before it registers, and to store them with the origin after it.
+
 ## 2. CLI and key claim
 
 1. The agent obtains the CLI from a versioned release manifest. It verifies the artifact digest and signature before execution. The discovery document names allowed platforms and the minimum CLI/protocol versions.

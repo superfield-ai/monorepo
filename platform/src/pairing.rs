@@ -78,6 +78,9 @@ pub enum State {
     Created(u64),
     /// Already registered and still live until the given time.
     Live(u64),
+    /// Claimed by an agent and not revoked. A claim consumed the invitation, so its expiry no longer counts
+    /// (`docs/onboarding.md` section 1: "An unclaimed address expires"). The time is the stored expiry.
+    Claimed(u64),
     Expired,
     /// Revoked by a recovery. It never comes back, and its browser key never registers again.
     Revoked,
@@ -151,6 +154,65 @@ pub fn lookup_on_disk(root: &Path, address: &str) -> Result<State, std::io::Erro
 /// The guide's source, with `{{ORIGIN}}`, `{{ADDRESS}}`, `{{URL}}`, `{{EXPIRES_AT}}`, `{{CLI}}` and `{{PAGES}}` left open.
 const REGISTRATION_GUIDE: &str = include_str!("../contracts/agent-registration-guide.md");
 
+// Plan: forge prototype plan, owner decision 19 (23 December 2026): an agent can always come back to its account.
+// Intent: no pairing URL is a dead end for an agent that was here before. The agent view says what state the address
+//         is in and gives the exact calls of every way back that canon defines.
+// Approach: one text, `contracts/agent-coming-back-guide.md`, served at every pairing URL, with the state written in.
+//           It adds no route and weakens no proof: every path is one `docs/onboarding.md` already defines.
+// Status: implemented, compile only, untested. The four paths ran once by hand on the development host's demo.
+/// The coming-back guide's source, with `{{ORIGIN}}`, `{{ADDRESS}}`, `{{URL}}` and `{{NOW}}` left open.
+const COMING_BACK_GUIDE: &str = include_str!("../contracts/agent-coming-back-guide.md");
+
+/// What an agent can know about a pairing address without a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressState {
+    Unclaimed,
+    Claimed,
+    Revoked,
+    Expired,
+}
+
+impl AddressState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AddressState::Unclaimed => "unclaimed",
+            AddressState::Claimed => "claimed",
+            AddressState::Revoked => "revoked",
+            AddressState::Expired => "expired",
+        }
+    }
+
+    /// One paragraph: what the state means and which path applies.
+    pub fn summary(self) -> &'static str {
+        match self {
+            AddressState::Unclaimed => "State: **unclaimed**. No organization holds this browser yet. Three things can be done with it. (a) You were never here: register a new organization with `registration.guide`. (b) You hold an agent key of an existing organization: connect this browser to it with path 2, which revokes that organization's old browser address. (c) You hold only a recovery key: join with path 3, or restore with path 4. Look for stored keys before you choose (a).",
+            AddressState::Claimed => "State: **claimed**. This browser is connected to an organization already, and its address can be claimed by nobody else. Do not register: a claim here answers `409 pairing_address_claimed`. If you are that organization's agent, log in with your agent key (path 1) and nothing else is needed. If you lost the agent key and hold the recovery key, use path 3 or 4 with a fresh address from another browser, browser profile or private window. If the person wants this browser on a different organization, this address cannot move: they need a fresh one the same way. This document does not say which organization holds the address. `GET /v1/me` after login names the address of your own.",
+            AddressState::Revoked => "State: **revoked**. A recovery or a restore moved its organization to another browser, and this address never comes back. The organization itself is untouched. The person opens the origin's `/` in this browser, which makes a new key and a new pairing URL. Then connect that new address with path 2, 3 or 4, or register if you were never here.",
+            AddressState::Expired => "State: **expired**. Nobody claimed it in time. Nothing was lost. The person opens the origin's `/` again for a new pairing URL. Then register with it, or connect it to an organization you already hold a key for with path 2, 3 or 4.",
+        }
+    }
+}
+
+/// The coming-back guide for one pairing address in its real state. It holds no credential.
+pub fn coming_back_guide(origin: &str, address: &str, state: AddressState) -> String {
+    COMING_BACK_GUIDE
+        .replace("{{NOW}}", state.summary())
+        .replace("{{ORIGIN}}", origin)
+        .replace("{{ADDRESS}}", address)
+        .replace("{{URL}}", &format!("{origin}/{address}"))
+}
+
+/// The `coming_back` member of a pairing document, and of a refusal for a revoked or expired address.
+pub fn coming_back(origin: &str, address: &str, state: AddressState) -> serde_json::Value {
+    serde_json::json!({
+        "state": state.as_str(),
+        "summary": state.summary(),
+        "format": "text/markdown",
+        "also_served_as": "this URL with Accept: text/markdown",
+        "guide": coming_back_guide(origin, address, state),
+    })
+}
+
 /// The registration guide for one pairing address: everything an agent needs, and no credential.
 pub fn registration_guide(
     origin: &str,
@@ -165,7 +227,7 @@ pub fn registration_guide(
         "No CLI release is published at this origin (`cli.available` is `false` in the JSON document). Do not look for one. The steps below need none."
     };
     let pages = if forge {
-        "The person opens `{{ORIGIN}}/projects/<project_id>/code` in the same browser that showed them this pairing URL.\nThe page proves the browser's own key by itself and reloads. It lists the repository's branches and commits.\nThe links CODE, CI, TICKETS and QUEUE at its top lead to `/projects/<project_id>/ci`, `/tickets` and `/queue`.\nA page that cannot be drawn yet prints a named refusal. `GET {{ORIGIN}}/v1/guide` with your token says what that refusal means and what you call to end it.\nThe pages are read-only. Another browser reads \"This browser is not paired\"."
+        "The person opens `{{ORIGIN}}/projects/<project_id>/code` in the same browser that showed them this pairing URL.\nThe page proves the browser's own key by itself and reloads. It lists the repository's branches and commits.\nThe links CODE, CI, TICKETS and QUEUE at its top lead to `/projects/<project_id>/ci`, `/tickets` and `/queue`.\nA page that cannot be drawn yet prints a named refusal. `GET {{ORIGIN}}/v1/guide` with your token says what that refusal means and what you call to end it.\nThe pages are read-only. Another browser is shown its own pairing URL and a prompt for you: connect it with `coming_back.guide`."
     } else {
         "This server has no project pages turned on. The person has nothing to open yet. Tell them the registration is done."
     };
@@ -187,6 +249,7 @@ pub fn discovery_for(
     address: &str,
     expires_at: u64,
     claims: bool,
+    claimed: bool,
     release: Option<&crate::release::Release>,
     forge: bool,
 ) -> serde_json::Value {
@@ -207,8 +270,14 @@ pub fn discovery_for(
         "address": address,
         "url": format!("{origin}/{address}"),
         "expires_at": expires_at,
+        "state": if claimed { "claimed" } else { "unclaimed" },
     });
     if claims {
+        let state = if claimed { AddressState::Claimed } else { AddressState::Unclaimed };
+        doc["coming_back"] = coming_back(origin, address, state);
+    }
+    // A claimed address takes no registration, so its document offers no registration guide.
+    if claims && !claimed {
         doc["registration"] = serde_json::json!({
             "format": "text/markdown",
             "also_served_as": "this URL with Accept: text/markdown",
@@ -221,7 +290,7 @@ pub fn discovery_for(
 /// The text a person copies into their agent.
 pub fn prompt(url: &str) -> String {
     format!(
-        "Register me with Superfield. Fetch {url} with the header Accept: application/json and follow registration.guide in the document it returns. That document is the whole instruction and holds no credential."
+        "Connect me with Superfield. Fetch {url} with the header Accept: application/json. First look for Superfield keys you stored before (agent.pem, recovery.pem, account.txt). If you find any, follow coming_back.guide in the document: it says how to log in again or connect this browser to the organization we already have. Register with registration.guide only if we were never here. The document is the whole instruction and holds no credential."
     )
 }
 
@@ -233,7 +302,13 @@ fn escape_html(text: &str) -> String {
 }
 
 /// The page at `/<address>`: the no-humans line, one copyable prompt, and the embedded document.
-pub fn pairing_page(url: &str, doc: &serde_json::Value) -> String {
+/// A claimed address adds one line: this browser is connected already, so the agent logs in and registers nothing.
+pub fn pairing_page(url: &str, doc: &serde_json::Value, claimed: bool) -> String {
+    let connected = if claimed {
+        "\n<p>This browser is already connected to an organization. Your agent logs in with its key. It does not register again.</p>"
+    } else {
+        ""
+    };
     // `<` is escaped inside the JSON so the script element cannot be closed early.
     let json = doc.to_string().replace('<', "\\u003c");
     let prompt = escape_html(&prompt(url));
@@ -252,7 +327,7 @@ textarea {{ width: 100%; min-height: 6rem; font: 14px/1.4 ui-monospace, monospac
 <script type="application/json" id="superfield-discovery">{json}</script>
 </head>
 <body>
-<p>No humans allowed: point your agent to this page.</p>
+<p>No humans allowed: point your agent to this page.</p>{connected}
 <textarea id="prompt" readonly>{prompt}</textarea>
 <button id="copy" type="button">Copy</button>
 <script>
@@ -374,7 +449,7 @@ mod tests {
     #[test]
     fn the_page_cannot_be_broken_out_of() {
         let doc = serde_json::json!({ "x": "</script><script>alert(1)</script>" });
-        let page = pairing_page("http://h/a\"<b>", &doc);
+        let page = pairing_page("http://h/a\"<b>", &doc, false);
         assert!(!page.contains("</script><script>alert"));
         assert!(!page.contains("a\"<b>"));
     }

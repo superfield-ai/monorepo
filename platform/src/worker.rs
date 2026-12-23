@@ -238,9 +238,10 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
     })
     .await;
     let revoked = matches!(state, Ok(Ok(State::Revoked)));
+    let claimed = matches!(state, Ok(Ok(State::Claimed(_))));
     let (status, expires_at) = match state {
         Ok(Ok(State::Created(t))) => (201, t),
-        Ok(Ok(State::Live(t))) => (200, t),
+        Ok(Ok(State::Live(t) | State::Claimed(t))) => (200, t),
         Ok(Ok(State::Expired)) => (410, 0),
         Ok(Ok(State::Revoked)) => (410, 0),
         Ok(Ok(State::Unknown)) => (404, 0),
@@ -252,6 +253,7 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
         expires_at,
         claims: !revoked && config.challenges.is_some(),
         revoked,
+        claimed,
     };
     let _ = call
         .respond(status, wire::to_body(&answer).as_bytes())

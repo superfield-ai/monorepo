@@ -909,36 +909,54 @@ fn wants_markdown(req: &Request) -> bool {
         .is_some_and(|a| a.contains("text/markdown"))
 }
 
-fn expired(req: &Request) -> Response {
-    if wants_json(req) {
-        json(
-            StatusCode::GONE,
-            &serde_json::json!({
-                "error": "pairing_address_expired",
-                "message": "This pairing address has expired. Open the Superfield home page again to get a new one.",
-            }),
-        )
-    } else {
-        html(
-            StatusCode::GONE,
-            "<!doctype html><title>Superfield</title><p>This pairing address has expired. Open the home page again to get a new one.</p>".into(),
-        )
-    }
+fn markdown(status: StatusCode, body: &str) -> Response {
+    let mut res = text(status, body);
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/markdown; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    res
 }
 
-fn revoked(req: &Request) -> Response {
+/// A pairing URL whose address expired unclaimed or was revoked by a recovery: `410`, and never a dead end. The
+/// agent view says what happened and carries the coming-back guide. The page sends the person to `/` for a new URL.
+fn gone(api: &Api, req: &Request, address: &str, state: pairing::AddressState) -> Response {
+    let (code, message, page) = match state {
+        pairing::AddressState::Revoked => (
+            "pairing_address_revoked",
+            "This pairing address was revoked by a recovery. Its organization is untouched and now uses another browser. Open the Superfield home page again in this browser to get a new address, then connect it with coming_back.guide.",
+            "This browser's pairing address was revoked by a recovery. Its organization is untouched.",
+        ),
+        _ => (
+            "pairing_address_expired",
+            "This pairing address expired before anyone claimed it. Nothing was lost. Open the Superfield home page again to get a new one.",
+            "This pairing address expired before an agent used it. Nothing was lost.",
+        ),
+    };
     if wants_json(req) {
         json(
             StatusCode::GONE,
             &serde_json::json!({
-                "error": "pairing_address_revoked",
-                "message": "This pairing address was revoked by a recovery. Open the Superfield home page again to get a new one.",
+                "error": code,
+                "message": message,
+                "new_pairing_url_from": format!("{}/", api.origin),
+                "coming_back": pairing::coming_back(&api.origin, address, state),
             }),
+        )
+    } else if wants_markdown(req) {
+        markdown(
+            StatusCode::GONE,
+            &pairing::coming_back_guide(&api.origin, address, state),
         )
     } else {
         html(
             StatusCode::GONE,
-            "<!doctype html><title>Superfield</title><p>This pairing address was revoked by a recovery. Open the home page again to get a new one.</p>".into(),
+            format!("<!doctype html><meta charset=\"utf-8\"><title>Superfield</title><style>body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; }}</style><p>{page}</p><p><a href=\"/\">Get a new pairing URL for this browser</a>, then hand it to your agent. It can connect this browser to the organization you already have.</p>"),
         )
     }
 }
@@ -1661,34 +1679,32 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
     match pairing_call(&api, "pairing.lookup", &ask, &trace_of(&req)).await {
         Some((200, state)) => {
             let (address, expires_at, claims) = (state.address, state.expires_at, state.claims);
+            let claimed = state.claimed;
             let url = format!("{}/{address}", api.origin);
             let doc = pairing::discovery_for(
                 &api.origin,
                 &address,
                 expires_at,
                 claims,
+                claimed,
                 api.release.as_deref(),
                 api.forge,
             );
             let mut res = if wants_json(&req) {
                 json(StatusCode::OK, &doc)
-            } else if let (true, Some(guide)) =
-                (wants_markdown(&req), doc["registration"]["guide"].as_str())
+            } else if let (true, Some(back)) =
+                (wants_markdown(&req), doc["coming_back"]["guide"].as_str())
             {
                 // The agent view as text (deduced: canon names the JSON negotiation only). It holds no credential.
-                let mut res = text(StatusCode::OK, guide);
-                let h = res.headers_mut();
-                h.insert(
-                    header::CONTENT_TYPE,
-                    header::HeaderValue::from_static("text/markdown; charset=utf-8"),
-                );
-                h.insert(
-                    header::CACHE_CONTROL,
-                    header::HeaderValue::from_static("no-store"),
-                );
-                res
+                // An unclaimed address gets the registration guide first, then the ways back. A claimed one gets
+                // the ways back only.
+                let body = match doc["registration"]["guide"].as_str() {
+                    Some(register) => format!("{register}\n\n---\n\n{back}"),
+                    None => back.to_string(),
+                };
+                markdown(StatusCode::OK, &body)
             } else {
-                html(StatusCode::OK, pairing::pairing_page(&url, &doc))
+                html(StatusCode::OK, pairing::pairing_page(&url, &doc, claimed))
             };
             res.headers_mut().insert(
                 header::LINK,
@@ -1698,8 +1714,10 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
             );
             res
         }
-        Some((410, state)) if state.revoked => revoked(&req),
-        Some((410, ..)) => expired(&req),
+        Some((410, state)) if state.revoked => {
+            gone(&api, &req, &ask.address, pairing::AddressState::Revoked)
+        }
+        Some((410, ..)) => gone(&api, &req, &ask.address, pairing::AddressState::Expired),
         Some((404, ..)) => text(StatusCode::NOT_FOUND, "not found"),
         _ => text(StatusCode::BAD_GATEWAY, "pairing unavailable"),
     }
@@ -2421,6 +2439,7 @@ fn refused_page(status: StatusCode) -> Response {
             no_role: "This browser does not hold the billing role. Open this page in the browser you paired with.",
             listen: "\n  document.getElementById(\"prove\").addEventListener(\"click\", function () { prove().catch(function (e) { document.getElementById(\"status\").textContent = e.message; }); });",
             auto,
+            reconnect: false,
         },
     )
 }
@@ -2430,16 +2449,19 @@ fn refused_page(status: StatusCode) -> Response {
 // Approach: the billing page's proof, with no button: the script proves the installation key by itself and reloads.
 // Status: implemented, compile only, untested. It is served in place of a forge page and is not one. The session it
 //         makes is the one the billing page uses. The project reader role is checked on each request.
-/// The answer to a forge page opened with no live browser session (401) or by a browser no agent is paired with (403).
+/// The answer to a forge page opened with no live browser session (401) or by a browser that is no reader of the
+/// project (403). Owner decision 19 (23 December 2026): it is never a dead end. A browser that cannot read the page
+/// is shown its own pairing URL, a copy button and one prompt for the agent. The URL is the fingerprint of the key
+/// this browser already holds, so the page reveals nothing and weakens no proof.
 pub(crate) fn forge_proof_page(status: StatusCode) -> Response {
     let auto = status == StatusCode::UNAUTHORIZED;
-    let refused = "This browser is not paired. Open this page in the browser you paired with.";
+    let refused = "This browser is not connected to an organization that can read this project.";
     proof_page(
         status,
         &ProofPage {
             title: "Superfield",
             line: if auto {
-                "Checking that this is the browser you paired with."
+                "Checking which organization this browser is connected to."
             } else {
                 refused
             },
@@ -2448,6 +2470,7 @@ pub(crate) fn forge_proof_page(status: StatusCode) -> Response {
             no_role: refused,
             listen: "",
             auto,
+            reconnect: true,
         },
     )
 }
@@ -2464,6 +2487,8 @@ struct ProofPage {
     listen: &'static str,
     /// Prove at once, without a click.
     auto: bool,
+    /// When the browser may not read the page, show its own pairing URL and the prompt for the agent.
+    reconnect: bool,
 }
 
 /// A page whose script proves this browser's installation key and reloads once it holds a session.
@@ -2476,7 +2501,10 @@ fn proof_page(status: StatusCode, page: &ProofPage) -> Response {
         no_role,
         listen,
         auto,
+        reconnect,
     } = page;
+    // The prompt the pairing page shows, with the URL left open for the script. It has no quote and no backslash.
+    let prompt = pairing::prompt("__URL__");
     html(
         status,
         format!(
@@ -2532,16 +2560,56 @@ fn proof_page(status: StatusCode, page: &ProofPage) -> Response {
   async function prove() {{
     var status = document.getElementById("status");
     var pair = await key();
-    if (!pair) {{ status.textContent = "This browser has no Superfield key. Open this page in the browser you paired with."; return; }}
+    if (!pair) {{ return offer(null, "This browser has no Superfield key yet."); }}
     var publicKey = b64url(await crypto.subtle.exportKey("raw", pair.publicKey));
     var c = await post("/v1/browser-sessions/challenges", {{ public_key: publicKey }});
-    if (!c.ok) {{ status.textContent = "{refused}"; return; }}
+    if (!c.ok) {{ return offer(publicKey, "{refused}"); }}
     c = await c.json();
     var sig = await crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-256" }}, pair.privateKey, unb64url(c.message));
     var s = await post("/v1/browser-sessions", {{ challenge_id: c.challenge_id, public_key: publicKey, signature: b64url(lowS(sig)) }});
-    if (s.ok) {{ location.reload(); }} else {{ status.textContent = "{no_role}"; }}
+    if (s.ok) {{ location.reload(); }} else {{ return offer(publicKey, "{no_role}"); }}
+  }}
+  function add(tag, text) {{
+    var e = document.createElement(tag);
+    e.textContent = text;
+    document.body.appendChild(e);
+    return e;
+  }}
+  function home(text) {{
+    var a = add("p", "").appendChild(document.createElement("a"));
+    a.href = "/"; a.textContent = text;
+  }}
+  // This browser may not read the page. Show the way on: its own pairing URL and one prompt for the agent.
+  async function offer(publicKey, why) {{
+    document.getElementById("status").textContent = why;
+    if (!{reconnect}) return;
+    if (!publicKey) {{ home("Get this browser's pairing URL, then hand it to your agent."); return; }}
+    var r = await fetch("/v1/pairings", {{ method: "POST", headers: {{ "Content-Type": "application/json", "Accept": "application/json" }}, body: JSON.stringify({{ public_key: publicKey }}) }});
+    if (r.status === 410) {{
+      add("p", "This browser's pairing address was revoked or has expired. Its organization is untouched.");
+      home("Get a new pairing URL for this browser, then hand it to your agent.");
+      return;
+    }}
+    if (!r.ok) {{ add("p", "Pairing is unavailable right now (" + r.status + "). Reload this page in a moment."); return; }}
+    var url = (await r.json()).pairing_url;
+    add("p", "Hand this URL to your agent to connect it. An agent that holds your organization's agent key or recovery key connects this browser to it. This is this browser's own pairing URL:");
+    add("p", "").appendChild(document.createElement("code")).textContent = url;
+    var t = add("textarea", "");
+    t.readOnly = true; t.style.cssText = "width:100%;min-height:8rem;font:14px/1.4 ui-monospace,monospace";
+    t.value = "{prompt}".replace("__URL__", url) + " When this browser is connected, I will reload " + location.href;
+    add("button", "Copy").addEventListener("click", function () {{
+      t.select();
+      if (navigator.clipboard) {{ navigator.clipboard.writeText(t.value); }} else {{ document.execCommand("copy"); }}
+    }});
+    add("p", "If this browser is already connected to another organization, its address cannot move. Open this page in the browser you paired with, or in a new browser profile or private window, and hand that URL to your agent.");
+    add("p", "Then reload this page.");
+  }}
+  async function own() {{
+    var pair = await key();
+    return offer(pair ? b64url(await crypto.subtle.exportKey("raw", pair.publicKey)) : null, "{refused}");
   }}{listen}
-  if ({auto}) {{ prove().catch(function (e) {{ document.getElementById("status").textContent = e.message; }}); }}
+  var fail = function (e) {{ document.getElementById("status").textContent = e.message; }};
+  if ({auto}) {{ prove().catch(fail); }} else if ({reconnect}) {{ own().catch(fail); }}
 }})();
 </script>
 </body>

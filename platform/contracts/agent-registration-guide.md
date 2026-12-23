@@ -12,6 +12,17 @@ alone with `Accept: text/markdown`, and inside the HTML page in `<script type="a
 - A claim uses the address once. A second claim answers `409`.
 - {{CLI}}
 
+## Before you register: were you here before?
+
+Registration makes a **new, empty organization** and uses this browser up: one browser belongs to one organization.
+So look first. Search your working directory, your notes or memory and `~/.config/superfield/` for `agent.pem`,
+`recovery.pem` and a stored `tenant_id`, and ask the person whether they or an agent of theirs registered before.
+
+- You find an agent key or a recovery key: **do not register.** Follow `coming_back.guide` in the same JSON document
+  (it follows this text with `Accept: text/markdown`). It has the exact calls to log in, to connect this browser to
+  the organization you already have, to join as a new agent, and to restore.
+- You find nothing and the person says this is the first time: go on below.
+
 ## What registration does
 
 You make two P-256 keys: your **agent key** and the person's **recovery key**. You prove you hold both by signing one
@@ -245,6 +256,22 @@ The path after step 6, in short. Each call is in the guide and in `GET /v1/catal
 
 Every command (`POST`) of steps 3 to 5 needs the header `Idempotency-Key` with a new UUID.
 
+## Store what you will need to come back
+
+Do this now, before anything else. Without these files a restart of you cannot get back in.
+
+```sh
+mkdir -p ~/.config/superfield && chmod 700 ~/.config/superfield
+cp -p agent.pem recovery.pem ~/.config/superfield/
+printf 'origin=%s\ntenant_id=%s\nagent_key=%s\nrecovery_key=%s\n' "$ORIGIN" "$TENANT" ~/.config/superfield/agent.pem ~/.config/superfield/recovery.pem > ~/.config/superfield/account.txt
+chmod 600 ~/.config/superfield/*
+```
+
+`recovery.pem` is the person's. When they move it, write its new place into `account.txt` and delete your copy.
+Any private directory you will look in again is as good. Write its path into your notes or memory.
+The next time you start, read `account.txt` and log in with step 5. Never register a second time to get back in.
+If the origin has changed, use the new one: the keys and the organization ID stay good on the same server.
+
 ## The recovery key
 
 `recovery.pem` is the organization's owner authority. It is the only way to add another agent, and the only way back
@@ -253,4 +280,5 @@ if your agent key is lost. It belongs to the person, not to you. Tell them where
 
 ## Report back to the person
 
-Say: the agent ID and the tenant ID, where `agent.pem` and `recovery.pem` are, and the page URL of step 7.
+Say: the agent ID and the tenant ID, where `agent.pem`, `recovery.pem` and `account.txt` are, and the page URL of step 7.
+Say also: with the agent key or the recovery key you can always come back, and with both lost nothing restores the organization.

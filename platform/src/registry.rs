@@ -318,12 +318,16 @@ impl Registry {
     pub fn lookup_pairing(&self, address: &str, now: u64) -> Result<State, PgError> {
         self.with(|c| {
             let r = c.query(
-                "select expires_at, revoked_at is not null from pairings where address = $1",
+                "select expires_at, revoked_at is not null, claimed_by is not null from pairings where address = $1",
                 &[Some(address)],
             )?;
             Ok(match r.rows.first() {
                 None => State::Unknown,
                 Some(row) if row[1].as_deref() == Some("t") => State::Revoked,
+                // A claimed address is its browser's for good. Only an unclaimed one expires.
+                Some(row) if row[2].as_deref() == Some("t") => {
+                    State::Claimed(row[0].as_deref().and_then(|v| v.parse().ok()).unwrap_or(0))
+                }
                 Some(row) => State::of(
                     row[0].as_deref().and_then(|v| v.parse().ok()).unwrap_or(0),
                     now,
