@@ -49,7 +49,7 @@
 //! ccsd-ctl receipt-key create FILE
 //! ccsd-ctl verifier-key create FILE
 //! ccsd-ctl release-key create FILE
-//! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
+//! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] [--name NAME --version VERSION] --out FILE
 //! ccsd-ctl artifacts sign --dir DIR --key KEYFILE
 //! ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
 //!
@@ -302,7 +302,7 @@ mod secret_prompt;
 const USAGE: &str = "usage:
   ccsd-ctl policy check FILE
   ccsd-ctl release-key create FILE
-  ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
+  ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] [--name NAME --version VERSION] --out FILE
   ccsd-ctl artifacts sign --dir DIR --key KEYFILE
   ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
   ccsd-ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH [--ccsd PATH]
@@ -1584,7 +1584,12 @@ fn artifacts_command(args: Vec<String>) -> Result<(), Failure> {
                 Some(f) => Some(std::fs::read_to_string(f).map_err(|e| c(e.to_string()))?),
                 None => None,
             };
-            let out = art::sbom(&lock, only.as_deref()).map_err(c)?;
+            let component = match (flags.get("--name"), flags.get("--version")) {
+                (Some(n), Some(v)) => Some((n.as_str(), v.as_str())),
+                (None, None) => None,
+                _ => return Err(u("--name and --version go together")),
+            };
+            let out = art::sbom(&lock, only.as_deref(), component).map_err(c)?;
             std::fs::write(flag("--out")?, out).map_err(|e| c(e.to_string()))
         }
         ["artifacts", "sign"] => {

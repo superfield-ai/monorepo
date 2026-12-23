@@ -667,6 +667,8 @@ if step "ci gate order" check; then
   check bash tests/integration-batch-legacy-selftest.sh
   check bash scripts/check-cargo-config.sh
   check bash tests/cargo-config-selftest.sh
+  # The CCSD release build refuses a cargo feature on ccsd-core or ccsd-audit (ADR 0028); no build runs here.
+  check bash ccsd/scripts/repro-build.sh --selftest
   check bash scripts/check-node-disk-ledger.sh
 fi
 
