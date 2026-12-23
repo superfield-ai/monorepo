@@ -67,7 +67,24 @@ A code change tests the packages it changes and the packages that depend on them
 
 ## Measuring waste
 
-An append-only ledger records every gate run. A report prints the minutes by lane and by job, the minutes on a tree that already had a pass, and the minutes of package jobs on docs changes. Planned: `scripts/ci-waste.sh`. Feature: `ci-run-ledger-and-waste-report`. Not in force today.
+An append-only ledger records every gate run made by hand. `bash scripts/ci-waste.sh report` reads it. In force. Feature: `ci-run-ledger-and-waste-report`.
+
+The ledger is `~/tmp/monorepo-ci-ledger/ledger.tsv` on each host. `CI_LEDGER_FILE` names another file. Each line is one check of one run: a step of `scripts/ci-gates.sh`, or a package run of `scripts/gate-packages.sh`. `scripts/ci-waste.sh` lists the nine fields. Three rules make the numbers honest:
+
+- Only a line that reads `ok` is a pass. A check that was refused, was killed, ran no test, or whose tree changed under it reads `refused`, `killed`, `empty` or `void`.
+- The job of every run that `scripts/gate-packages.sh` starts is `packages`, its fast gate included.
+- The lane is `unknown` on a tree with no lane picker.
+
+The report prints minutes, with one decimal:
+
+- By lane, and by job.
+- On a tree that already had a pass. A `ran` line counts when an earlier line holds the same tree, job and check with `ok`. A `reused` line never counts.
+- Of package jobs on docs-only changes.
+- With lane `unknown`, so a number is not read as complete when it is not.
+
+`--since YYYY-MM-DD` leaves out older lines. `--ledger FILE` reads another file. The report counts and names each line it cannot parse.
+
+The ledger measures only. No gate reads it. A failed append prints one warning and changes no exit code. `CI_LEDGER=off` appends nothing. A run of `forgectl run-ci` appends nothing, because its container has no host store.
 
 ## Landing evidence
 
@@ -128,7 +145,7 @@ A state is `planned` or `in force`. A feature that lands a rule changes its row 
 | A code change lands on a lane proof (with a ctl that has it)   | `forgectl-landing-accepts-lane-proof`                     | forgectl, `scripts/integration-batch.sh`             | none                                                                                                                                               | in force |
 | Lane picker, docs lane with no cargo, refusals on docs changes | `ci-docs-lane-without-cargo-and-docs-only-refusals`       | `scripts/ci-scope.sh`, `scripts/check-doc-facts.sh`  | `CI_LANES` in `scripts/ci-scope.sh`, `CI_DOCS_READER_TESTS` in `scripts/ci-gates.sh`, `CI_DOCS_GUARD` in `scripts/gate-packages.sh`                | in force |
 | Tree proofs, failed-only reruns, closure selection             | `ci-tree-proofs-failed-only-reruns-and-closure-selection` | `scripts/gate-packages.sh`, `scripts/gate-proofs.py` | `CI_HOST_PROOFS` in `scripts/ci-gates.sh`, `CI_RERUN_FAILED_ONLY` in `scripts/gate-packages.sh`, `CI_CLOSURE_SELECT` in `scripts/gate-packages.sh` | planned  |
-| Run ledger and waste report                                    | `ci-run-ledger-and-waste-report`                          | `scripts/ci-waste.sh`                                | `CI_LEDGER` in `scripts/ci-gates.sh`                                                                                                               | planned  |
+| Run ledger and waste report                                    | `ci-run-ledger-and-waste-report`                          | `scripts/ci-waste.sh`                                | `CI_LEDGER` in `scripts/ci-gates.sh`                                                                                                               | in force |
 | A document edit selects only its readers                       | `ci-select-packages-doc-edit-scope`                       | `ci/affected-packages.py`                            | none                                                                                                                                               | planned  |
 
 ## Rollback switches

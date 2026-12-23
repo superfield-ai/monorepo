@@ -285,7 +285,7 @@ The decisions:
 - A prior CI result on the same tree is reused.
 - A rerun runs only the checks that failed.
 
-The whole plan is [docs/technical/ci-strategy.md](technical/ci-strategy.md). It says which rules are in force today and names the feature that puts each other rule in force. No nightly or scheduled full run is added: "No backstop, by owner decision of 25 October 2026" under "Package-scoped merge runs" below stands.
+The whole plan is [docs/technical/ci-strategy.md](technical/ci-strategy.md). It says which rules are in force today and names the feature that puts each other rule in force. `bash scripts/ci-waste.sh report` prints where the CI minutes went ("Measuring waste" there). No nightly or scheduled full run is added: "No backstop, by owner decision of 25 October 2026" under "Package-scoped merge runs" below stands.
 
 ### Lead with code-aware branching
 

@@ -195,6 +195,15 @@ wham_packages=(wham-core wham-elements wham-font wham-ui ui-core ui-wasm wham-te
 wham_excludes=()
 for wham_pkg in "${wham_packages[@]}"; do wham_excludes+=(--exclude "$wham_pkg"); done
 
+# The run ledger (scripts/ci-waste.sh, ci-run-ledger-and-waste-report): a host run appends one line per step when it ends.
+# A run in the CI image is recorded by scripts/ci-image-hand-run.sh. CI_LEDGER=off records nothing. A gate script that a
+# step runs is part of that step, so it records nothing of its own.
+ledger=""
+if [ "${CI_LEDGER:-on}" != off ] && [ -f scripts/ci-waste.sh ]; then
+  ledger=$(bash scripts/ci-waste.sh start --job "$mode") || ledger=""
+fi
+export CI_LEDGER=off
+
 # Every step reports its elapsed seconds, and the script ends with a table of all of them and the total, also when a
 # step fails. The test step adds the time of each test binary (see test_times).
 #
@@ -211,6 +220,10 @@ script_start=$(date +%s)
 step_name=""
 step_start=$script_start
 timings=()
+# The end marker of each step, for the run ledger.
+step_ends=()
+# Set by the last line of the script. A run that ends without it failed or was cut off.
+gate_done=0
 # Result reuse on an identical tree (docs/engineering-strategy.md section 4, "Result reuse on an identical tree is
 # on", gate-steps-reuse-proofs-for-identical-trees). scripts/ci-image-hand-run.sh computes the tree id of the worktree
 # (uncommitted and untracked files included) and the CI image id, mounts the proof store for that pair read-only at
@@ -260,6 +273,7 @@ end_step() {
         "${step_key:+$mode}" "$step_key" "$step_name"
     fi
     printf '::forge-gate:: end %s %s %s %s\n' "$now" "$secs" "$verdict" "$step_name"
+    step_ends+=("::forge-gate:: end $now $secs $verdict $step_name")
     timings+=("$(printf '%6ss  %s' "$secs" "$step_name")")
     step_name=""
   fi
@@ -295,6 +309,7 @@ reuse_step() {
   fi
   printf 'reused: %s from %s (%s)\n' "$step_name" "$source_log" "$source_time"
   printf '::forge-gate:: end %s 0 reused %s\n' "$(date +%s)" "$step_name"
+  step_ends+=("::forge-gate:: end $(date +%s) 0 reused $step_name")
   reused_timings+=("$(printf '%6s   %s (from %s)' reused "$step_name" "$source_time")")
   step_name=""
   return 0
@@ -335,6 +350,11 @@ finish() {
   [ -n "$records_tmp" ] && rm -rf "$records_tmp"
   [ -n "$reused_counts" ] && rm -f "$reused_counts"
   [ -n "${no_cargo_dir:-}" ] && rm -rf "$no_cargo_dir"
+  if [ -n "${ledger:-}" ]; then
+    local ended=$status
+    if [ "$gate_done" = 0 ] && [ "$status" -eq 0 ]; then ended=cut; fi
+    printf '%s\n' "${step_ends[@]}" | CI_LEDGER=on bash scripts/ci-waste.sh append "$ledger" "$ended" || true
+  fi
   return $status
 }
 trap finish EXIT
@@ -584,6 +604,8 @@ if step "ci gate order" check; then
   # (ci-plan-documents-and-agent-instructions). The self-test runs the defeat runs on fixture copies.
   check bash scripts/check-ci-strategy.sh
   check bash scripts/check-ci-strategy.sh --selftest
+  # The run ledger and the waste report, with their defeat runs (ci-run-ledger-and-waste-report).
+  check bash tests/ci-waste-selftest.sh
   check bash tests/ci-image-hand-run-logs-selftest.sh
   # Result reuse on an identical tree: proofs, their keys, and the defeat run (gate-steps-reuse-proofs-for-identical-trees).
   check bash tests/gate-proof-selftest.sh
@@ -1116,3 +1138,4 @@ if [ -n "${untested:-}" ]; then
 else
   printf '\nci-gates (%s): OK\n' "$mode"
 fi
+gate_done=1
