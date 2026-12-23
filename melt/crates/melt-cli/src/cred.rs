@@ -79,6 +79,12 @@ const ROLES: &[Role] = &[
     ),
 ];
 
+/// The words that make `melt` CCSD's program of `role` with no settings file read, in front of that program's own
+/// arguments. `melt dev` and `melt deploy` start each CCSD role with them.
+pub const fn leading_words(role: &'static str) -> [&'static str; 3] {
+    ["cred", "--no-settings", role]
+}
+
 /// Melt's own words, between `cred` and ROLE. They never reach CCSD.
 #[derive(Default)]
 struct Options {
