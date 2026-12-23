@@ -112,6 +112,9 @@ pub struct PlanFlowd {
     pub prototype_unprotected_receipt: bool,
     /// What a step runs in on this deployment, in the operator's words. The guide prints it. Platform cannot know it.
     pub runner_note: Option<String>,
+    /// flowd's Unix socket, as the plan service sees it. A landing asks flowd's gate there for `merge-feature`. The
+    /// plan service gets it as `FLOWD_SOCKET`. Without it the landing finds no gate and is refused.
+    pub gate_socket: Option<PathBuf>,
 }
 
 impl PlanFlowd {
@@ -586,6 +589,10 @@ impl ProjectPlans {
             .env("TMPDIR", dir.join("tmp"))
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null());
+        // ctl reads the gate's socket from this name (`ctl/crates/core/src/config.rs`, ENV_FLOWD_SOCKET).
+        if let Some(socket) = self.settings.flowd.as_ref().and_then(|f| f.gate_socket.as_ref()) {
+            command.env("FLOWD_SOCKET", socket);
+        }
     }
 
     /// Run one step of the setup to its end.

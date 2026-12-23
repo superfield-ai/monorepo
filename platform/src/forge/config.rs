@@ -200,6 +200,9 @@ struct FilePlanFlowd {
     /// What a step runs in here, for the guide: the image, the shell, the network. The operator's words.
     #[serde(default)]
     runner_note: Option<String>,
+    /// flowd's Unix socket as a plan service sees it, for the gate of a landing.
+    #[serde(default)]
+    gate_socket: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -583,6 +586,7 @@ impl ForgeConfig {
                         prototype_unprotected_receipt: f
                             .prototype_only_accept_unprotected_flowd_receipt,
                         runner_note: f.runner_note,
+                        gate_socket: f.gate_socket,
                     }),
                 };
                 settings.check()?;
