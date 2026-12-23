@@ -10,7 +10,7 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   decision of 15 December 2026).
 - The `replan` and `spec` skills and the plugin README say who runs
   `force-close`: `--merged` is for work already on trunk, and `--wontfix` is
-  the owner's alone. The forgectl plugin is 0.33.39.
+  the owner's alone.
 - Plan groups organize work only (`forgectl-groups-are-not-releases`, owner
   concern of 15 December 2026). `forgectl release-tag` is removed: clap
   answers `unrecognized subcommand 'release-tag'`. flowd refuses a `release-tag`
@@ -22,7 +22,6 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   pushed unless a pattern names it. An older forgectl refuses a
   `.forgectl.yaml` that sets the key, so install this release before a repo
   sets it.
-
 - `batch-record` accepts a `gate-lane` line as evidence for a batch tip
   (`forgectl-landing-accepts-lane-proof`, owner decision of 21 December 2026).
   A `lane=code` pass clears any change. A `lane=docs` pass clears only a change
@@ -30,6 +29,12 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   otherwise it is refused as `batch-lane-mismatch`, or `batch-lane-no-scope`
   when trunk has no picker. `show-batch` and `check-merge-ready --batch` print
   the lane. A `gate-packages` line is handled as before.
+- The forgectl plugin is 0.33.41. Its new hook refuses software CI on a
+  docs-only change (`ci-docs-lane-without-cargo-and-docs-only-refusals`). It
+  takes force once this plugin version is installed.
+- The example dashboard loads archive months, CI evidence and feature details
+  on demand, through the new `forgectl dashboard-view <view> [<id>]` command,
+  which prints compact JSON.
 
 ## 0.25.0
 
