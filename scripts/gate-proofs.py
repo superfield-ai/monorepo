@@ -495,12 +495,22 @@ def cmd_plan(a):
         run = [n for n in names if needs(n, unit)]
         if run:
             chosen = [b for n in run for b in by_package[n]["binaries"] if b["kind"] in unit]
-            opened = [b for b in chosen if b["state"] == "open"]
-            narrow = len(opened) < len(chosen) and all(by_package[n]["binaries"] for n in run)
-            emit("nextest", run, dash_p(run), [b for b in (opened if narrow else chosen)])
-            if narrow:
+            started, parts = [], []
+            for n in run:
+                mine = [b for b in chosen if b["package"] == n]
+                opened = [b for b in mine if b["state"] == "open"]
+                # nextest refuses a filterset that names a binary the build does not have, and a target whose required
+                # features are off is not built. Such a package starts whole.
+                if len(opened) == len(mine) or any(b["features"] for b in opened):
+                    started += mine
+                    parts.append(f"package(={n})")
+                else:
+                    started += opened
+                    parts += [f"binary_id(={b['nextest']})" for b in opened]
+            emit("nextest", run, dash_p(run), started)
+            if len(started) < len(chosen):
                 with open(os.path.join(a.out, "filter"), "w", encoding="utf-8") as f:
-                    f.write(" | ".join(f"binary_id(={b['nextest']})" for b in opened))
+                    f.write(" | ".join(parts))
         docs = [n for n in names if any(b["kind"] == "doc" and b["state"] == "open" for b in by_package[n]["binaries"])]
         if docs:
             emit("doc", docs, dash_p(docs), [b for n in docs for b in by_package[n]["binaries"] if b["kind"] == "doc"])
