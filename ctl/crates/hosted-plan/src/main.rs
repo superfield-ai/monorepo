@@ -1,6 +1,6 @@
 //! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
 //!
-//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>] [--landing-workflow <version> --landing-receipt-keys <id>:<hex>,... [--landing-closed-account-key <id>] [--prototype-only-landing-unprotected-key <id>] [--flowd-runs-credential <file>]]]`
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> (--flowd-credential <file> | --flowd-parent-credential <file>) [--flowd-tls-domain <name>] [(--landing-workflow <version> | --landing-workflow-file <file>) --landing-receipt-keys <id>:<hex>,... [--landing-closed-account-key <id>] [--prototype-only-landing-unprotected-key <id>] [--flowd-runs-credential <file>]]]`
 //!
 //! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
 //! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
@@ -24,6 +24,19 @@
 //! required: its installation id, the certificate it is trusted by, and the credential of the session its policy
 //! names. The project has the same id in flowd. Without `--flowd` the workflow calls are refused. It is not read from
 //! the `flowd.*` configuration, because `flowd.endpoint` there turns off the `flowd.socket` that admits a candidate.
+//!
+//! `--flowd-parent-credential` takes the place of `--flowd-credential` (forge prototype plan, owner decision 21 of
+//! 23 December 2026). Its file holds the token of a session that may delegate. This program never makes a project
+//! call with that token. Before its first flowd call it asks flowd for a child session bound to `--project`, with
+//! the actions `operation.read`, `server.info` and `workflow.register`, and makes every call under the child. The
+//! child's token stays in memory. When flowd says the child is unknown, expired or revoked, the program asks for a
+//! new one and makes the call again. flowd's `hosted_projects` rule in its `policy.yaml` names the parent session,
+//! and then lets each child register for and read its own project alone. Compile only, untested.
+//!
+//! `--landing-workflow-file` takes the place of `--landing-workflow` (the same decision). Its file holds one
+//! workflow version, and is read at each use, so the project's landing workflow can be chosen and changed while this
+//! program runs. While the file is missing or empty no landing workflow is chosen: a call that names an attempt is
+//! refused as `landing_workflow_not_chosen`. A call that names none is judged by the run ledger, as before.
 //!
 //! `--landing-workflow` names the one registered workflow whose protected attempt admits a candidate, by its version. A
 //! caller may then name the attempt that tested its candidate. This program reads that attempt from flowd and verifies
@@ -66,6 +79,8 @@ fn run() -> Result<(), String> {
         (None, None, None, None, None);
     let (mut remote, mut share_records, mut shown) = (None, false, None);
     let (mut landing, mut keys, mut closed, mut runs) = (None, None, None, None);
+    // Owner decision 21 (23 December 2026): see the module's text. Compile only, untested.
+    let (mut parent, mut landing_file): (Option<String>, Option<String>) = (None, None);
     // PROTOTYPE ONLY: see the module's text.
     let mut prototype_unprotected: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -86,8 +101,10 @@ fn run() -> Result<(), String> {
             "--flowd-installation" => &mut installation,
             "--flowd-trust" => &mut trust,
             "--flowd-credential" => &mut credential,
+            "--flowd-parent-credential" => &mut parent,
             "--flowd-tls-domain" => &mut tls_domain,
             "--landing-workflow" => &mut landing,
+            "--landing-workflow-file" => &mut landing_file,
             "--landing-receipt-keys" => &mut keys,
             "--landing-closed-account-key" => &mut closed,
             "--prototype-only-landing-unprotected-key" => &mut prototype_unprotected,
@@ -112,17 +129,35 @@ fn run() -> Result<(), String> {
     let sharp = sharp
         .map(|p| std::fs::canonicalize(&p).map_err(|e| format!("--sharp {p}: {e}")))
         .transpose()?;
-    let flowd =
-        match (flowd, installation, trust, credential) {
-            (None, None, None, None) if tls_domain.is_none() => None,
-            (Some(address), Some(installation), Some(trust), Some(credential)) => Some(
-                FlowdCalls::new(&address, &installation, &trust, &credential, tls_domain)?,
-            ),
-            _ => return Err(
-                "--flowd, --flowd-installation, --flowd-trust and --flowd-credential go together"
-                    .into(),
-            ),
-        };
+    let flowd = match (flowd, installation, trust, credential, parent) {
+        (None, None, None, None, None) if tls_domain.is_none() => None,
+        (Some(address), Some(installation), Some(trust), Some(credential), None) => Some(
+            FlowdCalls::new(&address, &installation, &trust, &credential, tls_domain)?,
+        ),
+        (Some(address), Some(installation), Some(trust), None, Some(parent)) => {
+            Some(FlowdCalls::with_parent(
+                &address,
+                &installation,
+                &trust,
+                &parent,
+                tls_domain,
+                &project,
+            )?)
+        }
+        _ => return Err(
+            "--flowd, --flowd-installation, --flowd-trust and exactly one of --flowd-credential and --flowd-parent-credential go together"
+                .into(),
+        ),
+    };
+    // Which of the two names the landing workflow: `Ok` the version itself, `Err` the file that holds it.
+    let landing = match (landing, landing_file) {
+        (Some(_), Some(_)) => {
+            return Err("--landing-workflow and --landing-workflow-file exclude each other".into())
+        }
+        (Some(version), None) => Some(Ok(version)),
+        (None, Some(file)) => Some(Err(file)),
+        (None, None) => None,
+    };
     let flowd = match (flowd, landing, keys) {
         (flowd, None, None)
             if runs.is_none() && closed.is_none() && prototype_unprotected.is_none() =>
@@ -135,17 +170,20 @@ fn run() -> Result<(), String> {
                     "forgectl-hosted-plan: PROTOTYPE ONLY: an attempt of a flowd that is not protected admits a candidate when the key {id} signed its receipt"
                 );
             }
-            Some(flowd.with_landing_runs(
-                &landing,
-                &keys,
-                closed.as_deref(),
-                prototype_unprotected.as_deref(),
-                runs.as_deref(),
-            )?)
+            let (closed, unprotected) = (closed.as_deref(), prototype_unprotected.as_deref());
+            let runs = runs.as_deref();
+            Some(match landing {
+                Ok(version) => {
+                    flowd.with_landing_runs(&version, &keys, closed, unprotected, runs)?
+                }
+                Err(file) => {
+                    flowd.with_landing_runs_from_file(&file, &keys, closed, unprotected, runs)?
+                }
+            })
         }
         _ => {
             return Err(
-                "--landing-workflow and --landing-receipt-keys go together, and they need --flowd"
+                "--landing-workflow or --landing-workflow-file, and --landing-receipt-keys go together, and they need --flowd"
                     .into(),
             )
         }

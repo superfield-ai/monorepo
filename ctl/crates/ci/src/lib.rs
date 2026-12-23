@@ -27,6 +27,7 @@ pub mod log;
 pub mod manifest;
 pub mod platform_executor;
 pub mod prefetch;
+pub mod project_sessions;
 pub mod receipt_producer;
 pub mod run_measures;
 pub mod rustc_cache;

@@ -111,9 +111,23 @@ struct Entry {
 
 type Shared = Arc<Mutex<Entry>>;
 
-/// The adapter: one flowd client and the operations it holds.
+// Plan: forge prototype plan, owner decision 21 (23 December 2026): one flowd session per project.
+// Intent: the adapter serves every project of a deployment. With one session it could act on any of them.
+// Approach: with `--per-project-sessions` the configured session only delegates, and each project's calls go through
+//           a client under a child bound to that project (`crate::project_sessions`). A call that flowd refuses
+//           because the child is unknown, expired or revoked is made once more under a new child.
+// Status: implemented, compile only, untested. Off without the flag: `One` is the adapter as it was.
+enum Flowd {
+    One(Arc<dyn FlowdClient>),
+    PerProject(crate::project_sessions::ProjectClients),
+}
+
+/// The actions a project's child session holds: begin and step an attempt, read it, cancel it.
+pub const CHILD_ACTIONS: [&str; 3] = ["operation.cancel", "operation.read", "run.submit"];
+
+/// The adapter: its flowd client, or one per project, and the operations it holds.
 pub struct Adapter {
-    client: Arc<dyn FlowdClient>,
+    client: Flowd,
     state_dir: Option<PathBuf>,
     ops: Mutex<HashMap<String, Shared>>,
     busy_retry: Duration,
@@ -123,11 +137,51 @@ impl Adapter {
     /// An adapter over `client`. `state_dir` holds one JSON file per operation, so a restart resumes them.
     pub fn new(client: Arc<dyn FlowdClient>, state_dir: Option<PathBuf>) -> Arc<Adapter> {
         Arc::new(Adapter {
-            client,
+            client: Flowd::One(client),
             state_dir,
             ops: Mutex::new(HashMap::new()),
             busy_retry: BUSY_RETRY,
         })
+    }
+
+    /// An adapter that makes every call for a project under a child session bound to that project. `parent` names
+    /// flowd and holds the token of a session that may delegate. That token is shown to flowd only to make a child.
+    /// Owner decision 21 (23 December 2026). Compile only, untested.
+    pub fn per_project(
+        parent: forge_flowd_client::FlowdClientConfig,
+        state_dir: Option<PathBuf>,
+    ) -> Arc<Adapter> {
+        let clients = crate::project_sessions::ProjectClients::new(parent, &CHILD_ACTIONS);
+        Arc::new(Adapter {
+            client: Flowd::PerProject(clients),
+            state_dir,
+            ops: Mutex::new(HashMap::new()),
+            busy_retry: BUSY_RETRY,
+        })
+    }
+
+    /// Make one flowd call for `project`. Without per-project sessions it is the call itself, on the one client.
+    async fn flowd<T, Fut>(
+        &self,
+        project: &str,
+        call: impl Fn(Arc<dyn FlowdClient>) -> Fut,
+    ) -> Result<T, ClientError>
+    where
+        Fut: std::future::Future<Output = Result<T, ClientError>>,
+    {
+        let clients = match &self.client {
+            Flowd::One(client) => return call(client.clone()).await,
+            Flowd::PerProject(clients) => clients,
+        };
+        let client = clients.client(project, None).await?;
+        match call(client.clone()).await {
+            // A refused session ran nothing, so the same call under a new child is not a second effect.
+            Err(lost) if crate::project_sessions::session_lost(&lost) => {
+                let fresh = clients.client(project, Some(&client)).await?;
+                call(fresh).await
+            }
+            answer => answer,
+        }
     }
 
     /// Load every operation in the state directory and resume the unfinished ones.
@@ -233,18 +287,18 @@ impl Adapter {
         let Some(shared) = self.get(id) else {
             return false;
         };
-        let exec = {
+        let (exec, project) = {
             let mut e = shared.lock().unwrap();
             if e.done.is_some() {
                 return true;
             }
             e.cancel_requested = true;
             self.persist(&e);
-            e.execution_id.clone()
+            (e.execution_id.clone(), e.pin.project_id.clone())
         };
         if let Some(exec) = exec.and_then(|x| x.parse::<OperationId>().ok()) {
             // Stops a step already running. The driver settles the operation from flowd's own state.
-            let _ = self.client.cancel_execution(exec).await;
+            let _ = self.cancel_attempt(&project, exec).await;
         }
         true
     }
@@ -273,11 +327,14 @@ impl Adapter {
                 self.finish(&shared, "canceled", None, None, None, None, true);
                 return;
             }
-            match self
-                .client
-                .begin_execution(spec.clone(), op.clone(), BeginExecutionOptions::default())
-                .await
-            {
+            let begun = self.flowd(&pin.project_id, |c| {
+                let (spec, op) = (spec.clone(), op.clone());
+                async move {
+                    c.begin_execution(spec, op, BeginExecutionOptions::default())
+                        .await
+                }
+            });
+            match begun.await {
                 Ok((exec, _prep, digest, steps)) => break (exec, digest, steps),
                 Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
                     // flowd runs one attempt per project at a time. The operation stays queued.
@@ -300,7 +357,7 @@ impl Adapter {
         if manifest_digest != pin.workflow_digest {
             // The manifest flowd resolved is not the workflow Platform pinned. Nothing runs, and the attempt
             // is cancelled so it does not hold flowd's one slot for the project.
-            let _ = self.client.cancel_execution(execution_id).await;
+            let _ = self.cancel_attempt(&pin.project_id, execution_id).await;
             self.finish(
                 &shared,
                 "failed",
@@ -324,7 +381,7 @@ impl Adapter {
         });
 
         // A resumed operation skips the steps flowd already ran.
-        let done_steps: Vec<String> = match self.client.get_execution(execution_id).await {
+        let done_steps: Vec<String> = match self.attempt(&pin.project_id, execution_id).await {
             Ok(s) => s
                 .steps
                 .iter()
@@ -343,11 +400,11 @@ impl Adapter {
                 continue;
             }
             let key = format!("{op}:step:{step}");
-            match self
-                .client
-                .submit_step(spec.clone(), key, execution_id, step.clone())
-                .await
-            {
+            let submitted = self.flowd(&pin.project_id, |c| {
+                let (spec, key, step) = (spec.clone(), key.clone(), step.clone());
+                async move { c.submit_step(spec, key, execution_id, step).await }
+            });
+            match submitted.await {
                 Ok(done) => {
                     self.update(&shared, |e| {
                         e.logs
@@ -366,7 +423,7 @@ impl Adapter {
                         failure = Some(format!("step_lost: {step}: {e}"));
                         // The attempt may still hold flowd's slot, and a cancelled attempt is invalid for
                         // passing evidence.
-                        let _ = self.client.cancel_execution(execution_id).await;
+                        let _ = self.cancel_attempt(&pin.project_id, execution_id).await;
                     }
                     break;
                 }
@@ -376,11 +433,11 @@ impl Adapter {
         // Settle from flowd's own state, never from the loop above.
         let cancel = shared.lock().unwrap().cancel_requested;
         if cancel {
-            let _ = self.client.cancel_execution(execution_id).await;
+            let _ = self.cancel_attempt(&pin.project_id, execution_id).await;
         }
         let deadline = tokio::time::Instant::now() + CANCEL_SETTLE;
         loop {
-            let state = self.client.get_execution(execution_id).await;
+            let state = self.attempt(&pin.project_id, execution_id).await;
             let terminal = matches!(&state, Ok(s) if is_terminal(&s.status));
             if terminal || !cancel || tokio::time::Instant::now() >= deadline {
                 self.settle(&shared, state, cancel, failure);
@@ -390,18 +447,37 @@ impl Adapter {
         }
     }
 
+    async fn cancel_attempt(&self, project: &str, execution: OperationId) -> Result<(), ClientError> {
+        self.flowd(project, |c| async move {
+            c.cancel_execution(execution).await.map(|_| ())
+        })
+        .await
+    }
+
+    async fn attempt(
+        &self,
+        project: &str,
+        execution: OperationId,
+    ) -> Result<forge_flowd_protocol::ExecutionState, ClientError> {
+        self.flowd(project, |c| async move { c.get_execution(execution).await })
+            .await
+    }
+
     /// Ask flowd to answer the operation with an earlier run's result. `true` when it did, and the operation is
     /// settled. Any other answer, and any error, leaves the operation to run.
     async fn reused(&self, shared: &Shared, pin: &Pin) -> bool {
         let key = format!("{}:reuse", pin.operation_id);
+        let key = key.as_str();
         let asked = self
-            .client
-            .request_reuse(
-                &pin.project_id,
-                &pin.commit_sha,
-                &pin.workflow_version,
-                &key,
-            )
+            .flowd(&pin.project_id, |c| async move {
+                c.request_reuse(
+                    &pin.project_id,
+                    &pin.commit_sha,
+                    &pin.workflow_version,
+                    key,
+                )
+                .await
+            })
             .await;
         // A cancel that came meanwhile is the run path's to answer.
         if shared.lock().unwrap().cancel_requested {

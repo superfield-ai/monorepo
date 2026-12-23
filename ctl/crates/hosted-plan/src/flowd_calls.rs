@@ -10,6 +10,7 @@
 //         its `policy.yaml` has a `workflow_registration` or a `check_reuse` entry for the project.
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use forge_core::attempt_proof::{AttemptSaid, LandingKeys};
 use forge_core::hosted_plan::{
@@ -21,8 +22,70 @@ use forge_flowd_protocol::{BearerToken, Endpoint, GateFlowPin, OperationId, Prot
 /// Where flowd is, and what this program shows it.
 pub struct FlowdCalls {
     config: FlowdClientConfig,
+    /// The file with this program's session token. With `child`, the token of the parent that only delegates.
     credential: PathBuf,
+    child: Option<ChildSession>,
     landing: Option<LandingRuns>,
+}
+
+// Plan: forge prototype plan, owner decision 21 (23 December 2026): a project that Platform starts by itself is
+//       connected to the deployment's flowd with no operator step, and flowd keeps the projects apart.
+// Intent: every such program holds the same enrolled credential. A call made with it could name any project.
+// Approach: with `--flowd-parent-credential` the enrolled session only delegates. Before its first flowd call the
+//           program asks for a child bound to its own project (`forge_ci::project_sessions`), and makes every
+//           call under it. A child that flowd no longer knows is replaced once, and the call is made again.
+// Status: implemented, compile only, untested. Off without the flag: the session in `--flowd-credential` is used.
+struct ChildSession {
+    /// The project of this program, `--project`. flowd binds the child to it.
+    project: String,
+    /// The child's token, in memory alone. `None` until the first flowd call.
+    token: Mutex<Option<BearerToken>>,
+}
+
+/// The actions the child holds: register and list workflows, read an attempt, and ask which flowd answers.
+pub const CHILD_ACTIONS: [&str; 3] = ["operation.read", "server.info", "workflow.register"];
+
+/// The stable name of the refusal when `--landing-workflow-file` names no workflow yet.
+pub const NO_LANDING_WORKFLOW: &str = "landing_workflow_not_chosen";
+
+/// Where the landing workflow's version is read.
+enum LandingWorkflow {
+    /// `--landing-workflow`: the operator's choice for the life of the program.
+    Named(String),
+    /// `--landing-workflow-file`: read at each use, so the choice can be made and changed while the program runs.
+    File(PathBuf),
+}
+
+impl LandingWorkflow {
+    /// The version to hold an attempt to, now. Owner decision 21 (23 December 2026). Compile only, untested.
+    fn now(&self) -> Result<String, HostedPlanError> {
+        let file = match self {
+            LandingWorkflow::Named(version) => return Ok(version.clone()),
+            LandingWorkflow::File(file) => file,
+        };
+        let refuse = |why: String| {
+            let said = format!(
+                "the project has chosen no landing workflow: {}: {why}",
+                file.display()
+            );
+            Err(HostedPlanError::refused(NO_LANDING_WORKFLOW, said))
+        };
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return refuse("the file is not there".into())
+            }
+            Err(e) => return refuse(e.to_string()),
+        };
+        let version = text.strip_suffix('\n').unwrap_or(&text);
+        if version.is_empty() {
+            return refuse("the file is empty".into());
+        }
+        if !GateFlowPin::digest_is_sha256(version) {
+            return refuse("it does not hold `sha256:` and 64 lowercase hex".into());
+        }
+        Ok(version.to_string())
+    }
 }
 
 // Plan: ctl-serial-queue-for-hosted-plan (forge plan §4.5, §4.9 step 7; `forge_core::attempt_proof`)
@@ -35,9 +98,10 @@ pub struct FlowdCalls {
 // Status: implemented, compile only, untested. Off without `--landing-workflow`.
 struct LandingRuns {
     /// The version's name, `sha256:` and 64 hex characters.
-    workflow: String,
+    workflow: LandingWorkflow,
     keys: LandingKeys,
-    credential: PathBuf,
+    /// `--flowd-runs-credential`. `None` reads the attempt under this program's own session.
+    credential: Option<PathBuf>,
 }
 
 impl FlowdCalls {
@@ -77,8 +141,29 @@ impl FlowdCalls {
         Ok(FlowdCalls {
             config,
             credential,
+            child: None,
             landing: None,
         })
+    }
+
+    /// As [`FlowdCalls::new`], but `parent_credential` holds the token of a session that may delegate, and every
+    /// call for `project` is made under a child of it that flowd bound to `project`. The child is asked for at the
+    /// first call, so the program starts while flowd is down. Owner decision 21 (23 December 2026). Compile only,
+    /// untested.
+    pub fn with_parent(
+        address: &str,
+        installation: &str,
+        trust: &str,
+        parent_credential: &str,
+        tls_domain: Option<String>,
+        project: &str,
+    ) -> Result<FlowdCalls, String> {
+        let mut calls = FlowdCalls::new(address, installation, trust, parent_credential, tls_domain)?;
+        calls.child = Some(ChildSession {
+            project: project.to_string(),
+            token: Mutex::new(None),
+        });
+        Ok(calls)
     }
 
     /// Admit a candidate on a protected attempt of `workflow`, too. `keys` are the receipt keys, as
@@ -86,7 +171,7 @@ impl FlowdCalls {
     /// as well. `credential` holds the token of the session that begins those attempts. Without it this program's own is
     /// used.
     pub fn with_landing_runs(
-        mut self,
+        self,
         workflow: &str,
         keys: &str,
         closed_account_key: Option<&str>,
@@ -98,6 +183,47 @@ impl FlowdCalls {
                 "--landing-workflow {workflow} is not `sha256:` and 64 lowercase hex"
             ));
         }
+        let workflow = LandingWorkflow::Named(workflow.to_string());
+        self.with_landing(
+            workflow,
+            keys,
+            closed_account_key,
+            prototype_unprotected_key,
+            credential,
+        )
+    }
+
+    /// As [`FlowdCalls::with_landing_runs`], but the workflow's version is read from `file` at each use. A file that
+    /// is missing or empty means that the project has chosen no landing workflow yet: a call that names an attempt is
+    /// then refused as [`NO_LANDING_WORKFLOW`]. Owner decision 21 (23 December 2026). Compile only, untested.
+    pub fn with_landing_runs_from_file(
+        self,
+        file: &str,
+        keys: &str,
+        closed_account_key: Option<&str>,
+        prototype_unprotected_key: Option<&str>,
+        credential: Option<&str>,
+    ) -> Result<FlowdCalls, String> {
+        // Before the program moves into the checkout.
+        let file = std::path::absolute(file)
+            .map_err(|e| format!("--landing-workflow-file {file}: {e}"))?;
+        self.with_landing(
+            LandingWorkflow::File(file),
+            keys,
+            closed_account_key,
+            prototype_unprotected_key,
+            credential,
+        )
+    }
+
+    fn with_landing(
+        mut self,
+        workflow: LandingWorkflow,
+        keys: &str,
+        closed_account_key: Option<&str>,
+        prototype_unprotected_key: Option<&str>,
+        credential: Option<&str>,
+    ) -> Result<FlowdCalls, String> {
         let mut keys =
             LandingKeys::parse(keys).map_err(|why| format!("--landing-receipt-keys: {why}"))?;
         if let Some(id) = closed_account_key {
@@ -111,14 +237,18 @@ impl FlowdCalls {
                 .with_prototype_only_unprotected(id)
                 .map_err(|why| format!("--prototype-only-landing-unprotected-key: {why}"))?;
         }
+        // Without one the attempt is read under this program's own session, whose file `new` already read.
         let credential = match credential {
-            None => self.credential.clone(),
-            Some(file) => std::path::absolute(file)
-                .map_err(|e| format!("--flowd-runs-credential {file}: {e}"))?,
+            None => None,
+            Some(file) => {
+                let file = std::path::absolute(file)
+                    .map_err(|e| format!("--flowd-runs-credential {file}: {e}"))?;
+                token_in(&file)?;
+                Some(file)
+            }
         };
-        token_in(&credential)?;
         self.landing = Some(LandingRuns {
-            workflow: workflow.to_string(),
+            workflow,
             keys,
             credential,
         });
@@ -142,27 +272,93 @@ impl FlowdCalls {
             .landing
             .as_ref()
             .ok_or(HostedPlanUnsupported::FlowdNotConfigured)?;
+        // Read before flowd is asked: without a chosen workflow there is nothing to hold the attempt to.
+        let workflow = landing.workflow.now()?;
+        let said = |fresh: bool| {
+            let workflow = workflow.as_str();
+            async move {
+                let own = self.connect_own(fresh).await?;
+                let server = own.get_server_info().await.map_err(refusal)?;
+                let asked = own.resolve_workflow(project, workflow, source_oid);
+                let resolved = asked.await.map_err(refusal)?;
+                let state = match &landing.credential {
+                    Some(file) => {
+                        let runs = self.connect(file).await?;
+                        runs.get_execution(execution).await.map_err(refusal)?
+                    }
+                    None => own.get_execution(execution).await.map_err(refusal)?,
+                };
+                Ok(AttemptSaid {
+                    server,
+                    resolved,
+                    state,
+                })
+            }
+        };
         on_this_thread(async {
-            let own = self.connect(&self.credential).await?;
-            let server = own.get_server_info().await.map_err(refusal)?;
-            let asked = own.resolve_workflow(project, &landing.workflow, source_oid);
-            let resolved = asked.await.map_err(refusal)?;
-            let runs = self.connect(&landing.credential).await?;
-            let state = runs.get_execution(execution).await.map_err(refusal)?;
-            Ok(AttemptSaid {
-                server,
-                resolved,
-                state,
-            })
+            match said(false).await {
+                Err(lost) if self.child_lost(&lost) => said(true).await,
+                answer => answer,
+            }
         })
     }
 
     async fn connect(&self, credential: &Path) -> Result<GrpcFlowdClient, HostedPlanError> {
+        self.connect_as(token_in(credential).map_err(unsent)?).await
+    }
+
+    async fn connect_as(&self, token: BearerToken) -> Result<GrpcFlowdClient, HostedPlanError> {
         let mut config = self.config.clone();
-        config.bearer_token = Some(token_in(credential).map_err(unsent)?);
+        config.bearer_token = Some(token);
         GrpcFlowdClient::connect(&config)
             .await
             .map_err(|e| unsent(format!("flowd at {}: {e}", config.endpoint.address)))
+    }
+
+    /// A connection under this program's own session: the one in `--flowd-credential`, or the child of the parent
+    /// in `--flowd-parent-credential`. `fresh` asks for a new child, after flowd refused the one held. The parent's
+    /// token is shown to flowd only to make a child. Owner decision 21 (23 December 2026). Compile only, untested.
+    async fn connect_own(&self, fresh: bool) -> Result<GrpcFlowdClient, HostedPlanError> {
+        let Some(child) = &self.child else {
+            return self.connect(&self.credential).await;
+        };
+        let held = match fresh {
+            true => None,
+            false => child.token.lock().unwrap().clone(),
+        };
+        let token = match held {
+            Some(token) => token,
+            None => {
+                let mut parent = self.config.clone();
+                parent.bearer_token = Some(token_in(&self.credential).map_err(unsent)?);
+                let made = forge_ci::project_sessions::child_token(
+                    &parent,
+                    &child.project,
+                    &CHILD_ACTIONS,
+                );
+                let token = made.await.map_err(|e| match e {
+                    // flowd answered: the parent may not delegate, or not this much, or not so often.
+                    ClientError::Protocol(_) => refusal(e),
+                    // Nothing was asked for the caller yet, so a repeat is the whole fix.
+                    other => unsent(format!("flowd child session: {other}")),
+                })?;
+                *child.token.lock().unwrap() = Some(token.clone());
+                token
+            }
+        };
+        self.connect_as(token).await
+    }
+
+    /// Whether `error` is flowd refusing the child session as unknown, expired or revoked. Never without a child.
+    fn child_lost(&self, error: &HostedPlanError) -> bool {
+        self.child.is_some()
+            && match error {
+                HostedPlanError::Forbidden { code, detail } => {
+                    *code == "flowd_session_refused"
+                        || forge_ci::project_sessions::denial_says_session_lost(detail)
+                }
+                _ => false,
+            }
     }
 
     /// Ask flowd. The caller is on a thread that may block.
@@ -172,8 +368,15 @@ impl FlowdCalls {
         call: &HostedPlanCall,
     ) -> Result<HostedPlanReply, HostedPlanError> {
         on_this_thread(async {
-            let client = self.connect(&self.credential).await?;
-            ask(&client, project, call).await
+            let client = self.connect_own(false).await?;
+            match ask(&client, project, call).await {
+                // A refused session did nothing, so the call is made once more under a new child.
+                Err(lost) if self.child_lost(&lost) => {
+                    let client = self.connect_own(true).await?;
+                    ask(&client, project, call).await
+                }
+                answer => answer,
+            }
         })
     }
 }
