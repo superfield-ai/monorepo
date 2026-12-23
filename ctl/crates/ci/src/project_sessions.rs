@@ -15,11 +15,30 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use forge_flowd_client::{ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient};
+use forge_flowd_client::{
+    ClientError, ControlPlaneBudgets, FlowdClient, FlowdClientConfig, GrpcFlowdClient,
+};
 use forge_flowd_protocol::{BearerToken, ProtocolError};
 
 /// How long a child session is asked to live. flowd ends it with its parent when that is sooner.
 pub const CHILD_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+/// How long one control call of a per-project client may take: making the child, and every call the child makes
+/// that is not a step, such as the begin of an attempt.
+///
+/// The default is five seconds. On the development host's demo, at a load of 47 and with its disk saturated, a
+/// child session call and the begin of an attempt each took longer (23 December 2026). The begin was then ended
+/// half way, and its repeat answered `execution not found`. flowd's own
+/// `control_plane.control_rpc_deadline_secs` must allow as much, or flowd ends the call first.
+pub const CONTROL_CALL_SECONDS: u64 = 60;
+
+/// The budgets of a per-project client: the defaults, with [`CONTROL_CALL_SECONDS`] for one control call.
+pub fn control_budgets() -> ControlPlaneBudgets {
+    ControlPlaneBudgets {
+        control_rpc_deadline_secs: CONTROL_CALL_SECONDS,
+        ..ControlPlaneBudgets::default()
+    }
+}
 
 /// Whether flowd's answer says the session shown is unknown, expired or revoked, so a new child may be accepted.
 /// flowd answers an unknown credential as unauthenticated, and an expired or revoked session as a denial that says
@@ -46,7 +65,8 @@ pub async fn child_token(
     project: &str,
     actions: &[&str],
 ) -> Result<BearerToken, ClientError> {
-    let client = GrpcFlowdClient::connect(parent).await?;
+    let budgets = control_budgets();
+    let client = GrpcFlowdClient::connect_with_budgets(parent, &budgets).await?;
     let actions = actions.iter().map(|a| a.to_string()).collect();
     let made = client.create_child_session(
         actions,
@@ -97,7 +117,8 @@ impl ProjectClients {
         // The lock is not held over the calls. Two callers may each make a child: the first one stored is kept.
         let mut config = self.parent.clone();
         config.bearer_token = Some(child_token(&self.parent, project, &self.actions).await?);
-        let fresh: Arc<dyn FlowdClient> = Arc::new(GrpcFlowdClient::connect(&config).await?);
+        let fresh: Arc<dyn FlowdClient> =
+            Arc::new(GrpcFlowdClient::connect_with_budgets(&config, &control_budgets()).await?);
         let mut clients = self.clients.lock().unwrap();
         if let Some(client) = held(&clients) {
             return Ok(client);

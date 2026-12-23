@@ -310,9 +310,15 @@ impl FlowdCalls {
     async fn connect_as(&self, token: BearerToken) -> Result<GrpcFlowdClient, HostedPlanError> {
         let mut config = self.config.clone();
         config.bearer_token = Some(token);
-        GrpcFlowdClient::connect(&config)
-            .await
-            .map_err(|e| unsent(format!("flowd at {}: {e}", config.endpoint.address)))
+        // Under a child session a control call gets the longer time of `project_sessions::CONTROL_CALL_SECONDS`.
+        let connected = match &self.child {
+            Some(_) => {
+                let budgets = forge_ci::project_sessions::control_budgets();
+                GrpcFlowdClient::connect_with_budgets(&config, &budgets).await
+            }
+            None => GrpcFlowdClient::connect(&config).await,
+        };
+        connected.map_err(|e| unsent(format!("flowd at {}: {e}", config.endpoint.address)))
     }
 
     /// A connection under this program's own session: the one in `--flowd-credential`, or the child of the parent
