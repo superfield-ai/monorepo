@@ -71,6 +71,7 @@ pub mod selfcheck;
 pub mod server;
 pub mod spawn;
 pub mod startup_timing;
+pub mod step_fastenv;
 pub mod step_custody;
 #[cfg(test)]
 mod test_containers;

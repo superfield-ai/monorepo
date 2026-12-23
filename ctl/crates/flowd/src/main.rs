@@ -365,9 +365,50 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // `step_runtime: {kind: fastenv_exec}` (PROTOTYPE ONLY, `forge_flowd::step_fastenv`): attempt steps run through
+    // the `fastenv` program. A receipt of such a run must never read as protected, so only a `developer` install
+    // may select it, and the program's own probe must pass before flowd serves anything.
+    let fastenv_runner = match &config.step_runtime {
+        forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
+        forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec {
+            program,
+            root,
+            step_seconds,
+        } => {
+            if install_profile != forge_flowd_protocol::InstallProfile::Developer {
+                eprintln!(
+                    "flowd: refusing to start: `step_runtime: fastenv_exec` is for a developer install only, and \
+                     this install is {}. FastEnv CI is not at parity with Docker.",
+                    install_profile.as_str()
+                );
+                return ExitCode::FAILURE;
+            }
+            let runner = forge_flowd::step_fastenv::FastenvStepRunner::new(
+                program.clone(),
+                root.clone(),
+                config.run_root.clone(),
+                *step_seconds,
+            );
+            match runner.probe() {
+                Ok(said) => eprintln!(
+                    "flowd: PROTOTYPE ONLY: attempt steps run through `{} exec` (data root {}), not Docker: {said}",
+                    program.display(),
+                    root.display()
+                ),
+                Err(why) => {
+                    eprintln!("flowd: refusing to start: step_runtime fastenv_exec: {why}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            Some(std::sync::Arc::new(runner))
+        }
+    };
     {
         use forge_flowd::execution::AttemptStepRuntime;
-        let capabilities = forge_flowd::execution::ConfinedStepRunner.capabilities();
+        let capabilities = match &fastenv_runner {
+            Some(runner) => runner.capabilities(),
+            None => forge_flowd::execution::ConfinedStepRunner.capabilities(),
+        };
         eprintln!(
             "flowd: execution profiles {}; runtime enforces pids-limit={} storage-quota={} ({})",
             execution_profiles.names().join(", "),
@@ -1126,6 +1167,17 @@ fn main() -> ExitCode {
         );
         if let Some(guard) = protection {
             engine = engine.with_protection(guard);
+        }
+        if let Some(runner) = &fastenv_runner {
+            // The supervisor answers from the runner's own step files, so no Docker call decides a step's fate.
+            engine = engine
+                .with_step_runner(runner.clone())
+                .with_runtime_supervisor(std::sync::Arc::new(
+                    forge_flowd::step_fastenv::FastenvRuntimeSupervisor::new(
+                        config.run_root.clone(),
+                    ),
+                ))
+                .with_docker_probe(std::sync::Arc::new(|| true));
         }
         let engine = std::sync::Arc::new(
             engine

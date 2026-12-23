@@ -279,6 +279,10 @@ pub struct FlowdConfig {
     /// profile.
     #[serde(default)]
     pub execution_profiles: Vec<crate::profile_limits::ExecutionProfile>,
+    /// `step_runtime:` — what runs an attempt's steps. Absent is Docker. `kind: fastenv_exec` is PROTOTYPE ONLY
+    /// (`crate::step_fastenv`): flowd refuses to start with it unless the install is `developer`.
+    #[serde(default)]
+    pub step_runtime: crate::step_fastenv::StepRuntimeConfig,
     /// What the authority host keeps back before computing how many
     /// attempts fit (`crate::profile_limits::concurrency_hint`).
     #[serde(default)]
