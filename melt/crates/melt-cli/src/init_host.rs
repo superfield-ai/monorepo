@@ -879,21 +879,49 @@ fn connect(target: &CcsdTarget) -> Result<CcsdClient, String> {
         .map_err(|e| format!("cannot reach {}: {e}", target.socket.display()))
 }
 
-/// Store every `(role, password)` in CCSD as `target` says, in order. A vault that exists already is used as it is.
-/// Each store is one CCSD commit, so a failure part way leaves the earlier ones stored: running again with the same
-/// phrase and epoch stores the same passwords as new versions.
+/// Refuses, before any password changes, a CCSD that does not answer, refuses this caller the vault, or can hold
+/// nothing at a role's path. It changes no entry, and makes the vault where there is none. It cannot tell that CCSD
+/// will take the owner UID or the provider, and CCSD can still fail after it: [`rerun_after_a_change`].
+fn check_ccsd_can_store(target: &CcsdTarget, specs: &[RoleSpec]) -> Result<(), InitHostError> {
+    let refuse = |e: String| InitHostError::Ccsd(format!("{e}. No password was changed"));
+    match connect(target).map_err(refuse)?.vault_init() {
+        Err(e) if !e.is_vault_exists() => return Err(refuse(format!("vault init: {e}"))),
+        _ => {}
+    }
+    for spec in specs {
+        ccsd_holds(target, &target.delivery.path(&spec.role)).map_err(refuse)?;
+    }
+    Ok(())
+}
+
+/// What a password store that failed leaves, and the run that repairs it. The epoch of a keyring is recorded only
+/// after every password is stored, so that run may give the same one. A phrase this run made is lost with it.
+fn rerun_after_a_change(cfg: &InitHost) -> String {
+    let with = match (cfg.generated_phrase, &cfg.kms_target) {
+        (false, _) => "the same recovery phrase",
+        (true, None) => "--generate",
+        (true, Some(_)) => "--generate --recover-failed-generate",
+    };
+    let then = if cfg.generated_phrase {
+        "The phrase this run made was never shown, so that run makes another, and sets and stores new passwords"
+    } else {
+        "That run sets and stores the same passwords again"
+    };
+    format!(
+        "Postgres and CCSD can differ now: Postgres holds every role's new password, and CCSD can still hold older ones. Fix the cause, then run melt init-host again with {with}, --epoch {} and the same other arguments. {then}",
+        cfg.epoch
+    )
+}
+
+/// Store every `(role, password)` in CCSD as `cfg` says, in order. Each store is one CCSD commit, so a failure part
+/// way leaves the earlier ones stored, and the error says how to repair that.
 fn store_in_ccsd(
-    target: &CcsdTarget,
+    cfg: &InitHost,
     passwords: &[(String, Zeroizing<String>)],
 ) -> Result<Vec<(String, u64)>, InitHostError> {
-    let connect = || connect(target).map_err(InitHostError::Ccsd);
-    let mut client = connect()?;
-    match client.vault_init() {
-        Ok(()) => {}
-        // The client drops its connection after a refusal, so the stores go on a new one.
-        Err(e) if e.is_vault_exists() => client = connect()?,
-        Err(e) => return Err(InitHostError::Ccsd(format!("vault init: {e}"))),
-    }
+    let target = &cfg.ccsd;
+    let refuse = |e: String| InitHostError::Ccsd(format!("{e}. {}", rerun_after_a_change(cfg)));
+    let mut client = connect(target).map_err(refuse)?;
     let mut stored = Vec::new();
     for (role, password) in passwords {
         let path = target.delivery.path(role);
@@ -909,7 +937,7 @@ fn store_in_ccsd(
                 client.secret_store(target.owner_uid, &path, password.as_bytes())
             }
         }
-        .map_err(|e: CcsdError| InitHostError::Ccsd(format!("{path}: {e}")))?;
+        .map_err(|e: CcsdError| refuse(format!("{path}: {e}")))?;
         stored.push((path, version));
     }
     Ok(stored)
@@ -1045,7 +1073,7 @@ fn roles_of(cfg: &InitHost) -> Result<Vec<RoleSpec>, InitHostError> {
     }
 }
 
-/// Create the roles and databases through the admin brokers, prove each role holds its derived password, store every
+/// Check that CCSD can store the passwords, create the roles and databases through the admin brokers, prove each role holds its derived password, store every
 /// role password in CCSD, and write the KMS key file or, with `kms_target`, store the master keys in CCSD instead. The
 /// admin's password is never read.
 pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
@@ -1111,9 +1139,12 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
         Some(_) => Some(RunLock::take(cfg)?),
         None => None,
     };
-    // The last check before the first change.
+    // The last checks before the first change.
     if let Some(path) = &cfg.kms_target {
         check_no_key_is_lost(cfg, path, &specs, &entropy)?;
+    }
+    check_ccsd_can_store(&cfg.ccsd, &specs)?;
+    if let Some(path) = &cfg.kms_target {
         // Recorded before any password changes: only a run that left the first record can be recovered, and a run
         // that left the second ends that.
         let started = if cfg.generated_phrase {
@@ -1149,7 +1180,7 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
         .zip(&passwords)
         .map(|(s, p)| (s.role.clone(), p.clone()))
         .collect();
-    let stored = store_in_ccsd(&cfg.ccsd, &to_store)?;
+    let stored = store_in_ccsd(cfg, &to_store)?;
 
     let mut warnings = Vec::new();
     let (files, kms) = match &cfg.kms_target {
@@ -1475,7 +1506,11 @@ mod tests {
     fn cli(args: &[String], input: &str) -> Result<String, Failure> {
         super::cli(args, || Ok(input.to_string()))
     }
+    use ccsd_protocol::{read_frame, write_frame, Message};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     use super::ccsd_support::{
         files_holding, me, AdminBrokers as Served, Dir, TestCcsd, ADMIN_BROKER_SOCKET, PROVIDER,
@@ -2351,6 +2386,241 @@ mod tests {
         assert!(!e.contains(&fx.pg.password), "{e}");
         assert!(!e.contains(password_of(&p, "app_rw", 1).as_str()), "{e}");
         assert!(!out.exists(), "no output directory");
+    }
+
+    /// Each default role's verifier in Postgres. Every role must have one.
+    fn verifiers(fx: &Fx) -> Vec<String> {
+        let held = held_by(fx).passwords;
+        held.into_iter().map(|v| v.unwrap()).collect()
+    }
+
+    /// Whether the password CCSD holds for `role` logs in to Postgres, through a broker of that role's own.
+    fn ccsd_password_works(fx: &Fx, role: &str, db: &str) -> bool {
+        let path = format!("{BROKER_PATH_PREFIX}{role}");
+        let served = fx.c.admin_brokers(&path, role, &[db]);
+        Connection::connect(&ConnectOptions {
+            host: served.endpoints[0].1 .0.display().to_string(),
+            port: ADMIN_BROKER_SOCKET,
+            user: role.into(),
+            password: Redacted::new(String::new()),
+            database: db.into(),
+            ..admin(&fx.pg)
+        })
+        .is_ok()
+    }
+
+    fn assert_both_sides_equal(fx: &Fx) {
+        for (role, db) in DBS {
+            assert!(ccsd_password_works(fx, role, db), "{role} differs");
+        }
+    }
+
+    /// A socket in front of `c` that passes each message on. While the flag is up, it closes a connection in place of
+    /// answering its second `VaultImport`, as a CCSD that dies after it stored one role password.
+    fn dies_after_one_store(c: &TestCcsd) -> (PathBuf, Arc<AtomicBool>) {
+        let socket = c.sock_dir.0.join("dies.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let dies = Arc::new(AtomicBool::new(true));
+        let (core, up) = (c.socket.clone(), dies.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let (Ok(mut client), Ok(mut core)) = (client, UnixStream::connect(&core)) else {
+                    return;
+                };
+                let mut stores = 0;
+                while let Ok(request) = read_frame(&mut client) {
+                    stores += usize::from(matches!(request.message, Message::VaultImport { .. }));
+                    if stores > 1 && up.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if write_frame(&mut core, &request).is_err() {
+                        break;
+                    }
+                    let Ok(reply) = read_frame(&mut core) else {
+                        break;
+                    };
+                    if write_frame(&mut client, &reply).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (socket, dies)
+    }
+
+    /// A CCSD that is down is found before any password changes, on a host whose roles have passwords.
+    #[test]
+    fn a_ccsd_nothing_listens_on_fails_the_run_before_any_password_changes() {
+        let fx = fx();
+        let (p, first, out) = (phrase(), scratch("dead1"), scratch("dead2"));
+        run(&host(&fx, &first, 1), &p).unwrap();
+        let before = verifiers(&fx);
+        let dead = fx.c.sock_dir.0.join("dead.sock");
+        drop(UnixListener::bind(&dead).unwrap());
+        let mut cfg = InitHost {
+            previous_keys: Some(first.join("kms/master.keys")),
+            ..host(&fx, &out, 2)
+        };
+        cfg.ccsd.socket = dead.clone();
+        let e = run(&cfg, &p).unwrap_err().to_string();
+        assert!(verifiers(&fx) == before, "a password changed: {e}");
+        assert!(e.contains(&dead.display().to_string()), "{e}");
+        assert!(e.contains("No password was changed"), "{e}");
+        assert!(!out.exists(), "no output directory");
+        let _ = fs::remove_dir_all(first);
+    }
+
+    /// A CCSD that answers and refuses this UID the vault, or can hold nothing at a role's path, is found before any
+    /// password changes. One with no vault yet gets its vault and the passwords.
+    #[test]
+    fn a_ccsd_that_refuses_the_vault_fails_the_run_before_any_password_changes() {
+        let fx = fx();
+        let (p, first, out) = (phrase(), scratch("refuse1"), scratch("refuse2"));
+        run(&host(&fx, &first, 1), &p).unwrap();
+        let before = verifiers(&fx);
+
+        // A real core with a vault, whose one administrator is another UID.
+        let (store, sock) = (Dir::new("nadm"), Dir::new("nads"));
+        let mut config = ccsd_core::runtime::Config::new(&store.0, STORE_ID);
+        config.admins = [me() + 1].into();
+        let core = Arc::new(ccsd_core::runtime::Runtime::bootstrap(config).unwrap());
+        core.init_vault(me() + 1).unwrap();
+        let socket = sock.0.join("core.sock");
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        {
+            let _entered = tokio.enter();
+            let daemon = ccsd_core::daemon::Daemon::bind(ccsd_core::daemon::Config {
+                socket_path: socket.clone(),
+                allowed_uids: [me()].into(),
+                frame_deadline: Duration::from_secs(5),
+            });
+            tokio.spawn(daemon.unwrap().with_runtime(core).run());
+        }
+        let mut cfg = InitHost {
+            previous_keys: Some(first.join("kms/master.keys")),
+            ..host(&fx, &out, 2)
+        };
+        cfg.ccsd.socket = socket;
+        let e = run(&cfg, &p).unwrap_err().to_string();
+        assert!(verifiers(&fx) == before, "a password changed: {e}");
+        assert!(e.contains("Unauthorized"), "{e}");
+        assert!(e.contains("No password was changed"), "{e}");
+        assert!(!out.exists(), "no output directory");
+
+        // CCSD takes no '.' in a path.
+        let file = roles_file(
+            "dot",
+            "roles:\n  - {role: app.rw, database: superfield_app, rights: read_write}\n",
+        );
+        let cfg = InitHost {
+            admin: brokers_of(&fx, &[DATABASE, "superfield_app"]),
+            roles: Some(file),
+            ..host(&fx, &out, 1)
+        };
+        let e = run(&cfg, &p).unwrap_err().to_string();
+        assert_eq!(roles_named(&fx.pg, "app.rw"), "0", "{e}");
+        assert!(e.contains("/melt/db/app.rw"), "{e}");
+        assert!(e.contains("No password was changed"), "{e}");
+
+        let fresh = TestCcsd::start(upstream(&fx.pg), &["/melt/db/**"]);
+        let cfg = InitHost {
+            ccsd: target(&fresh, broker()),
+            ..host(&fx, &out, 1)
+        };
+        run(&cfg, &p).unwrap();
+        assert_eq!(fresh.entries("/melt/db/audit_w").len(), 1);
+        for d in [first, out] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// CCSD dies after it stored one role password. The error names the rerun, and that rerun repairs the host, with
+    /// the key file and with the keyring in CCSD.
+    #[test]
+    fn a_ccsd_that_dies_between_two_stores_is_repaired_by_the_rerun_the_error_names() {
+        for kms in [false, true] {
+            let fx = fx();
+            let (p, first, out) = (phrase(), scratch("part1"), scratch("part2"));
+            let form = |dir: &Path, epoch: u32| InitHost {
+                kms_target: kms.then(|| KMS_PATH.into()),
+                previous_keys: (!kms && epoch > 1).then(|| first.join("kms/master.keys")),
+                ..host(&fx, dir, epoch)
+            };
+            run(&form(&first, 1), &p).unwrap();
+            let (socket, dies) = dies_after_one_store(&fx.c);
+            let mut cfg = form(&out, 2);
+            cfg.ccsd.socket = socket;
+            let e = run(&cfg, &p).unwrap_err();
+            assert!(matches!(e, InitHostError::Ccsd(_)), "{e}");
+            let e = e.to_string();
+            for want in [
+                "/melt/db/analytics_w",
+                "Postgres and CCSD can differ",
+                "with the same recovery phrase, --epoch 2 and the same other arguments",
+            ] {
+                assert!(e.contains(want), "no {want:?} in: {e}");
+            }
+            assert!(!e.contains(p.as_str()), "the phrase is shown");
+            for (role, _) in DBS {
+                let shown = e.contains(password_of(&p, role, 2).as_str());
+                assert!(!shown, "a password is shown");
+            }
+            assert!(!out.exists(), "no output directory");
+            assert!(ccsd_password_works(&fx, "app_rw", "superfield_app"));
+            assert!(
+                !ccsd_password_works(&fx, "analytics_w", "superfield_analytics"),
+                "the two sides must differ here, or the rerun proves nothing"
+            );
+
+            dies.store(false, Ordering::SeqCst);
+            run(&cfg, &p).unwrap();
+            assert_both_sides_equal(&fx);
+            for d in [first, out] {
+                let _ = fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    /// The same fault with `--generate`, whose phrase nobody saw. The error names a rerun that makes another phrase.
+    #[test]
+    fn a_generate_run_that_ccsd_failed_part_way_is_repaired_by_a_new_phrase() {
+        let fx = fx();
+        let out = scratch("part-gen");
+        let (socket, dies) = dies_after_one_store(&fx.c);
+        let on_it = |more: &[&str]| {
+            let mut args = kms_args(&fx, more);
+            args[1] = socket.display().to_string();
+            args
+        };
+        let kms = ["--kms-ccsd-path", KMS_PATH, "--epoch", "1", "--generate"];
+        let again = [&kms[..], &["--recover-failed-generate"]].concat();
+        let file = ["--out", out.to_str().unwrap(), "--generate"];
+        for (first, rerun, want) in [
+            (
+                &kms[..],
+                &again[..],
+                "with --generate --recover-failed-generate, --epoch 1 and",
+            ),
+            (&file[..], &file[..], "with --generate, --epoch 1 and"),
+        ] {
+            dies.store(true, Ordering::SeqCst);
+            let e = cli(&on_it(first), "").unwrap_err();
+            assert_eq!(e.code, 2, "{}", e.message);
+            assert!(e.message.contains(want), "{}", e.message);
+            assert!(e.message.contains("was never shown"), "{}", e.message);
+            assert!(!ccsd_password_works(
+                &fx,
+                "analytics_w",
+                "superfield_analytics"
+            ));
+
+            dies.store(false, Ordering::SeqCst);
+            let text = cli(&on_it(rerun), "").unwrap();
+            assert_both_sides_equal(&fx);
+            let pw = password_of(text.lines().last().unwrap(), "app_rw", 1);
+            assert!(login(&fx.pg, "app_rw", &pw, "superfield_app").is_ok());
+        }
+        let _ = fs::remove_dir_all(out);
     }
 
     #[test]
