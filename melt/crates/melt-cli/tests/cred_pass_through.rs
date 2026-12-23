@@ -306,7 +306,9 @@ fn melt_answers_only_for_the_role_word() {
 
     let usage = run(&[]);
     assert_eq!(usage.status.code(), Some(2));
-    assert!(text(&usage).1.contains("| melt cred ROLE [ARGS...] |"));
+    assert!(text(&usage)
+        .1
+        .contains("| melt cred [--settings FILE | --no-settings] [--show] ROLE [ARGS...] |"));
 }
 
 #[test]

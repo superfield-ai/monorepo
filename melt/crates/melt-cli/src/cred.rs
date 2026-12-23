@@ -1,20 +1,27 @@
-//! `melt cred ROLE [ARGS...]`: runs CCSD's program of that role inside this process, unchanged.
+//! `melt cred ROLE [ARGS...]`: runs CCSD's program of that role inside this process.
 //!
-//! [`ROLES`] names each role and the CCSD entry point it calls. Everything after ROLE goes to that function as the
-//! operating system gave it, and its status is `melt`'s. Melt reads none of the arguments, so it keeps no second
-//! spelling of a CCSD command, and `--help` after a role is an argument like any other. Melt answers only for the
-//! role word itself.
+//! [`ROLES`] names each role and the CCSD entry point it calls. Melt fills in the flags the project's settings file
+//! holds and the user left out ([`settings`], [`fill`]). Everything after ROLE follows them as the operating system
+//! gave it, and the program's status is `melt`'s. Melt keeps no second spelling of a CCSD command, and `--help` after
+//! a role is an argument like any other. Melt answers for its own words before ROLE, the role word and the settings
+//! file.
 //!
 //! The entry points take over the whole process: signal handlers, the umask, the terminal, standard input (the
 //! contract is in `ccsd_core::programs` and `ccsd_audit::programs`). So [`run`] is called first in `main`, from the
-//! main thread, before anything is read, printed or started. A secret typed or piped to `melt cred ctl` reaches only
-//! CCSD's code.
+//! main thread. Before the call it reads the settings file and nothing else, and it prints nothing. A secret typed or
+//! piped to `melt cred ctl` reaches only CCSD's code.
 //!
 //! This module and `main` are the only code of Melt that links CCSD's programs (`tests/cred_link_boundary.rs`).
 //!
-//! Canonical doc: "The `melt cred` command" in `melt/docs/design/deploy.md`.
+//! Canonical doc: "The `melt cred` command" and "Project settings for `melt cred`" in `melt/docs/design/deploy.md`.
+
+mod fill;
+mod settings;
 
 use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ccsd_audit::programs as audit;
@@ -72,33 +79,96 @@ const ROLES: &[Role] = &[
     ),
 ];
 
+/// Melt's own words, between `cred` and ROLE. They never reach CCSD.
+#[derive(Default)]
+struct Options {
+    settings: Option<PathBuf>,
+    no_settings: bool,
+    show: bool,
+}
+
 /// Runs `melt cred` with `args`, the arguments after the word `cred`.
 pub fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
-    let Some(word) = args.next() else {
-        eprint!("{}", help());
+    let mut options = Options::default();
+    let word = loop {
+        let Some(word) = args.next() else {
+            eprint!("{}", help());
+            return ExitCode::from(2);
+        };
+        match word.to_str() {
+            Some("--help") => {
+                print!("{}", help());
+                return ExitCode::SUCCESS;
+            }
+            Some("--settings") => match args.next() {
+                Some(file) if options.settings.is_none() => options.settings = Some(file.into()),
+                Some(_) => return refuse("--settings is given twice"),
+                None => return refuse("--settings needs a FILE"),
+            },
+            Some("--no-settings") => options.no_settings = true,
+            Some("--show") => options.show = true,
+            _ => break word,
+        }
+    };
+    let Some(role) = ROLES.iter().find(|r| word == r.name) else {
+        eprint!(
+            "error: {:?} is no role of melt cred\n{}",
+            word.to_string_lossy(),
+            help()
+        );
         return ExitCode::from(2);
     };
-    if word == "--help" {
-        print!("{}", help());
-        return ExitCode::SUCCESS;
+    let filled = load(&options)
+        .and_then(|s| fill::fill(role.name, &s, args.collect(), std::env::current_exe));
+    match filled {
+        Err(e) => refuse(&e),
+        Ok(args) if options.show => show(&args),
+        Ok(args) => (role.entry)(args),
     }
-    match ROLES.iter().find(|r| word == r.name) {
-        Some(role) => (role.entry)(args.collect()),
-        None => {
-            eprint!(
-                "error: {:?} is no role of melt cred\n{}",
-                word.to_string_lossy(),
-                help()
-            );
-            ExitCode::from(2)
+}
+
+/// Melt's own refusal, before any CCSD code runs.
+fn refuse(why: &str) -> ExitCode {
+    eprintln!("melt cred: {why}");
+    ExitCode::from(2)
+}
+
+/// The settings the options name. Only the file at the default place may be absent.
+fn load(options: &Options) -> Result<settings::Settings, String> {
+    match (&options.settings, options.no_settings) {
+        (Some(_), true) => Err("--settings and --no-settings exclude each other".into()),
+        (Some(file), false) => settings::read(file)?
+            .ok_or_else(|| format!("{}: there is no such file", file.display())),
+        (None, true) => Ok(settings::Settings::default()),
+        (None, false) => Ok(settings::read(Path::new(settings::DEFAULT_FILE))?.unwrap_or_default()),
+    }
+}
+
+/// Prints `args` as they are, one per line.
+fn show(args: &[OsString]) -> ExitCode {
+    let mut text = Vec::new();
+    for a in args {
+        text.extend_from_slice(a.as_bytes());
+        text.push(b'\n');
+    }
+    match std::io::stdout().write_all(&text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("melt cred: --show: {e}");
+            ExitCode::FAILURE
         }
     }
 }
 
-/// The usage line and the role table, one indented line per role.
+/// The usage line, Melt's own words and the role table, one indented line per role.
 fn help() -> String {
-    let mut text = String::from(
-        "usage: melt cred ROLE [ARGS...]\nRuns the CCSD program of ROLE with ARGS unchanged. ROLE and its program:\n",
+    let mut text = format!(
+        "usage: melt cred [--settings FILE | --no-settings] [--show] ROLE [ARGS...]\n\
+         Runs the CCSD program of ROLE with ARGS unchanged, after the flags ARGS leave out and the project's settings hold.\n\
+         The settings are in FILE, or in {} when it exists. --no-settings reads no file.\n\
+         --show prints the arguments the program would get, one per line, and runs nothing.\n\
+         ROLE and its program:\n",
+        settings::DEFAULT_FILE
     );
     for r in ROLES {
         text.push_str(&format!("  {:<17} {}\n", r.name, r.program));

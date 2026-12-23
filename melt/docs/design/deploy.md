@@ -1400,7 +1400,7 @@ Grant-tier run, 7 November 2026 (feature `melt-native-snapshot-grant-tier-run`).
 
 ## The `melt cred` command
 
-Feature `melt-cred-command-passes-through-to-ccsd`. Code: `crates/melt-cli/src/cred.rs`. Owner decision of 21 December 2026 in `docs/decisions.md`, "`melt-cred` is a pass-through of CCSD, and Melt ships CCSD".
+Features `melt-cred-command-passes-through-to-ccsd` and `melt-cred-fills-project-settings`. Code: `crates/melt-cli/src/cred.rs`. Owner decision of 21 December 2026 in `docs/decisions.md`, "`melt-cred` is a pass-through of CCSD, and Melt ships CCSD".
 
 `melt cred ROLE [ARGS...]` runs CCSD's program of that role inside the `melt` program. There is no CCSD program to build or install apart from `melt`, and one Melt version is one CCSD version.
 
@@ -1420,15 +1420,101 @@ Feature `melt-cred-command-passes-through-to-ccsd`. Code: `crates/melt-cli/src/c
 | `audit-verifier` | `ccsd-audit-verifier` |
 | `checkpoint-store` | `ccsd-checkpoint-store` |
 
-- **Melt keeps no second spelling of a CCSD command.** `melt cred ctl policy check FILE` is `ccsd-ctl policy check FILE`. Every argument after the role reaches the CCSD program in the same order and with the same bytes. Melt adds none and reads none, so a command CCSD adds later works with no change in Melt. Read CCSD's own documents for what each program takes.
+- **Melt keeps no second spelling of a CCSD command.** `melt cred ctl policy check FILE` is `ccsd-ctl policy check FILE`. Every argument after the role reaches the CCSD program in the same order and with the same bytes. Before them Melt puts only the flags of "Project settings for `melt cred`" below, so a command CCSD adds later works with no change in Melt. Read CCSD's own documents for what each program takes.
 - The program runs in the `melt` process itself, not in a child. Standard input, standard output, standard error, the environment, the working directory, the user and the signals are its own. Its exit status is `melt`'s, and its messages keep its name, such as `ccsd-ctl:`.
-- Melt reads no standard input, prints nothing and opens no file before the call. A secret typed or piped to `melt cred ctl` reaches only CCSD's code.
+- Before the call Melt reads the settings file and nothing else. It reads no standard input and prints nothing. A secret typed or piped to `melt cred ctl` reaches only CCSD's code.
 - `melt cred --help` prints the role table and exits 0. `melt cred` with no role, or with a word that is no role, prints it on standard error and exits 2. `--help` after a role is an argument like any other: CCSD's program answers it, today with its usage error.
 - The process and user boundary is unchanged. `melt cred core` is CCSD core in a process of its own, and a workload never runs it. Only the `melt` program links `ccsd-core` and `ccsd-audit`. No library of Melt and no application links them (`tests/cred_link_boundary.rs`).
 
-Not built yet: `melt cred` fills in none of the project's settings, and `melt dev`, `melt deploy` and `melt init-host` start the CCSD programs they started before. `melt cred core` starts a child such as the Postgres broker from a CCSD program beside the `melt` file, or from the path its own flag names (`--pg-broker-bin`, `--proxy-bin`, `--monitor-bin`, `--audit-shipper-bin`), as `ccsd` does.
+Not built yet: `melt dev`, `melt deploy` and `melt init-host` start the CCSD programs they started before.
 
-Tests: `tests/cred_pass_through.rs` runs each role beside CCSD's own program, and a real core and seal service under `melt cred`.
+Tests: `tests/cred_pass_through.rs` runs each role beside CCSD's own program, and a real core and seal service under `melt cred`. `tests/cred_settings.rs` covers the next section.
+
+## Project settings for `melt cred`
+
+Feature `melt-cred-fills-project-settings`. Code: `crates/melt-cli/src/cred/settings.rs` (the file) and `crates/melt-cli/src/cred/fill.rs` (the fill list).
+
+`melt cred` reads the project's CCSD settings from one file and adds the flags the user left out. It then calls CCSD's code. An argument the user gave is never changed, moved or removed, and CCSD decides every refusal as before.
+
+`melt cred [--settings FILE | --no-settings] [--show] ROLE [ARGS...]`
+
+- With no option the file is `deploy/cred.yaml` under the current directory. No parent directory is searched and no environment variable names it. Without that file nothing is filled from settings.
+- `--settings FILE` names another file, which must exist. `--no-settings` reads none.
+- `--show` prints the argument list the CCSD program would get, one argument per line, and exits 0. No CCSD code runs.
+
+These words are Melt's own. They stand before ROLE and never reach CCSD.
+
+### The file
+
+YAML. Every key is optional.
+
+| Key | Value |
+| --- | --- |
+| `socket` | core's socket, an absolute path |
+| `store` | core's store directory, an absolute path |
+| `store_id` | the store's id, 32 hex digits in quotes |
+| `profile` | `development` or `hardened` |
+| `users.core` | the UID core runs as |
+| `users.service` | the UID of CCSD's service user |
+| `users.allow` | a list of UIDs |
+| `users.admin` | a list of UIDs |
+| `users.pg_brokers` | a list of `uid` and `provider` pairs |
+| `seal.socket` | the seal service's socket, an absolute path |
+| `seal.uid` | the UID core accepts behind that socket |
+| `seal.key` | the seal service's public key, 64 hex digits in quotes |
+| `seal.dir` | the seal service's key directory, an absolute path. Only the host that runs the seal service sets it |
+
+```yaml
+socket: /run/ccsd/core.sock
+store: /var/lib/ccsd/store
+store_id: "000102030405060708090a0b0c0d0e0f"
+users:
+  core: 991
+  allow: [1000, 992]
+  admin: [1000]
+  pg_brokers:
+    - { uid: 992, provider: melt-pg }
+```
+
+The file holds no secret and has no key for one. It must be a regular file, not a link. Its owner must be the calling user or root, and group and other must not be able to write it, because another user could otherwise point a command at a false core.
+
+Melt refuses a named file that does not exist, a file that does not parse, an unknown key, a path that is not absolute, a UID that is not a number, a profile word CCSD does not have, and a wrong owner or mode. It exits 2 before any CCSD code runs, with a line that starts `melt cred:` and names the file and the key. This holds for every role, those that get nothing filled among them. Melt checks nothing else about a value.
+
+### What is filled
+
+| Role | Flags, in this order |
+| --- | --- |
+| `core` | `--socket` from `socket`, `--store` from `store`, `--store-id` from `store_id`, `--profile` from `profile`, `--service-uid` from `users.service`, one `--allow-uid` per entry of `users.allow`, one `--admin` per entry of `users.admin`, one `--pg-broker UID=PROVIDER` per entry of `users.pg_brokers`, `--seal-service` from `seal.socket`, `--seal-service-uid` from `seal.uid`, `--seal-service-key` from `seal.key`, then the child roles below |
+| `ctl` | `--socket` from `socket` |
+| `seal-service` | `--dir` from `seal.dir`, `--socket` from `seal.socket`, `--allow-uid` from `users.core` |
+| `pg-broker`, `provider-broker`, `proxy`, `monitor`, `mcp`, `audit-shipper` | `--core-socket` from `socket` |
+| `approver`, `audit-sink`, `audit-verifier`, `checkpoint-store` | nothing |
+
+The filled flags come first. The user's arguments follow as one unbroken run. A key that is absent fills nothing, and CCSD's own answer stands.
+
+### Precedence
+
+- An argument the user gives wins. A flag is filled only when that word stands nowhere in the user's arguments.
+- A flag that repeats is filled as a whole or not at all. With one `--admin` in the arguments, no `--admin` comes from the file.
+- For `ctl` only the first argument counts, because `ccsd-ctl` takes `--socket` only there.
+- `--store-id` is not filled beside `--create-store`, and `--seal-service` is not filled beside `--migrate-from-software-kek`, because `ccsd` refuses each pair. `--create-store` is never filled.
+
+### Child roles of core
+
+`ccsd` starts a child from the path of its `-bin` flag, or from a program beside its own file. Beside `melt` there is none, so Melt fills the command of each child role the user's arguments configure. No setting configures one. This holds with and without a settings file.
+
+| Role | Configured by | Filled |
+| --- | --- | --- |
+| `pg-broker` | `--pg-workload` | `--pg-broker-bin`, `--pg-broker-arg` |
+| `proxy` | `--proxy-workload` | `--proxy-bin`, `--proxy-arg` |
+| `monitor` | `--monitor` | `--monitor-bin`, `--monitor-arg` |
+| `audit-shipper` | `--audit-shipper` | `--audit-shipper-bin`, `--audit-shipper-arg` |
+
+- The `-bin` flag gets the path of the running `melt` program. The `-arg` flag is given three times, for `cred`, `--no-settings` and the role. So core starts `melt cred --no-settings pg-broker` and the broker's own arguments.
+- With the role's `-bin` flag or any of its `-arg` flags in the user's arguments, nothing is filled for that role.
+- A role that is not configured gets nothing, because `ccsd` refuses a program for it.
+
+Not built yet: `melt init-host`, `melt dev`, `melt deploy` and `melt web-bundle sign` do not read this file, and `melt new` writes none.
 
 ## Node registry
 
