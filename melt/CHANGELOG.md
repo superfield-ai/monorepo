@@ -11,6 +11,9 @@ To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add
 
 ## Unreleased
 
+- **Breaking.** `melt migrate schema` replaces `melt migrate seed`, and `db/schema.json` replaces `db/seed.json`. It compares the database with the file and changes what differs (`docs/design/data.md`). The old command name and the old file name work for one more release and print a warning. `db/seed.json` is read only when `db/schema.json` is absent. `melt new` writes the new names.
+- **Breaking.** The schema file holds the wanted schema only: `CREATE` statements and grants. `ALTER`, `DROP`, drop objects, data statements and `CONCURRENTLY` are refused before any connection, under the old names too. Move each change into the `CREATE` of its object.
+- **Breaking.** `melt_data::seed::parse_seed`, `melt_data::seed::parse_seed_with`, `melt_data::seed::Includes` and `melt_seed_includes::parse_seed` are removed. An application that reads its schema file calls `melt_seed_includes::parse_schema`, or `melt_data::converge::parse_with` with its own resolver. Both return a `melt_data::converge::Schema`. `melt_data::seed::apply` stays for a compiled statement program.
 - `ResolvedImage.config` is a `fastenv::oci_image::ImageConfiguration` with plain public fields. It was an `oci_spec::image::ImageConfiguration`. `melt-runtime` no longer links `oci-spec` (`docs/decisions.md`, 2026-12-17).
 - The fastenv library that `melt-runtime` and `melt-cli` link no longer carries clap. A consumer that builds the fastenv program passes `-p fastenv-cli` (was `-p fastenv`), as in `cargo build -p fastenv-cli --bin fastenv`.
 - **Breaking.** `melt-etl` no longer has an IMAP adapter: `melt_etl::imap` is deleted. A product that ingests mail implements the `Source` trait itself (`docs/decisions.md`, 2026-12-22).

@@ -24,6 +24,18 @@ Choice:
 - The host passes no provider error message to the app, in a refusal or in an errored item. A provider message can echo document text, prompts or credentials. Passing a bounded and sanitized diagnostic is an open owner question.
 Alternatives: a new `PortReply` variant in `forge-flow` (out of scope: the driver logs a failed step's text); passing the raw message (not done without an owner decision).
 
+## 2026-12-21: the schema migration compares the wanted schema with the live catalog
+
+Status: the owner ruled on 16 December 2026 that there is one schema operation, it assumes no prior state, it is never destructive, its SQL holds only what the current schema needs, and no outside tool is required. The choices below are engineering choices for feature `melt-schema-migration-converges-by-catalog-compare`. They supersede the file, the command and the drop rules of the 2026-10-01 master seed entry and the 2026-10-02 `melt migrate` entry.
+Choice: `melt_data::converge` builds the wanted schema in a scratch schema inside the transaction, compares the two catalogs, and applies the difference (`docs/design/data.md`, "The schema migration"). The file is `db/schema.json` and the command `melt migrate schema`. The framework DDL of `melt-data`, `melt-auth` and `melt-queue` holds wanted tables only, with no `ALTER`.
+Alternatives: numbered files; hand-written idempotent statements; versioned object names with a sweep; a schema model that writes the SQL; an outside diff tool (refused by the owner).
+Choices inside it:
+- A grant is removed only from a role the file grants to, now or before. The table `schema_grantees` remembers those roles. Removing every grant the file does not name would take away the runtime role's rights that `melt init-host` grants.
+- A dump is compared object by object, not by column order. Postgres can only append a column.
+- `melt_data::seed` stays as the compiled statement program, for Platform, whose statements create roles and move ownership. It no longer reads files. Platform carries the `task_queue` catch-up statements itself until it moves.
+- A file with a drop object or an `ALTER` is refused under the old names too.
+- Provisioning (`melt_data::provision`) keeps the statement program. A comparison there with only the framework tables would remove an application's empty tables.
+
 ## 2026-12-17: fastenv reads OCI image documents itself, and `oci-spec` is dropped
 
 Status: owner decision of 17 December 2026, for feature `fastenv-oci-image-types-replace-oci-spec`. The owner's words: "cut oci-spec". It reverses one choice of the 2026-10-09 entry on melt-runtime's launcher: buying `oci-spec`. The rest of that entry stands as the later entries left it.

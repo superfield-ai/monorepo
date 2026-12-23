@@ -314,7 +314,7 @@ fn a_tampered_row_an_unseeded_database_and_a_missing_episodes_schema_are_refused
         .unwrap();
         let e = check_schema(&app_pool(&pg)).unwrap_err();
         assert!(
-            e.contains("runbook_records") && e.contains("run the seed"),
+            e.contains("runbook_records") && e.contains("run the schema migration"),
             "{e}"
         );
     }
