@@ -712,17 +712,6 @@ fn refused_a_host_with_no_delegated_cgroup() {
     refused(&home, &spec, &relay, &launcher, &["(no-cgroup-delegation)"]);
 }
 
-/// The `ccsd` programs as executables that do nothing: enough for the refusals, which start none.
-fn stub_ccsd_programs(dir: &Path) -> PathBuf {
-    let bins = dir.join("bins");
-    std::fs::create_dir(&bins).unwrap();
-    for name in ["ccsd", "ccsd-ctl", "ccsd-pg-broker", "ccsd-seal-service"] {
-        std::fs::write(bins.join(name), "").unwrap();
-        std::fs::set_permissions(bins.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    bins
-}
-
 /// The refusals of `--init-host` and `--first-admin`, asked of `run`, `hold`, `up` and `check`: each exits 2 with its
 /// text and makes no path. They come after the CCSD stage's and before the launcher's, which a launcher that lacks
 /// every feature then shows for flags that pass.
@@ -734,7 +723,6 @@ fn refused_init_host_and_first_admin_before_anything_exists() {
     let plain = home.write("plain.yaml", TYPICAL);
     let ccsd = home.write("ccsd.yaml", &typical_with_socket("@ROOT@/ccsd.sock"));
     let launcher = scripted_launcher(&home.0, "none");
-    let bins = stub_ccsd_programs(&home.0);
     let password = home.write("first.password", &format!("{SECRET}\n"));
     let empty = home.write("empty.password", &format!("\n{SECRET}\n"));
     let full = home.0.join("full");
@@ -761,7 +749,8 @@ fn refused_init_host_and_first_admin_before_anything_exists() {
             .args(flags)
             .current_dir(&home.0)
             .env("HOME", &home.0)
-            .env("PATH", &bins)
+            // No program is looked for on it.
+            .env("PATH", "")
             .env("FASTENV_THROWAWAY_NS", &launcher);
         match mode {
             "run" => {
@@ -2698,33 +2687,18 @@ const CCSD_RELAY: &str = r#"[{"name": "api-health", "class": "health",
     "to": {"kind": "job_port", "port": 8080}, "slots": 8, "max_buffer_bytes": 65536,
     "health_paths": ["/healthz"]}]"#;
 
-/// The directory of `ccsd`, `ccsd-ctl` and `ccsd-pg-broker`, built into the target directory of the `melt` under test,
-/// beside it.
-fn ccsd_bins() -> PathBuf {
-    let bins = Path::new(env!("CARGO_BIN_EXE_melt"))
-        .parent()
-        .expect("the directory of melt");
-    let target = bins.parent().expect("a target directory");
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "-q", "-p", "ccsd-core", "--bins", "--target-dir"])
-        .arg(target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .expect("run cargo build for the ccsd programs");
-    assert!(status.success(), "cargo build -p ccsd-core --bins failed");
-    target.join("debug")
+/// The role a command line of `melt cred --no-settings ROLE` names, when its program is the `melt` under test.
+fn ccsd_role(raw: &[u8]) -> Option<String> {
+    let melt = std::fs::canonicalize(env!("CARGO_BIN_EXE_melt")).unwrap();
+    let mut words = raw.split(|b| *b == 0);
+    let is_melt = words.next()? == melt.as_os_str().as_bytes();
+    (is_melt && words.next()? == b"cred" && words.next()? == b"--no-settings")
+        .then(|| words.next())
+        .flatten()
+        .map(|role| String::from_utf8_lossy(role).into_owned())
 }
 
-/// This process's `PATH` with the directory of the built CCSD programs ([`ccsd_bins`]) before it.
-fn path_with_ccsd() -> std::ffi::OsString {
-    let bins = ccsd_bins();
-    std::env::join_paths(std::iter::once(bins).chain(std::env::split_paths(
-        &std::env::var_os("PATH").expect("PATH"),
-    )))
-    .unwrap()
-}
-
-/// Every live `ccsd` or `ccsd-pg-broker` whose arguments name a path under `root`, by program name.
+/// Every live core or Postgres broker whose arguments name a path under `root`, by role.
 fn ccsd_processes(root: &Path) -> Vec<String> {
     let under = format!("{}/", root.display());
     let mut found: Vec<String> = entries(Path::new("/proc"))
@@ -2732,9 +2706,9 @@ fn ccsd_processes(root: &Path) -> Vec<String> {
         .filter_map(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
         .filter_map(|raw| {
             let line = String::from_utf8_lossy(&raw).into_owned();
-            let program = line.split('\0').next()?.rsplit('/').next()?.to_owned();
-            (["ccsd", "ccsd-pg-broker"].contains(&program.as_str()) && line.contains(&under))
-                .then_some(program)
+            let role = ccsd_role(&raw)?;
+            (["core", "pg-broker"].contains(&role.as_str()) && line.contains(&under))
+                .then_some(role)
         })
         .collect();
     found.sort();
@@ -2833,7 +2807,6 @@ fn live_ccsd_up_and_stop() {
         return;
     }
     let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
-    let path = path_with_ccsd();
     let pg = melt_runtime::testpg::start();
     pg.psql("create database app").unwrap();
     let dir = Dir::new("mdc");
@@ -2850,7 +2823,7 @@ fn live_ccsd_up_and_stop() {
             .arg(root)
             .arg("--relay")
             .arg(&relay)
-            .env("PATH", &path);
+            .env("PATH", std::env::var_os("PATH").unwrap());
         cmd
     };
     let up = bounded(&mut dev_up(&root), LIVE_BOUND);
@@ -2901,7 +2874,7 @@ fn live_ccsd_up_and_stop() {
     .map(|start| line_at(&log, start));
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}:\n{log}");
     // ccsd, the admin broker and the rotation broker.
-    assert_eq!(running, ["ccsd", "ccsd-pg-broker", "ccsd-pg-broker"]);
+    assert_eq!(running, ["core", "pg-broker", "pg-broker"]);
     // While the run holds, the check names its root, its processes and the CCSD sockets.
     for what in [
         "leftover runtime root ",
@@ -3123,7 +3096,7 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
     found
 }
 
-/// The live rotation brokers of the run in `root`: each `ccsd-pg-broker` in rotation mode that listens in the api's
+/// The live rotation brokers of the run in `root`: each `melt cred pg-broker` in rotation mode that listens in the api's
 /// broker volume under that root.
 fn rotation_brokers(root: &Path) -> Vec<u32> {
     let socket_dir = root.join("volumes/data/pg-app");
@@ -3134,7 +3107,7 @@ fn rotation_brokers(root: &Path) -> Vec<u32> {
         .filter(|pid| {
             let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
             let args: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
-            args[0].ends_with(b"ccsd-pg-broker")
+            ccsd_role(&raw).as_deref() == Some("pg-broker")
                 && args.contains(&&b"--rotation-admin-path"[..])
                 && args
                     .windows(2)
@@ -3149,7 +3122,6 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
         return;
     }
     let _one = LIVE.lock().unwrap_or_else(|p| p.into_inner());
-    let path = path_with_ccsd();
     let dir = Dir::new("mdf");
     let runs = Dir::new("mdu");
     let (template, relay) = first_app(&dir);
@@ -3174,7 +3146,7 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
             .arg(out)
             .arg("--first-admin")
             .arg(format!("{FIRST_ADMIN}={}", password_file.display()))
-            .env("PATH", &path);
+            .env("PATH", std::env::var_os("PATH").unwrap());
         cmd
     };
     let root = runs.0.join("melt-dev-first");
@@ -3350,7 +3322,7 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
     assert_eq!(count("dev: started the init broker "), 4, "{log}");
     assert_eq!(count("dev: stopped the init broker "), 4, "{log}");
     // ccsd, the stage's admin broker and the rotation broker: the init brokers are gone.
-    assert_eq!(brokers, ["ccsd", "ccsd-pg-broker", "ccsd-pg-broker"]);
+    assert_eq!(brokers, ["core", "pg-broker", "pg-broker"]);
     // CCSD releases a hash of the first administrator's password, the first line of the file alone.
     let phc = hash.expect("the hash of the first administrator's password");
     assert!(phc.starts_with("$argon2id$"), "not an Argon2id hash");
