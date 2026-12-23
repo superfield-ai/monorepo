@@ -595,6 +595,14 @@ Decided on 2026-10-14:
    without making it unconditional, so it stays opt-in until a feature
    declares ctl's own CI.
 
+Recorded on 2026-12-23, deduced for the forge prototype and not decided by the owner:
+
+6. flowd has a prototype step runtime over the `fastenv` program, off by default
+   (`daemon.md`, "The prototype step runtime over FastEnv"). It does not change this
+   document's rule. `ci.sandbox` still selects `docker` or `fastenv`, and the native
+   backend is still unselectable. The native backend's readiness needs a hard disk
+   bound, which the development host cannot prove without an operator's mount option.
+
 ## Prefetch, then a network-less job
 
 A declared project may add `ci.prefetch`: a networked, verified fetch into

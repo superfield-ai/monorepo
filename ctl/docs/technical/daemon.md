@@ -515,7 +515,34 @@ control_plane:
   context_maintenance_concurrency: 1
 # Where the context service keeps namespace stores and its operation runtime.
 # context_root: <§5.0 default>       # ~/.local/state/flowd/context
+
+# PROTOTYPE ONLY (flowd-fastenv-sandbox-parity). What runs an attempt's steps. Absent is Docker.
+# step_runtime:
+#   kind: fastenv_exec
+#   program: /path/to/fastenv        # built with its command-line verbs: fork, exec, discard
+#   root: /path/to/fastenv-data      # the fastenv data root that holds the bases
+#   step_seconds: 900                # the runner stops a step after this long
 ```
+
+## The prototype step runtime over FastEnv
+
+`step_runtime: {kind: fastenv_exec}` is for the forge prototype only (`docs/prototypes/forge-prototype-plan.md`,
+section 12). It ran once on the forge demo on 23 December 2026 and has no test.
+
+- It is off by default. flowd refuses to start with it unless the install is `developer`, and unless `fastenv probe`
+  passes. A receipt of such a run is a developer receipt.
+- Each attempt step is `fastenv fork`, `fastenv exec` and `fastenv discard`. ctl links no FastEnv crate
+  (`ctl/crates/sandbox/src/fastenv_exec.rs`, `ctl/crates/flowd/src/step_fastenv.rs`).
+- The project's `image` names a base of the fastenv data root as `fastenv:<base>`. Any other image is refused.
+- The job sees the workspace at `/workspace`, and flowd's clone of the project read-only at its own path.
+- Refused by name: a network other than `none`, a secret or an environment variable, a named volume, a
+  `dockerfile:` image, and an execution profile with `workspace_bytes`.
+- The runner keeps one file per running step under `<run_root>/fastenv-steps`. The attempt supervisor reads it
+  and stops the step's process group. No Docker call decides a step's fate.
+- Not covered: the independent watchdog of section 4.2 still looks for a Docker container, so it does not stop
+  such a step. The runner stops it after `step_seconds`. The v1 `run_step` path still runs Docker, and flowd still
+  refuses to start when `docker version` does not answer.
+- It is not the native backend of `ci-sandbox-backends.md`. That backend stays the way to parity.
 
 ## Unavailable execution profiles
 
