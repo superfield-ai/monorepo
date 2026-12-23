@@ -128,7 +128,8 @@ const ADDRESS_LEN: usize = 43;
 //           not in a table, because the forge may not change the schema while it is off. A later feature that needs
 //           a setting adds a field with a default to `File` or `FileProject`.
 // Status: implemented, compile only, untested. A grant is live only while the browser is still paired, which
-//         `src/forge_worker.rs` checks on each request.
+//         `src/forge_worker.rs` checks on each request. The list is optional: a paired browser of the project's
+//         tenant reads the project without it (`members::ReaderGrant::for_team_member`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {

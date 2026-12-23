@@ -8,21 +8,50 @@ use super::{Component, ForgeError, ProjectRef, Unsupported};
 // Intent: a team member is an enrolled agent or a human in a paired browser. An agent commands. A browser reads,
 //         with no exception.
 // Approach: every forge command takes a `Command`, and only `Command::new` makes one, so the rule is one function
-//           and not a habit. A browser reads a project with a `ReaderGrant`, whose one maker is the forge
-//           configuration (`config::ForgeConfig::browser_role`). `billing` never implies it.
-// Status: implemented, compile only, untested. `src/forge_worker.rs` makes a `Member` from the principal the edge
-//         authenticated, after it checks in the database that a browser is still paired. The grants are a list in the
-//         configuration file. No table holds them, and no API adds or removes one.
-/// Proof that the operator granted one browser the reader role on one project. Only the forge configuration makes
-/// one, and no other crate can.
+//           and not a habit. A browser reads a project with a `ReaderGrant`. It has two makers. The first is
+//           `ReaderGrant::for_team_member`: the browser whose key registered the pairing address that a live agent
+//           of the project's tenant holds now is a member of that tenant, so it reads that tenant's projects. That is
+//           how the `billing` role is derived (onboarding.md, "Browser roles", item 3), and it is deduced from owner
+//           decision 10, not written by the owner. The second is the operator's list in the forge configuration
+//           (`config::ForgeConfig::browser_role`), kept as an extra, optional source. `billing` alone, with no
+//           pairing checked on this request, never implies the reader role.
+// Status: implemented, compile only, untested. `src/forge_worker.rs` makes a `PairedBrowser` only after it has read
+//         in the database, on this request, that the address is the unrevoked pairing address of an agent that still
+//         has a tenant. No table holds a grant, and no API adds or removes one.
+/// Proof that the database said, on this request, that a browser's pairing address is held by a live agent of
+/// `tenant`. The forge worker makes one after `api_catalog::browser_tenant` answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairedBrowser {
+    tenant: Uuid,
+}
+
+impl PairedBrowser {
+    /// The caller has just read the pairing in the database. An unclaimed or revoked address, or one whose agent
+    /// was retired, has no tenant there, so no `PairedBrowser` exists for it.
+    pub fn checked_on_this_request(tenant: Uuid) -> PairedBrowser {
+        PairedBrowser { tenant }
+    }
+}
+
+/// Proof that one browser may read one project. Only the two makers below make one, and no other crate can make
+/// the operator's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReaderGrant {
     project: Uuid,
 }
 
 impl ReaderGrant {
+    /// The operator's list named the browser for this project.
     pub(super) fn new(project: Uuid) -> ReaderGrant {
         ReaderGrant { project }
+    }
+
+    /// The derived grant (deduced from owner decision 10): a paired browser of the project's own tenant reads the
+    /// project. A browser paired in another tenant gets none.
+    pub fn for_team_member(paired: &PairedBrowser, project: &ProjectRef) -> Option<ReaderGrant> {
+        (paired.tenant == project.tenant).then_some(ReaderGrant {
+            project: project.project,
+        })
     }
 }
 
@@ -99,7 +128,7 @@ impl Command {
 }
 
 /// Whether `member` may read the rows of `project`. An agent may read its own tenant's. A browser needs a grant for
-/// exactly this project.
+/// exactly this project: the derived one of a paired team member, or the operator's.
 pub fn require_project_reader(member: &Member, project: &ProjectRef) -> Result<(), ForgeError> {
     let granted = match member {
         Member::Agent { .. } => true,

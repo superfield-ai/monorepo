@@ -35,7 +35,9 @@ use superfield_platform::forge::code::{
     CodeReader, CommitRow, GitCodeReader, Listing, MAX_ROWS, SHORT_ID_LEN,
 };
 use superfield_platform::forge::config::ForgeConfig;
-use superfield_platform::forge::members::{require_project_reader, Command, Member};
+use superfield_platform::forge::members::{
+    require_project_reader, BrowserRole, Command, Member, PairedBrowser, ReaderGrant,
+};
 use superfield_platform::forge::pages::{self, Nav, PageRows};
 use superfield_platform::forge::queue::{
     Candidate, Landed, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy, SharpEngine,
@@ -508,9 +510,17 @@ impl Forge {
                 agent_id,
                 tenant: who.tenant,
             }),
+            // `who` read the pairing in the database on this request: the address is the unrevoked address of an
+            // agent that still has this tenant. Such a browser is a team member (deduced from owner decision 10), so
+            // it reads its tenant's projects. The operator's list is asked only when that grant does not apply.
             (None, Some(address)) => Ok(Member::Browser {
                 tenant: who.tenant,
-                role: self.config.browser_role(project, address),
+                role: ReaderGrant::for_team_member(
+                    &PairedBrowser::checked_on_this_request(who.tenant),
+                    project,
+                )
+                .map(BrowserRole::ProjectReader)
+                .unwrap_or_else(|| self.config.browser_role(project, address)),
             }),
             (None, None) => Err(dave::not_found()),
         }
@@ -1941,13 +1951,24 @@ pub(crate) fn configured_project(
     Ok((project, repo))
 }
 
-/// Whether a browser's catalog lists the forge reads: it is a reader of at least one of the tenant's projects.
+/// Whether a browser's catalog lists the forge reads: its tenant has a project, which a paired browser reads
+/// (deduced from owner decision 10), or the operator's list names it for one of the tenant's projects. The caller has
+/// just checked the pairing (`api_catalog::browser_tenant`).
 pub(crate) fn catalog_shows_reads(
     c: &mut melt_pg::Connection,
     forge: &ForgeConfig,
     tenant: &str,
     address: &str,
 ) -> Result<bool, Answer> {
+    let any = c
+        .query(
+            "select 1 from projects where tenant_id = $1::uuid limit 1",
+            &[Some(tenant)],
+        )
+        .map_err(dave::pg)?;
+    if !any.rows.is_empty() {
+        return Ok(true);
+    }
     for project in forge.projects_read_by(address) {
         let found = c
             .query(
