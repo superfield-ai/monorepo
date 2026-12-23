@@ -41,6 +41,10 @@
 # stdout inside the container, because cargo names each test binary on stderr and the binary prints its result on
 # stdout: as two streams they reach the log out of order. After the run, one proof is written for each test binary that
 # passed (scripts/gate-proofs.py write-binaries), in the same store.
+#
+# The run ledger (scripts/ci-waste.sh, ci-run-ledger-and-waste-report). The container cannot write the host, so this
+# script appends one line per step of a scripts/ci-gates.sh run when the run ends, from the step markers in its output.
+# A run the disk floor refuses, and a run that is cut off, leave a line too.
 set -euo pipefail
 
 if [ $# -eq 0 ]; then
@@ -76,6 +80,20 @@ if ! flock -n 9; then
     flock 9
 fi
 
+# ledger_start ARG...: the ledger's context of this run, when it runs scripts/ci-gates.sh. Never fails the run.
+ledger=""
+run_rc="cut"
+gate_log=/dev/null
+gate_command=$*
+ledger_start() {
+    case "$gate_command" in *"bash scripts/ci-gates.sh"* | scripts/ci-gates.sh* | ./scripts/ci-gates.sh*) ;; *) return 0 ;; esac
+    [ -f scripts/ci-waste.sh ] || return 0
+    ledger=$(bash scripts/ci-waste.sh start --command "$gate_command" "$@") || ledger=""
+}
+ledger_end() {
+    [ -z "$ledger" ] || bash scripts/ci-waste.sh append "$ledger" "$run_rc" "$gate_log" || true
+}
+
 # The disk floor. A kept build dir costs disk, so a run below the floor first frees the dirs of merged or abandoned
 # features (never a live feature's dir, never by age), then refuses if that was not enough.
 floor_gb=${MONOREPO_HAND_RUN_FLOOR_GB:-40}
@@ -88,6 +106,9 @@ if [ "$(free_gb)" -lt "$floor_gb" ]; then
     if [ "$(free_gb)" -lt "$floor_gb" ]; then
         echo "ci-image-hand-run: refused: $(free_gb) GB free is still under the $floor_gb GB floor." \
             "Free disk by hand (merged worktrees, their build dirs), then run again." >&2
+        ledger_start
+        run_rc=3
+        ledger_end
         exit 3
     fi
 fi
@@ -139,9 +160,10 @@ keep_logs() (
 )
 # End the run: keep its logs, then remove what one run owns. target/ stays for the next run of this worktree.
 end_run() {
+    ledger_end
     keep_logs || true
     find "$d" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null || true
-    rm -rf "${d:?}/home" "$d/melt" "$d/rustc-store" "$d/seed-target"
+    rm -rf "${d:?}/home" "$d/melt" "$d/rustc-store" "$d/seed-target" "$d/.gate.log"
     if [ "${warm:-0}" = 1 ]; then rm -rf "$d"; fi
 }
 trap end_run EXIT
@@ -243,11 +265,14 @@ fi
 if [ -n "${CI_FULL:-}" ]; then args+=(-e CI_FULL="$CI_FULL"); fi
 # scripts/ci-gates.sh in the container never keeps proofs of its own: this script does, under the image's id.
 args+=(-e CI_HOST_PROOFS=off)
+args+=(-e CI_LEDGER=off)
+ledger_start --tree "${tree_id:-}"
 if [ -n "${GATE_PACKAGE_PLAN:-}" ]; then set -- bash -c 'exec "$@" 2>&1' package-run "$@"; fi
 
 if [ -z "$proof_dir" ]; then
-    docker run "${args[@]}" "$image" "$@"
-    exit
+    gate_log=$d/.gate.log
+    docker run "${args[@]}" "$image" "$@" | tee "$gate_log" && run_rc=0 || run_rc=$?
+    exit "$run_rc"
 fi
 
 # The proofs come from the step markers in the run's output, so the output is kept as it streams.
@@ -256,6 +281,7 @@ gate_log=$logs_dir/gate.log
 set +e
 docker run "${args[@]}" "$image" "$@" | tee "$gate_log"
 rc=${PIPESTATUS[0]}
+run_rc=$rc
 set -e
 if [ "$(gate_tree_id)" != "$tree_id" ]; then
     echo "ci-image-hand-run: the tree changed during the run, so it writes no proof" >&2

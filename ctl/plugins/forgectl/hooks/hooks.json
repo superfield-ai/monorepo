@@ -1,5 +1,5 @@
 {
-  "description": "Refuse to end a session with work the forgectl loop will not pick up: stranded in the trunk working tree, or committed in a feature worktree no live claim covers.",
+  "description": "Refuse to end a session with work the forgectl loop will not pick up: stranded in the trunk working tree, or committed in a feature worktree no live claim covers. Refuse software CI on a change made only of documents.",
   "hooks": {
     "Stop": [
       {
@@ -8,6 +8,18 @@
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/scripts/trunk-clean-check.sh",
             "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/refuse-software-ci-on-docs.sh",
+            "timeout": 30
           }
         ]
       }

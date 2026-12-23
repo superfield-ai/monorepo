@@ -113,6 +113,13 @@ check() {
   elif ! grep -qF 'merge-feature --batch <name> --no-push' <<<"$paused"; then
     fail "$strategy:${paused%%$'\t'*} pauses every form of merge-feature: the --no-push allowance is not in the paragraph"
   fi
+
+  # Rule 6 (forgectl-landing-accepts-lane-proof): an AGENTS.md line that names the `gate-lane` landing names the probe
+  # `integration-batch.sh accepts-lane` before it, because an older forgectl on PATH accepts no such line.
+  while IFS=: read -r n text; do
+    [[ "${text%%gate-lane*}" == *'integration-batch.sh accepts-lane'* ]] ||
+      fail "$agents:$n lands on a gate-lane line without 'integration-batch.sh accepts-lane' first: ${text:0:120}"
+  done < <(grep -n 'gate-lane' "$agents" || true)
   return "$bad"
 }
 
@@ -190,6 +197,14 @@ selftest() {
   # The paused paragraph listing every form of merge-feature.
   sed -i '/^What is paused/ s/ `merge-feature --batch <name> --no-push` and `check-merge-ready --batch <name>` are allowed by the owner decision of 12 December 2026 below\.//' "$strategy"
   expect_fail "paused list without the --no-push allowance" "$strategy" "engineering-strategy.md:[0-9]+ pauses every form"
+  # Defeat run: the lane line of AGENTS.md without its probe. Then a probe named only after the landing.
+  local lane_line
+  lane_line=$(grep -n 'gate-lane' "$agents" | head -1 | cut -d: -f1)
+  [ -n "$lane_line" ] || { echo "check-landing-instructions selftest: FAIL: AGENTS.md has no gate-lane line" >&2; exit 1; }
+  sed -i "${lane_line}s#integration-batch.sh accepts-lane#integration-batch.sh probe#" "$agents"
+  expect_fail "gate-lane landing with no probe" "$agents" "AGENTS.md:$lane_line lands on a gate-lane line without"
+  echo '- Land on a `gate-lane` line. Then run `bash scripts/integration-batch.sh accepts-lane`.' >>"$agents"
+  expect_fail "gate-lane landing before the probe" "$agents" "AGENTS.md:$(wc -l <"$agents") lands on a gate-lane line without"
   echo "check-landing-instructions selftest: ok ($cases cases)"
 }
 

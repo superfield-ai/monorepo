@@ -13,9 +13,9 @@ ci:
   # list matters. A branch that changes any other path runs `command`. forgectl
   # reads this list from trunk, so a branch cannot lighten its own gate.
   # `scripts/check-ci-config.py` is the gate on this list. The docs mode runs the
-  # document checks, melt check, and the tests whose code embeds a document.
-  # Its report counts those checks and tests (docs/engineering-strategy.md,
-  # "What CI evidence covers"). crates/fastenv/docs is left out on purpose:
+  # checks that need no cargo, and no cargo at all. Its report counts those
+  # checks (docs/engineering-strategy.md, "What CI evidence covers").
+  # scripts/ci-scope.sh reads this profile's globs from trunk for the docs lane. crates/fastenv/docs is left out on purpose:
   # fastenv's tests embed a JSON file from it. Its Markdown is still covered
   # by **/*.md.
   profiles:

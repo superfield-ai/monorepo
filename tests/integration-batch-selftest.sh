@@ -16,9 +16,11 @@
 #   codes   — a stub exit 6 makes land exit 2 and leaves the worktree on its branch; an exit 1 makes it exit 1;
 #   old     — a forgectl whose help lacks batch-compose makes create exit 2 with `has no batch-compose`, and no ref
 #             and no worktree changes;
+#   lane    — accepts-lane exits 0 when `batch-record --help` names gate-lane and 2 with a named message when it does
+#             not; land with a last `gate-lane` line does the same before batch-record, and lands with a newer stub;
 #   packages — the union of the members' changes;
 #   defeat  — a copy of the script that skips batch-record fails the order check, and one that prints an
-#             adopt-merged line fails the output check and the grep.
+#             adopt-merged line fails the output check and the grep; one whose land asks no probe fails the lane check.
 #
 # Real mode (INTEGRATION_SELFTEST_REAL=1, INTEGRATION_FORGECTL names a forgectl build with the batch commands and
 # FLOWD_SOCKET a flowd that allows merge-feature; ctl/tests/integration_batch_script.rs runs it). A wrapper first on
@@ -28,6 +30,7 @@
 #   refuse   — land with evidence for a stale sha, a fail line, or a missing package exits 2 with forgectl's reason;
 #              a refused line exits 2 naming its not_run packages; a member with an open criterion exits 2 naming
 #              it; trunk and both features stay unchanged each time;
+#   lane     — a `gate-lane` line reaches forgectl: a docs lane on a trunk with no picker is refused by name;
 #   land     — a pass for the tip lands: trunk is at the tip, both features read merged, both feature branches and
 #              integration/<name> are gone, the output names no adopt-merged, and the plan export holds no
 #              force-close;
@@ -98,7 +101,7 @@ SEL
   done
   git -C "$P" checkout -q main
 
-  # The stub: logs `<cwd> <locked|free> <args>` to calls.log. Fixtures: $T/no-batch (help lacks batch-compose),
+  # The stub: logs `<cwd> <locked|free> <args>` to calls.log. Fixtures: $T/no-batch (help lacks batch-compose), $T/no-lane (batch-record --help lacks gate-lane),
   # $T/exit-<command> (that command's exit code).
   cat >"$T/bin/forgectl" <<STUB
 #!/usr/bin/env bash
@@ -125,7 +128,12 @@ case "\$1" in
     sep=
     while read -r id; do printf '%s{"id": "%s", "branch": "feature/%s"}' "\$sep" "\$id" "\$id"; sep=", "; done <"$T/members"
     printf ']}\n' ;;
-  batch-record) code batch-record; echo "recorded" ;;
+  batch-record)
+    if [ "\$2" = --help ]; then
+      [ -e "$T/no-lane" ] && echo 'Record a hand-run gate-packages line' || echo 'Record a hand-run gate-packages or gate-lane line'
+      exit 0
+    fi
+    code batch-record; echo "recorded" ;;
   merge-feature)
     code merge-feature
     git update-ref refs/heads/main "integration/\$3" && git branch -q -D "integration/\$3" ;;
@@ -196,7 +204,43 @@ STUB
   [ "$rc" = 0 ] && [ "$(tr '\n' ' ' <"$T/out")" = "a b " ] || fail "packages: wanted a b, got (exit $rc): $(cat "$T/out")"
   ib "$IB" "$P" packages
   [ "$rc" = 2 ] || fail "packages: ran outside a batch worktree"
-  git -C "$P" worktree remove --force "$T/wts/integration-t2"
+
+  # lane: the probe, and land behind it. The older stub's help names no gate-lane.
+  no_lane='integration-batch: this forgectl accepts no gate-lane line: land with a gate-packages line'
+  ib "$IB" "$P" accepts-lane
+  [ "$rc" = 0 ] || fail "lane: accepts-lane exit $rc with a newer forgectl: $(cat "$T/out")"
+  touch "$T/no-lane"
+  ib "$IB" "$P" accepts-lane
+  [ "$rc" = 2 ] && grep -qxF "$no_lane" "$T/out" || fail "lane: accepts-lane with an older forgectl: exit $rc: $(cat "$T/out")"
+  printf 'gate-packages pass sha=%s tree=x packages=a,b time=t\ngate-lane pass lane=code sha=%s tree=x time=t\n' "$tip" "$tip" >"$T/lane.txt"
+  # old_lane_case <script>: an older forgectl gets neither batch-record nor merge-feature for a gate-lane line.
+  old_lane_case() {
+    : >"$T/calls.log"
+    ib "$1" "$T/wts/integration-t2" land --evidence "$T/lane.txt"
+    [ "$rc" = 2 ] && grep -qxF "$no_lane" "$T/out" || { why="lane: land with an older forgectl: exit $rc: $(cat "$T/out")"; return 1; }
+    [ -z "$(calls)" ] || { why="lane: an older forgectl was called: $(calls)"; return 1; }
+  }
+  old_lane_case "$IB" || fail "$why"
+  # defeat: a land that asks no probe hands the line to the older forgectl.
+  sed '/gate-lane \]\] && need_lane$/d' "$IB" >"$T/defeat-lane.sh"
+  cmp -s "$IB" "$T/defeat-lane.sh" && fail "defeat: the lane probe sed changed nothing"
+  echo 6 >"$T/exit-batch-record"
+  if old_lane_case "$T/defeat-lane.sh"; then fail "defeat: a land with no probe passed the older-stub case"; fi
+  rm -f "$T/exit-batch-record"
+  # A last gate-packages line needs no probe, whatever came before it.
+  tac "$T/lane.txt" >"$T/packages-last.txt"
+  echo 6 >"$T/exit-merge-feature"
+  : >"$T/calls.log"
+  ib "$IB" "$T/wts/integration-t2" land --evidence "$T/packages-last.txt"
+  calls | grep -q "batch-record t2 --evidence $T/packages-last.txt" ||
+    fail "lane: a last gate-packages line did not reach an older forgectl (exit $rc): $(cat "$T/out")"
+  rm -f "$T/no-lane" "$T/exit-merge-feature"
+  : >"$T/calls.log"
+  ib "$IB" "$T/wts/integration-t2" land --evidence "$T/lane.txt"
+  [ "$rc" = 0 ] || fail "lane: land with a newer forgectl: exit $rc: $(cat "$T/out")"
+  [ "$(calls | tr '\n' '|')" = "free batch-record t2 --evidence $T/lane.txt|locked merge-feature --batch t2 --no-push|" ] ||
+    fail "lane: wanted batch-record then merge-feature --batch t2 --no-push under the lock, got: $(calls)"
+  git -C "$P" reset -q --hard "$main0"
 
   # old: a forgectl with no batch-compose is refused by name, and nothing is written.
   touch "$T/no-batch"
@@ -211,7 +255,7 @@ STUB
   rm -f "$T/no-batch"
 
   # defeat: without batch-record the order check fails; with an adopt-merged line the output check and grep fail.
-  sed '/fc batch-record/,/^  }$/d' "$IB" >"$T/defeat-record.sh"
+  sed '/fc batch-record "$name"/,/^  }$/d' "$IB" >"$T/defeat-record.sh"
   cmp -s "$IB" "$T/defeat-record.sh" && fail "defeat: the batch-record sed changed nothing"
   if stub_cases "$T/defeat-record.sh"; then fail "defeat: a script with no batch-record passed the order check"; fi
   [[ "$why" == *"wanted batch-record then merge-feature"* ]] || fail "defeat: the no-batch-record run failed elsewhere: $why"
@@ -223,7 +267,7 @@ STUB
   [[ "$why" == *"names adopt-merged"* ]] || fail "defeat: the adopt-merged run failed elsewhere: $why"
   grep_old "$T/defeat-adopt.sh" >/dev/null && fail "defeat: the grep missed an adopt-merged line"
   forbidden_check
-  echo "integration-batch-selftest: ok (stub: create, land order under the lock, exit codes, refused form, packages, no batch-compose; defeat: no batch-record, adopt-merged line)"
+  echo "integration-batch-selftest: ok (stub: create, land order under the lock, exit codes, refused form, packages, no batch-compose, lane probe; defeat: no batch-record, adopt-merged line, no lane probe)"
   exit 0
 fi
 
@@ -327,7 +371,7 @@ stale_case() {
   unchanged "$main0" || { why="stale: $why"; return 1; }
 }
 # defeat first: without batch-record, the stale case does not get forgectl's reason (merge-feature refuses instead).
-sed '/fc batch-record/,/^  }$/d' "$IB" >"$T/defeat-record.sh"
+sed '/fc batch-record "$name"/,/^  }$/d' "$IB" >"$T/defeat-record.sh"
 cmp -s "$IB" "$T/defeat-record.sh" && fail "defeat: the batch-record sed changed nothing"
 if stale_case "$T/defeat-record.sh"; then fail "defeat: the stale case passed with no batch-record"; fi
 [[ "$why" == *"sha mismatch"* ]] || fail "defeat: the stale case failed elsewhere: $why"
@@ -345,6 +389,14 @@ echo "gate-packages refused sha=$tip tree=$tree packages=alpha not_run=x,y reaso
 ib "$IB" "$B" land --evidence "$T/ev-refused.txt"
 [ "$rc" = 2 ] && grep -q "not run: x, y" "$T/out" || fail "refused line: exit $rc, x and y not named: $(cat "$T/out")"
 unchanged "$main0" || fail "refused line: $why"
+
+# lane: the built forgectl takes a gate-lane line, and refuses a docs lane it cannot check.
+ib "$IB" "$P" accepts-lane
+[ "$rc" = 0 ] || fail "lane: accepts-lane exit $rc: $(cat "$T/out")"
+echo "gate-lane pass lane=docs sha=$tip tree=$tree time=t" >"$T/ev-lane.txt"
+ib "$IB" "$B" land --evidence "$T/ev-lane.txt"
+[ "$rc" = 2 ] && grep -q "batch-lane-no-scope" "$T/out" || fail "lane: exit $rc, no batch-lane-no-scope: $(cat "$T/out")"
+unchanged "$main0" || fail "lane: $why"
 
 # open criterion: b has one, so nothing lands and b is named.
 fok reopen-checklist-item b legacy-acceptance-criteria legacy-1
@@ -370,4 +422,4 @@ done
 (cd "$P" && "$F" export) >"$T/export.json" 2>"$T/export.err" || fail "export: $(cat "$T/export.err")"
 grep -qi 'force.close\|force_close\|forceclose' "$T/export.json" && fail "export: a feature carries a force-close outcome"
 forbidden_check
-echo "integration-batch-selftest: ok (real: conflict, stale sha, fail line, missing package, refused line, open criterion, land; defeat: no batch-record)"
+echo "integration-batch-selftest: ok (real: conflict, stale sha, fail line, missing package, refused line, lane, open criterion, land; defeat: no batch-record)"

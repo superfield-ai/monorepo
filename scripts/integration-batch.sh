@@ -6,6 +6,7 @@
 #
 #   bash scripts/integration-batch.sh create <name> <feature>...                from any checkout of the repo
 #   bash scripts/integration-batch.sh packages                                  from the batch worktree
+#   bash scripts/integration-batch.sh accepts-lane                              from any checkout of the repo
 #   bash scripts/integration-batch.sh land --evidence FILE [--lock FILE]        from the batch worktree
 #
 # It needs a forgectl with `batch-compose` (the ctl build that holds forgectl-merge-feature-lands-batch-local; 0.23.0
@@ -23,9 +24,14 @@
 #          it. INTEGRATION_BUILD_ROOT names the build root (default ~/tmp/monorepo-ci-user).
 # packages prints the packages the batch's gate job tests: ci/select-packages.sh on the batch head against trunk.
 #          Selection works per changed file, so this is the union of the features' own selections.
-# land     runs `forgectl batch-record <name> --evidence FILE`, which binds the last `gate-packages` line to the tip
-#          (it refuses a stale sha or tree, a fail, a refused line naming its not_run packages, and a missing
-#          package). Then, under `flock -o -w 900 <lock>`, it runs `forgectl merge-feature --batch <name> --no-push`,
+# accepts-lane
+#          exits 0 when forgectl takes a `gate-lane` line as landing evidence: its `batch-record --help` names it
+#          (forgectl-landing-accepts-lane-proof). Exits 2 with a named message when it does not.
+# land     runs `forgectl batch-record <name> --evidence FILE`, which binds the last `gate-packages` or `gate-lane`
+#          line to the tip (it refuses a stale sha or tree, a fail, a refused line naming its not_run packages, a
+#          missing package, and a docs lane on a change that needs code). A last line that is a `gate-lane` line is
+#          refused here, before forgectl is asked, when accepts-lane would exit 2. Then, under
+#          `flock -o -w 900 <lock>`, it runs `forgectl merge-feature --batch <name> --no-push`,
 #          which lands every member whole by compare-and-swap on trunk, or nothing. When INTEGRATION_FORGECTL_GUARD
 #          names the guarded wrapper (~/.agents/scripts/_shared/forgectl-guarded.sh) the landing runs through it.
 #          The lock defaults to <git common dir>/superfield-merge.lock (INTEGRATION_MERGE_LOCK or --lock overrides
@@ -63,6 +69,13 @@ need_batch() {
   help=$(fc --help 2>/dev/null || true)
   [[ "$help" == *batch-compose* ]] ||
     die "the forgectl on PATH has no batch-compose: upgrade ctl (until then, scripts/integration-batch-legacy.sh is the fallback)"
+}
+
+# A forgectl that takes no `gate-lane` line is refused by name (forgectl-landing-accepts-lane-proof).
+need_lane() {
+  local help
+  help=$(fc batch-record --help 2>/dev/null || true)
+  [[ "$help" == *gate-lane* ]] || die "this forgectl accepts no gate-lane line: land with a gate-packages line"
 }
 
 # The batch worktree the caller stands in: its root, branch and name.
@@ -152,6 +165,11 @@ cmd_packages() {
     die "ci/select-packages.sh failed: run it by hand in $root to see why" 1
 }
 
+cmd_accepts_lane() {
+  [ $# -eq 0 ] || die "usage: accepts-lane"
+  need_lane
+}
+
 cmd_land() {
   local evidence="" lock=${INTEGRATION_MERGE_LOCK:-$common/superfield-merge.lock} rc=0
   while [ $# -gt 0 ]; do
@@ -167,6 +185,10 @@ cmd_land() {
   in_batch
   need_batch
   [ -z "$(git -C "$root" status --porcelain --untracked-files=no)" ] || die "the batch worktree has uncommitted changes"
+  # The last gate line is the one forgectl reads.
+  local last
+  last=$(grep -aE '^[[:space:]]*gate-(packages|lane)[[:space:]]' "$evidence" | tail -n 1 || true)
+  [[ "$last" =~ ^[[:space:]]*gate-lane ]] && need_lane
   fc batch-record "$name" --evidence "$evidence" || {
     rc=$?
     die "forgectl batch-record refused the evidence for batch $name (exit $rc): its message is above" "$(code_of "$rc")"
@@ -196,11 +218,12 @@ cmd_land() {
 }
 
 cmd=${1:-}
-[ -n "$cmd" ] || die "usage: create | packages | land (see the header of $0)"
+[ -n "$cmd" ] || die "usage: create | packages | accepts-lane | land (see the header of $0)"
 shift
 case "$cmd" in
   create) cmd_create "$@" ;;
   packages) cmd_packages "$@" ;;
+  accepts-lane) cmd_accepts_lane "$@" ;;
   land) cmd_land "$@" ;;
   *) die "unknown subcommand $cmd" ;;
 esac

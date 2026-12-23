@@ -127,6 +127,15 @@ fn vendor_specific_adapters_remain_available() {
     assert!(root()
         .join("plugins/forgectl/scripts/trunk-clean-check.sh")
         .is_file());
+    let guard = &hooks["hooks"]["PreToolUse"][0];
+    assert_eq!(guard["matcher"], "Bash");
+    assert_eq!(
+        guard["hooks"][0]["command"],
+        "${CLAUDE_PLUGIN_ROOT}/scripts/refuse-software-ci-on-docs.sh"
+    );
+    assert!(root()
+        .join("plugins/forgectl/scripts/refuse-software-ci-on-docs.sh")
+        .is_file());
     assert!(root()
         .join("plugins/opencode/forgectl-trunk-check.ts")
         .is_file());

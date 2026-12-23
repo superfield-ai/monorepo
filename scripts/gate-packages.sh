@@ -28,6 +28,9 @@
 #
 # Name at least one package: a job with none is refused (exit 2) before anything runs.
 #
+# A docs-only change is refused (exit 2) before anything runs: scripts/ci-scope.sh answers lane=docs, and the docs lane
+# (bash scripts/ci-gates.sh lane) is its gate. CI_DOCS_GUARD=off turns the refusal off.
+#
 # Each run ends one of four ways: it ran and passed; it ran and failed; it was refused, because
 # scripts/ci-image-hand-run.sh exited 3 with its `ci-image-hand-run: refused:` line before it started the command
 # (the disk floor); or it was empty, because a package run exited 0 with no `test result:` line (with nextest: started
@@ -66,6 +69,10 @@
 # every other verdict. A batch's evidence once named a stale sha, because the caller wrote the sha it had submitted,
 # not the one that ran.
 # Exit codes: 0 pass, 1 fail, 2 usage or refused before the job started, 3 void, 4 a run was refused or empty.
+#
+# The run ledger (scripts/ci-waste.sh, ci-run-ledger-and-waste-report). Every line of a job names the job `packages`. The
+# fast gate's lines come from scripts/ci-image-hand-run.sh. This script appends one line per package run when the job
+# ends, named by the run, its packages and its target filters, and one `reused` line per reused binary. A void job's lines read void, and a run that was cut off reads killed.
 # Its self-test is tests/gate-packages-selftest.sh.
 set -uo pipefail
 
@@ -106,15 +113,39 @@ esac
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git worktree"
 cd "$root" || die "cannot enter $root"
+export CI_LEDGER_JOB=packages
 if [ -n "$evidence" ]; then
   case "$evidence" in /*) ;; *) evidence="$OLDPWD/$evidence" ;; esac
   mkdir -p "$(dirname "$evidence")" || die "cannot make the evidence dir"
 fi
 
+# The ledger's lines of this job's package runs, as step markers, and the marker of the run that is open.
+ledger=""
+ledger_status=0
+run_marks=()
+run_open=""
+ledger_start() {
+  [ ! -f scripts/ci-waste.sh ] || ledger=$(bash scripts/ci-waste.sh start --job packages) || ledger=""
+}
+ledger_append() { [ -z "$ledger" ] || bash scripts/ci-waste.sh append "$ledger" "$1" || true; }
+ledger_end() {
+  [ -z "$run_open" ] || run_marks+=("$run_open")
+  [ ${#run_marks[@]} -eq 0 ] || printf '%s\n' "${run_marks[@]}" | ledger_append "$ledger_status"
+}
+
 clean() { [ -z "$(git status --porcelain "$@")" ]; }
 clean || die "the tree has uncommitted or untracked files, so no sha names it: commit them first"
+if [ "${CI_DOCS_GUARD:-on}" != off ] && [ -f scripts/ci-scope.sh ]; then
+  scope=$(bash scripts/ci-scope.sh) || scope=""
+  if [ "${scope%%$'\n'*}" = lane=docs ]; then
+    ledger_start
+    echo "::forge-gate:: end $(date +%s) 0 refused package job: $*" | ledger_append 0
+    die "refused: docs-only change: no package job runs for it. Run bash scripts/ci-gates.sh lane"
+  fi
+fi
 sha=$(git rev-parse HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
+ledger_start
 
 joined() (
   IFS=,
@@ -140,14 +171,17 @@ finish() {
   shift
   if [ "$(git rev-parse HEAD)" != "$sha" ] || ! clean --untracked-files=no; then
     echo "gate-packages: HEAD or the tree changed during the job (started at $sha), so the result is void" >&2
+    ledger_status=void
     record void "$@"
     exit 3
   fi
   if [ "$reused" -gt 0 ] && [ "$(proof_ids | cut -d ' ' -f 2)" != "$image" ]; then
     echo "gate-packages: the CI image changed during the job, and $reused binaries were reused, so the result is void" >&2
+    ledger_status=void
     record void "$@"
     exit 3
   fi
+  ledger_status="done"
   record "$verdict" "$@"
   case "$verdict" in
     pass) exit 0 ;;
@@ -171,10 +205,13 @@ add_reason() {
 mkdir -p "$HOME/tmp"
 run_out=$(mktemp "$HOME/tmp/gate-packages-run.XXXXXX") || die "cannot make a temp file under $HOME/tmp"
 plans=$(mktemp -d "$HOME/tmp/gate-packages-plan.XXXXXX") || die "cannot make a temp dir under $HOME/tmp"
-trap 'rm -rf "$run_out" "$plans"' EXIT
+trap 'ledger_end; rm -rf "$run_out" "$plans"' EXIT
+run_name=""
 hand_run() {
-  local kind=$1 rc
+  local kind=$1 rc began
   shift
+  printf -v began '%(%s)T' -1
+  [ "$kind" = fast ] || run_open="::forge-gate:: start $began $run_name"
   "${hand[@]}" "$@" 2>&1 | tee "$run_out"
   rc=${PIPESTATUS[0]}
   if [ "$rc" = 3 ] && grep -q '^ci-image-hand-run: refused:' "$run_out"; then
@@ -187,6 +224,10 @@ hand_run() {
     ending=empty
   else
     ending=pass
+  fi
+  if [ -n "$run_open" ]; then
+    run_open=""
+    run_marks+=("::forge-gate:: end $(date +%s) $(($(date +%s) - began)) ${ending/pass/ok} $run_name")
   fi
 }
 
@@ -280,6 +321,12 @@ for p in "$@"; do
   if [[ "$ctl_names" == *" $p "* ]]; then ctl+=("$p"); else other+=("$p"); fi
 done
 
+# named <cargo args>: the packages and target filters of a run, for its line in the ledger.
+named() {
+  local a out=()
+  for a in "$@"; do [ "$a" = -p ] || out+=("$a"); done
+  echo "${out[*]}"
+}
 # plan_file <run>: the plan of one run, for scripts/ci-image-hand-run.sh to write its proofs by. Empty with no plan.
 plan_file() { [ ! -f "$plan/$1.json" ] || printf '%s' "$plan/$1.json"; }
 
@@ -306,6 +353,7 @@ nextest_run() {
     if [ -s "$plan/filter" ]; then filter="($(<"$plan/filter"))${filter:+ & $filter}"; fi
   fi
   if [ ${#args[@]} -gt 0 ]; then
+    run_name="$label (nextest): $(named "${args[@]}")"
     GATE_PACKAGE_PLAN=$(plan_file nextest) hand_run nextest cargo nextest run --profile gate --no-fail-fast --no-tests=warn --color=never \
       --test-threads="$threads" -E "${filter:-all()}" "${args[@]}" -- --exact "${skip_args[@]}"
     while IFS= read -r name; do
@@ -316,6 +364,7 @@ nextest_run() {
   ending=$first
   if [ "$first" = refused ] || [ ${#docs[@]} -eq 0 ]; then return; fi
   echo "== doc tests: ${docs[*]}"
+  run_name="$label (doc tests): $(named "${docs[@]}")"
   GATE_PACKAGE_PLAN=$(plan_file doc) hand_run packages cargo test --doc --no-fail-fast "${docs[@]}" -- --test-threads="$threads" --exact "${skip_args[@]}"
   case "$first:$ending" in
     *:refused) ;;
@@ -340,6 +389,7 @@ lane_run() {
   ending=empty
   [ "$lane_reused" -eq 0 ] || ending=pass
   if [ ${#args[@]} -gt 0 ]; then
+    run_name="$label: $(named "${args[@]}")"
     GATE_PACKAGE_PLAN=$(plan_file cargo) hand_run packages cargo test --no-fail-fast "${args[@]}" -- --test-threads="$threads" --exact "${skip_args[@]}"
   fi
 }
@@ -359,6 +409,10 @@ package_run() {
     lane_run "$@"
   fi
   reused=$((reused + lane_reused))
+  # A reused binary leaves a line in the ledger too: it took no time, and its pass is a recorded one.
+  if [ "$lane_reused" -gt 0 ]; then
+    mapfile -t -O "${#run_marks[@]}" run_marks < <(sed -nE "s/^reused: (.*) from .*/::forge-gate:: end $(date +%s) 0 reused \\1/p" "$plan/said")
+  fi
   case "$ending" in
     pass) ran+="$* " ;;
     fail)

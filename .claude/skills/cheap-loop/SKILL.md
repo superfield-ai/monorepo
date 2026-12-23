@@ -59,7 +59,7 @@ Give the worker this, with the feature id and worktree path filled in:
 >
 > 1. The tests the feature adds, by name, then the defeat run.
 > 2. `bash scripts/ci-gates.sh fast`.
-> 3. For a code change: `bash ci/select-packages.sh`, then `cargo test -p <pkg>` for each selected package. For a docs-only change, follow `AGENTS.md` instead. If a code change also touches documents, run `docs` mode in the CI image, as `AGENTS.md` shows, with the melt image store mount from "What CI evidence covers" in `docs/engineering-strategy.md`. Never run `ci` mode: that section says it cannot pass by hand. List it in `not_run` as `ci: cannot pass by hand per canon`. That entry does not make the report BLOCKED.
+> 3. For a code change: `bash ci/select-packages.sh`, then `cargo test -p <pkg>` for each selected package. For a docs-only change, follow `AGENTS.md` instead. If a code change also touches documents, the fast gate checks them. Never run `ci` mode: "What CI evidence covers" in `docs/engineering-strategy.md` says it cannot pass by hand. List it in `not_run` as `ci: cannot pass by hand per canon`. That entry does not make the report BLOCKED.
 >
 > A test that fails the same way on main's commit without your change is not your failure. Name it in `not_run`, and say whether a plan feature tracks it. The coordinator files one if none does, per "Rules that keep the loop honest" in `docs/engineering-strategy.md`.
 >

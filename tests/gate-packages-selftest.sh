@@ -44,7 +44,17 @@
 #   runner   — an unknown --runner value is refused (exit 2) before anything runs;
 #   doc defeat, skip defeat, flaky defeat — a copy that runs no doc test and a copy with no skip filter fail the
 #              nextest case, and a copy that reads no FLAKY line fails the flaky case.
-# Wired into scripts/ci-gates.sh fast. Needs git and python3; no network, no Docker.
+#   docs     — a docs-only change is refused (exit 2) before anything runs, a change with a Rust file is not, and
+#              CI_DOCS_GUARD=off lets the docs-only one run (ci-docs-lane-without-cargo-and-docs-only-refusals);
+#   docs defeat — a copy without the refusal runs the job, and the docs case then fails;
+#   ledger   — through the real scripts/ci-image-hand-run.sh with a fake docker, a job appends its fast gate's lines and
+#              one line per package run to the run ledger, each with the job `packages`, under both runners
+#              (ci-run-ledger-and-waste-report);
+#   ledger outcomes — a failed, refused, empty, void or cut-off package run reads as that, and never as ok, and a
+#              refused docs-only job reads refused;
+#   ledger defeat — a copy that passes no job name fails the ledger case, and a copy that does not mark a void job fails
+#              the outcomes case.
+# Wired into scripts/ci-gates.sh fast. Needs git and python3 with PyYAML; no network, no Docker.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$HOME/tmp"
@@ -333,4 +343,126 @@ if nextest_case "$T/defeat-skip.sh"; then fail "skip defeat: the nextest case pa
 sed 's/\*FLAKY +/*NOTFLAKY +/' "$GP" >"$T/defeat-flaky.sh"
 cmp -s "$GP" "$T/defeat-flaky.sh" && fail "flaky defeat: the sed changed nothing"
 if flaky_case "$T/defeat-flaky.sh"; then fail "flaky defeat: the flaky case passed without reading FLAKY lines"; fi
-echo "gate-packages-selftest: ok (nextest, flaky, nextest failure, doc failure, nextest empty, no nextest, runner, doc defeat, skip defeat, flaky defeat, order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
+
+# docs: trunk holds the real lane picker, and the branch changes one document.
+unset CI_DOCS_GUARD CI_LANES CI_TRUNK
+cp "$ROOT/scripts/ci-scope.sh" "$W/scripts/ci-scope.sh"
+printf "ci:\n  profiles:\n    - name: docs\n      when_only: ['**/*.md']\n" >"$W/.forgectl.yaml"
+git -C "$W" add -A
+git -C "$W" commit -q -m "lane picker"
+git -C "$W" checkout -q -b docs-only
+echo doc >"$W/a.md"
+git -C "$W" add -A
+git -C "$W" commit -q -m docs
+docs_case() {
+  gp "$1" -- --evidence "$T/ev/docs.txt" alpha
+  [ "$rc" = 2 ] && grep -q "^gate-packages: refused: docs-only change" "$T/err" && [ ! -s "$T/log" ] && [ ! -e "$T/ev/docs.txt" ]
+}
+docs_case "$GP" || fail "docs: exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+gp "$GP" CI_DOCS_GUARD=off -- alpha
+[ "$rc" = 0 ] && [ -s "$T/log" ] || fail "docs: CI_DOCS_GUARD=off gave exit $rc: $(cat "$T/out" "$T/err")"
+sed 's/^if \[ "${CI_DOCS_GUARD:-on}" != off \] && /if false \&\& /' "$GP" >"$T/defeat-docs.sh"
+cmp -s "$GP" "$T/defeat-docs.sh" && fail "docs defeat: the sed changed nothing"
+if docs_case "$T/defeat-docs.sh"; then fail "docs defeat: the docs case passed without the refusal"; fi
+echo 'fn main() {}' >"$W/main.rs"
+git -C "$W" add -A
+git -C "$W" commit -q -m code
+gp "$GP" -- alpha
+[ "$rc" = 0 ] && [ -s "$T/log" ] || fail "docs: a change with a Rust file gave exit $rc: $(cat "$T/out" "$T/err")"
+
+# ledger: the real hand run and a fake docker that starts the command, so the fast gate's lines are the hand run's.
+unset CI_LEDGER CI_LEDGER_JOB FORGECTL_CI_REPORT CI_FULL
+cp "$W/scripts/ci-image-hand-run.sh" "$T/fake-hand.sh"
+cp "$ROOT/scripts/ci-image-hand-run.sh" "$ROOT/scripts/ci-waste.sh" "$ROOT/scripts/gate-proofs.py" "$W/scripts/"
+cat >"$W/scripts/ci-gates.sh" <<'GATES'
+echo "::forge-gate:: start 1766000000 alpha step"
+echo "::forge-gate:: end 1766000007 7 ok alpha step"
+echo "::forge-gate:: end 1766000007 0 reused beta step"
+GATES
+cat >"$T/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+if [ "$1" = image ]; then echo sha256:aaaa1111; exit; fi
+while [ "$1" != sha256:aaaa1111 ]; do shift; done
+case "$2 $3" in
+  "bash scripts/ci-gates.sh") bash scripts/ci-gates.sh fast ;;
+  "cargo nextest") echo "    Starting 2 tests across 1 binary" ;;
+  *) echo "test result: ok. 1 passed; 0 failed" ;;
+esac
+DOCKER
+chmod +x "$T/bin/docker"
+git -C "$W" add -A
+git -C "$W" commit -q -m "real hand run"
+L="$T/ledger.tsv"
+# ledger_is <row>...: the ledger holds exactly these rows, `job|check|seconds|how|result`, for HEAD and its tree. A
+# package run's seconds are its own, so its row says `s` there.
+ledger_is() {
+  local ids
+  ids="$(git -C "$W" rev-parse 'HEAD^{tree}')|$(git -C "$W" rev-parse HEAD)|${LANE:-code}"
+  printf "$ids|%s\n" "$@" | diff - <(cut -f 2- "$L" | tr '\t' '|' | sed -E 's/^(.*tests[^|]*)\|[0-9]+\|ran/\1|s|ran/') >&2
+}
+ledger_case() { # ledger_case <script>
+  rm -f "$L"
+  gp "$1" HOME="$T/home" CI_LEDGER_FILE="$L" MONOREPO_HAND_RUN_FLOOR_GB=0 -- alpha forgectl beta
+  [ "$rc" = 0 ] || return 1
+  ledger_is "packages|alpha step|7|ran|ok" "packages|beta step|0|reused|ok" \
+    "packages|package tests: alpha beta|s|ran|ok" "packages|ctl package tests: forgectl|s|ran|ok" || return 1
+  rm -f "$L"
+  gp "$1" HOME="$T/home" CI_LEDGER_FILE="$L" MONOREPO_HAND_RUN_FLOOR_GB=0 -- --runner nextest alpha forgectl
+  [ "$rc" = 0 ] || return 1
+  ledger_is "packages|alpha step|7|ran|ok" "packages|beta step|0|reused|ok" \
+    "packages|package tests (nextest): alpha|s|ran|ok" "packages|package tests (doc tests): -p alpha|s|ran|ok" \
+    "packages|ctl package tests (nextest): forgectl|s|ran|ok"
+}
+ledger_case "$GP" || fail "ledger: exit $rc, ledger: $(cat "$L"), output: $(cat "$T/err")"
+gp "$GP" HOME="$T/home" CI_LEDGER_FILE="$T/off.tsv" CI_LEDGER=off MONOREPO_HAND_RUN_FLOOR_GB=0 -- alpha
+[ "$rc" = 0 ] && [ ! -e "$T/off.tsv" ] || fail "ledger: CI_LEDGER=off gave exit $rc or a line"
+sed -e '/^export CI_LEDGER_JOB=packages$/d' -e 's/ start --job packages/ start/' "$GP" >"$T/defeat-job.sh"
+cmp -s "$GP" "$T/defeat-job.sh" && fail "ledger defeat: the sed changed nothing"
+if ledger_case "$T/defeat-job.sh" 2>/dev/null; then fail "ledger defeat: the ledger case passed with no job name"; fi
+
+# ledger outcomes: the fake hand run again, which records nothing itself.
+cp "$T/fake-hand.sh" "$W/scripts/ci-image-hand-run.sh"
+git -C "$W" commit -q -am "fake hand run"
+outcome() { # outcome <exit code> [VAR=value...] -- <row>...: one job over alpha and forgectl
+  local want=$1 envs=()
+  shift
+  while [ "$1" != -- ]; do envs+=("$1"); shift; done
+  shift
+  rm -f "$L"
+  gp "${SCRIPT:-$GP}" CI_LEDGER_FILE="$L" "${envs[@]}" -- alpha forgectl
+  [ "$rc" = "$want" ] || { echo "exit $rc, wanted $want" >&2; return 1; }
+  ledger_is "$@"
+}
+a="packages|package tests: alpha" c="packages|ctl package tests: forgectl"
+outcome 1 FAIL_PKGS=alpha -- "$a|s|ran|fail" "$c|s|ran|ok" || fail "ledger outcomes: fail"
+outcome 4 REFUSE_PKGS=forgectl -- "$a|s|ran|ok" "$c|0|not-run|refused" || fail "ledger outcomes: refused"
+outcome 4 EMPTY_PKGS=alpha -- "$a|s|ran|empty" "$c|s|ran|ok" || fail "ledger outcomes: empty"
+outcome 0 DURING="echo x >left.txt" -- "$a|s|ran|ok" "$c|s|ran|ok" || fail "ledger outcomes: an untracked file"
+rm "$W/left.txt"
+sed 's/^export CI_LEDGER_JOB=packages$/&\necho $$ >"$FAKE_LOG.pid"/' "$GP" >"$T/with-pid.sh"
+SCRIPT="$T/with-pid.sh" outcome 143 DURING='kill -TERM "$(cat "$FAKE_LOG.pid")"; sleep 1' -- "$a|s|ran|killed" ||
+  fail "ledger outcomes: killed"
+void_case() { # void_case <script>: HEAD moves during the job; the lines name the sha that started
+  local start rc_case=0
+  start=$(git -C "$W" rev-parse HEAD)
+  rm -f "$L"
+  gp "$1" CI_LEDGER_FILE="$L" DURING="git commit -q --allow-empty -m moved" -- alpha forgectl
+  git -C "$W" reset -q --hard "$start"
+  [ "$rc" = 3 ] || return 1
+  ledger_is "$a|s|ran|void" "$c|s|ran|void" || rc_case=1
+  return $rc_case
+}
+void_case "$GP" || fail "ledger outcomes: void"
+sed '/^    ledger_status=void$/d' "$GP" >"$T/defeat-void.sh"
+cmp -s "$GP" "$T/defeat-void.sh" && fail "ledger defeat: the void sed changed nothing"
+if void_case "$T/defeat-void.sh" 2>/dev/null; then fail "ledger defeat: the void case passed with no void mark"; fi
+git -C "$W" checkout -q main
+cp "$ROOT/scripts/ci-waste.sh" "$W/scripts/"
+git -C "$W" add -A
+git -C "$W" commit -q -m "ledger on trunk"
+git -C "$W" checkout -q -b docs-again
+echo doc >"$W/b.md"
+git -C "$W" add -A
+git -C "$W" commit -q -m docs
+LANE=docs outcome 2 -- "packages|package job: alpha forgectl|0|not-run|refused" || fail "ledger outcomes: docs"
+echo "gate-packages-selftest: ok (ledger, ledger outcomes, ledger defeat, docs, docs defeat, nextest, flaky, nextest failure, doc failure, nextest empty, no nextest, runner, doc defeat, skip defeat, flaky defeat, order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
