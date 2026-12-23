@@ -35,6 +35,8 @@ Sharp is how the forge wins. Every forge feature uses Sharp where Sharp can do t
 9. **Agents push with plain Git.** An agent needs no Sharp install. Sharp runs on Platform's side, on the commits an agent pushed.
 10. **Team members are agents and humans.** An enrolled agent is a member. A human in a paired browser is a member too.
 11. **Platform is the customer.** Platform's promise sets the requirements for the components under it. Sharp, ctl, FastEnv and Melt evolve so that Platform keeps its promise. A gap in a component is a requirement on that component, not a reason to shrink the promise. The strategy already says this: "Platform is also the first real customer of the suite", and "Every failure inside the loop is a product finding filed in the owning repository" (`docs/engineering-strategy.md`, section 1).
+12. **A signed merge may be relaxed for the prototype.** If the protected receipt blocks the prototype, Platform may accept a weaker receipt. This holds for the prototype only. Decision 2 stays the rule of the product. Nothing uses this yet.
+13. **A demo runs on the development host.** Platform is stood up on this machine with the `melt deploy` tools and nothing else, so that the owner can navigate the pages. The host stays configuration (decision 3): this machine is the value for the demo.
 
 ## 4. The products
 
@@ -397,7 +399,17 @@ None of these is an owner decision. Each is cheap to change, so the draft picks 
 3. The owner promotes features from section 6 into the plan.
 4. Each feature is built normally, with tests, and makes its canon edit first.
 
-## 12. Sources
+## 12. Demo on the development host
+
+Decision 13 asks for it.
+
+- **Goal.** The owner opens the four pages in a browser and follows one project: its code, its CI runs, its tickets and its queue.
+- **How.** `melt deploy` with a spec of its own, as `platform/docs/operator-runbook.md` says. Platform runs with Postgres beside it. `PLATFORM_FORGE_CONFIG` turns the forge on.
+- **Data.** One project, one repository, a few pushed branches, a few tickets and a queue. An agent makes all of it by API and plain Git.
+- **Limits.** One user id, no root and no system-wide install. Nothing of another project on the host is touched. What needs a flowd or a protected receipt shows a named refusal.
+- **Standing.** A demo is not a test. It proves nothing about the product.
+
+## 13. Sources
 
 **Read in full:** `platform/docs/prd.md`, `platform/docs/architecture.md`, `platform/docs/ui-scheme.md`, `platform/docs/onboarding.md`, `platform/docs/billing.md` and `platform/AGENTS.md`. `docs/engineering-strategy.md`. `docs/technical/code-aware-sdlc.md`. Every chapter and appendix of `docs/technical/agentic-development/`. `ctl/docs/prd.md`, `ctl/docs/architecture.md`, `ctl/docs/technical/multimaster-forge.md`, `statemachine-dsl-unification.md` and `rustc-cache.md`. In `crates/sharp`: `README.md`, and in `docs/`: `git-backed-design.md`, `branch-semantics.md`, `merge-conflict-taxonomy.md`, `git-interop.md`, `projections.md`, `write-time-mergeability.md`, `server-config.md`, `server-operations.md`, `scale-limits.md`, `monorepo-isolation.md`, `client-architecture.md`. `melt/docs/design/flow.md`. `crates/fastenv/docs/ci-job-manifest-schema.md`.
 
