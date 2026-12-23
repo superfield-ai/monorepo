@@ -175,7 +175,7 @@ impl TestSeal {
                 socket.as_os_str(),
             ],
             &log,
-            libc::SIGKILL,
+            Some(libc::SIGKILL),
         )
         .expect("start ccsd-seal-service");
         let text = match wait_line(

@@ -16,7 +16,7 @@
 //! Canonical doc: "The `melt cred` command" and "Project settings for `melt cred`" in `melt/docs/design/deploy.md`.
 
 mod fill;
-mod settings;
+pub(crate) mod settings;
 
 use std::ffi::OsString;
 use std::io::Write;

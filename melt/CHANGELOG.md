@@ -22,6 +22,7 @@ To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add
 - Breaking: `melt-inference` no longer reads PDF files. `extract_pdf_text`, `PdfError`, `PdfLimits` and the `pdf` module are removed, and `lopdf` leaves the lockfile (`melt-inference-delete-pdf-text`). `check_quotes` takes plain text: a consumer that grounds quotes against a PDF extracts the text itself. Base64 PDF document blocks sent to a model are unchanged.
 - `melt dev` needs no CCSD program on `PATH`. It starts each CCSD role as the running `melt` program, `melt cred --no-settings ROLE`. The refusal `ccsd: <program> is not on PATH` is gone.
 - `melt deploy` starts the broker of a `pg_rotation` or `telemetry_readers` entry with no `broker_bin` as `melt cred --no-settings pg-broker`. It no longer looks for `ccsd-pg-broker` beside `melt` or on `PATH`. An entry that names `broker_bin` is unchanged.
+- `melt init-host --cred-only` starts the CCSD roles listed under `start` in `deploy/cred.yaml` and keeps them running. `--cred-status` and `--cred-stop` go with it. `--ccsd-socket` is optional for `melt init-host` when the file holds `socket`.
 
 ## melt/v0.5.0
 

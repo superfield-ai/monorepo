@@ -38,6 +38,20 @@ pub struct Settings {
     pub seal_uid: Option<u32>,
     pub seal_key: Option<String>,
     pub seal_dir: Option<String>,
+    /// Where Melt keeps the records of the roles it starts. `melt cred` does not use it, nor `start`.
+    pub state: Option<String>,
+    /// The roles this host runs, in start order (`crate::init_host::cred_stage`).
+    pub start: Vec<Start>,
+}
+
+/// One role `melt init-host` starts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Start {
+    pub role: String,
+    /// What follows the role on its command line, unchanged.
+    pub args: Vec<String>,
+    /// The text in the role's output that says it is ready.
+    pub ready: Option<String>,
 }
 
 /// The settings in `path`, or `None` when no file is there.
@@ -97,6 +111,7 @@ fn parse(name: &str, text: &str) -> Result<Settings, String> {
         store: absolute(&mut top, "store")?,
         store_id: hex(&mut top, "store_id")?,
         profile: top.string("profile")?,
+        state: absolute(&mut top, "state")?,
         ..Settings::default()
     };
     if let Some(p) = &s.profile {
@@ -126,6 +141,28 @@ fn parse(name: &str, text: &str) -> Result<Settings, String> {
         s.seal_key = hex(&mut seal, "key")?;
         s.seal_dir = absolute(&mut seal, "dir")?;
         seal.done()?;
+    }
+    for v in list(&mut top, "start")? {
+        let mut entry = Fields::new(&format!("{name}: start"), v)?;
+        let role = entry.required("role")?;
+        if !super::ROLES.iter().any(|r| r.name == role) {
+            return Err(format!("{name}: start: {role:?} is no role of melt cred"));
+        }
+        // The records of a role are files named after it.
+        if s.start.iter().any(|e| e.role == role) {
+            return Err(format!("{name}: start: role {role} is listed twice"));
+        }
+        let args = list(&mut entry, "args")?
+            .iter()
+            .map(|v| {
+                v.as_str().map(String::from).ok_or_else(|| {
+                    format!("{name}: start: args of {role} must be text, and one is {v}: put it in quotes")
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let ready = entry.string("ready")?;
+        entry.done()?;
+        s.start.push(Start { role, args, ready });
     }
     top.done()?;
     Ok(s)
@@ -191,6 +228,10 @@ users:
   pg_brokers:
     - {uid: 4, provider: melt-pg}
 seal: {socket: /r/seal.sock, uid: 5, key: ab, dir: /k}
+state: /st
+start:
+  - role: seal-service
+  - {role: core, args: [--responder, \"3\"], ready: up}
 ";
         let want = Settings {
             socket: Some("/r/core.sock".into()),
@@ -206,6 +247,18 @@ seal: {socket: /r/seal.sock, uid: 5, key: ab, dir: /k}
             seal_uid: Some(5),
             seal_key: Some("ab".into()),
             seal_dir: Some("/k".into()),
+            state: Some("/st".into()),
+            start: vec![
+                Start {
+                    role: "seal-service".into(),
+                    ..Start::default()
+                },
+                Start {
+                    role: "core".into(),
+                    args: vec!["--responder".into(), "3".into()],
+                    ready: Some("up".into()),
+                },
+            ],
         };
         assert_eq!(parse("F", text), Ok(want));
         assert_eq!(parse("F", "{}"), Ok(Settings::default()));
@@ -238,6 +291,22 @@ seal: {socket: /r/seal.sock, uid: 5, key: ab, dir: /k}
             (
                 "store_id: 11223344556677889900112233445566",
                 "F: store_id must be text: put the hex digits in quotes",
+            ),
+            ("state: st", "F: state must be an absolute path"),
+            ("start: core", "F: start must be a list"),
+            ("start: [{args: [a]}]", "F: start: role is required"),
+            ("start: [{role: ccsd}]", "F: start: \"ccsd\" is no role"),
+            (
+                "start: [{role: core}, {role: core}]",
+                "F: start: role core is listed twice",
+            ),
+            (
+                "start: [{role: core, args: [--admin, 7]}]",
+                "F: start: args of core must be text",
+            ),
+            (
+                "start: [{role: core, user: 7}]",
+                "F: start: unknown field user",
             ),
             ("socket: [", "F: "),
             ("- socket", "F must be a mapping"),
