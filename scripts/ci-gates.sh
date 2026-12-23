@@ -103,8 +103,8 @@
 # call fails the mode. These steps of `fast` are dropped: "dependency audit",
 # "package selection", "rustfmt", "clippy", "test build edges", "fastenv release
 # build", "fastenv manifest gate", "fastenv host grant selftest" and "melt
-# check". So are two checks inside kept steps: the selftest of
-# ci/write-test-report.py and ci/tmpdir-discovery-selftest.sh. The statements
+# check". So are three checks inside kept steps: ci/check-wham-excluded.sh, the
+# selftest of ci/write-test-report.py and ci/tmpdir-discovery-selftest.sh. The statements
 # Rust tests read from documents are checked by scripts/check-doc-facts.sh,
 # which every mode runs. The report counts the checks. CI_DOCS_READER_TESTS=on
 # is the rollback switch: the docs mode then runs as it did before, with the
@@ -427,8 +427,10 @@ if step "bun lockfile version" check; then
   check bash ci/check-bun-lockfile-version.sh
   check bash ci/check-studio-ts-excluded.sh --selftest
   check bash ci/check-studio-ts-excluded.sh
-  check bash ci/check-wham-excluded.sh --selftest
-  check bash ci/check-wham-excluded.sh
+  if [ "$no_cargo" = 0 ]; then
+    check bash ci/check-wham-excluded.sh --selftest
+    check bash ci/check-wham-excluded.sh
+  fi
 fi
 
 if [ "$no_cargo" = 0 ] && step "dependency audit" check; then

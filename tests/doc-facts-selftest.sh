@@ -251,6 +251,7 @@ if [ "${1:-}" = --real ]; then
   R="$T/real"
   g config user.name t
   g config user.email t@example.invalid
+  g config gc.auto 0
   g checkout -q -B main
   g checkout -q -b change
   sed -i '1s/$/ /; 1s/ $//' "$R/README.md"
