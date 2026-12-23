@@ -99,13 +99,14 @@ fn a_path_names_a_marked_root_or_a_run_root_that_is_gone() {
 }
 
 #[test]
-fn the_socket_table_gives_each_bound_path() {
+fn the_socket_table_gives_the_inode_and_the_path_of_each_bound_socket() {
     let table = b"Num       RefCount Protocol Flags    Type St Inode Path\n\
         0000000000000000: 00000002 00000000 00010000 0001 01  1234 /run/a.sock\n\
         0000000000000000: 00000003 00000000 00000000 0001 03 99999999\n\
         0000000000000000: 00000002 00000000 00010000 0001 01     7 /dir with space/b.sock\n\
         0000000000000000: 00000002 00000000 00000000 0002 01 12 @abstract\n";
-    let paths: Vec<&[u8]> = socket_paths(table).collect();
+    let (inodes, paths): (Vec<u64>, Vec<&[u8]>) = bound_sockets(table).unzip();
+    assert_eq!(inodes, [1234, 7, 12]);
     assert_eq!(
         paths,
         [

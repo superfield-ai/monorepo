@@ -6978,8 +6978,11 @@ pub(crate) mod tests {
     /// When set, the milliseconds the child idles before it starts, as a loaded host makes its start slow.
     const SCHEDULER_CHILD_DELAY_MS: &str = "MELT_SCHEDULER_CHILD_DELAY_MS";
     /// How long a test waits for an event it means, such as the first replicas running. It is a failure bound only: a
-    /// loaded host starts a process in seconds, and a test that waited for less than that tested the host.
-    const EVENT_BOUND: Duration = Duration::from_secs(60);
+    /// loaded host starts a process in seconds, and a test that waited for less than that tested the host. The slow part
+    /// is the disk. The scheduler syncs its state files one after the other, about 35 times until two replicas run and
+    /// about 28 times to replace one. On 23 December 2026 one sync took up to 1.2 seconds at a load near 20, so 60
+    /// seconds for the first and 20 for the second timed the disk.
+    const EVENT_BOUND: Duration = Duration::from_secs(180);
     /// The renewal interval the lapsed-token run gives the scheduler: the default of a scale block.
     const LAPSED_RENEW_MS: u64 = 5_000;
     /// The lifetime of each token a renewing run is given. The renewer asks for the next token when two thirds of it
@@ -6988,6 +6991,10 @@ pub(crate) mod tests {
     /// starved CPU a renewal the operator issued on time reached the token file 9.1 seconds later (feature
     /// `melt-tests-hold-under-host-load`). At 30 seconds the margin is 10.
     const RENEW_TTL_SECS: u64 = 30;
+    /// The lifetime of each token of the run that stores its tokens in CCSD. `run-enrolled` gives up on a store CCSD has
+    /// not answered in 10 seconds, though CCSD still finishes it, and asks again two thirds of a lifetime later. At 30
+    /// seconds that is the moment the stored token lapses, and the scheduler exits 1. At 45 it is 5 seconds before.
+    const CCSD_RENEW_TTL_SECS: u64 = 45;
     /// The lifetime of the one token a run without renewal is given. The replicas must start under it, after a start
     /// that the slow-start defeat run delays by 8 seconds. At 20 seconds a full melt-cli run pinned to 4 CPUs started
     /// no replica before it lapsed (feature `melt-tests-hold-under-host-load`).
@@ -7165,7 +7172,7 @@ pub(crate) mod tests {
         let mut argv = scheduler_argv(&r);
         // After `env`, so the child idles before it starts, as a loaded host makes it.
         argv.insert(1, format!("{SCHEDULER_CHILD_DELAY_MS}={start_delay_ms}"));
-        replaced_after_15s(&r, &dbl, renew, within, move |first_expiry| {
+        replaced_after_15s(&r, &dbl, renew, within, &|| true, move |first_expiry| {
             let announce = |t: &watcher_token::IssuedToken| {
                 first_expiry.store(t.expires_ms, Ordering::SeqCst);
             };
@@ -7179,15 +7186,7 @@ pub(crate) mod tests {
                     &to,
                     &argv,
                     announce,
-                    // Each renewal and its time go to the test's output, so a token that lapsed under load shows
-                    // whether its renewal failed or came late.
-                    &mut |r| {
-                        let at = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_millis();
-                        eprintln!("{at}: renewal {:?}", r.map(|t| t.expires_ms));
-                    },
+                    &mut print_renewal,
                 )
             } else {
                 watcher_token::run_enrolled(
@@ -7200,6 +7199,16 @@ pub(crate) mod tests {
                 )
             }
         })
+    }
+
+    /// Print each renewal and its time to the test's output, so a token that lapsed under load shows whether its
+    /// renewal failed or came late.
+    fn print_renewal(r: Result<&fastenv::watcher_token::IssuedToken, &str>) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        eprintln!("{at}: renewal {:?}", r.map(|t| t.expires_ms));
     }
 
     /// This test binary as the `melt deploy scheduler` process of `r`'s spec ([`child_scheduler`]).
@@ -7216,14 +7225,15 @@ pub(crate) mod tests {
 
     /// Run the scheduler `run` starts, crash one of its replicas 9 seconds after its first token expires, say whether a
     /// new replica started within `within` of that, and stop it. It exits 0 on request when `renew`, and 1 by itself
-    /// when not. `run` gets the cell that holds the expiry of the first token, in ms since the epoch, which it stores
-    /// when the token is issued. The clock is the token's own: a slow start moves nothing but the first wait, which is
-    /// for the replicas running and not for a number of seconds.
+    /// when not. Once a new replica started, the stop waits for `then` too. `run` gets the cell that holds the expiry of
+    /// the first token, in ms since the epoch, which it stores when the token is issued. The clock is the token's own: a
+    /// slow start moves nothing but the first wait, which is for the replicas running and not for a number of seconds.
     fn replaced_after_15s(
         r: &Returns,
         dbl: &Dbl,
         renew: bool,
         within: Duration,
+        then: &dyn Fn() -> bool,
         run: impl FnOnce(Arc<AtomicU64>) -> Result<i32, String> + Send + 'static,
     ) -> bool {
         use std::time::Instant;
@@ -7266,6 +7276,9 @@ pub(crate) mod tests {
                 .iter()
                 .any(|(_, inc)| before.iter().all(|(_, b)| b != inc))
         });
+        if replaced {
+            wait(EVENT_BOUND, then);
+        }
         // Stop the process before any assertion, so no failure leaves it running.
         let stop_file = crate::native_deploy::stop_request(&r.spec);
         std::fs::create_dir_all(stop_file.parent().unwrap()).unwrap();
@@ -7503,7 +7516,7 @@ pub(crate) mod tests {
     }
 
     /// ADVISORY (fixture): the real `ccsd` on a scratch store, the real operator socket and grant gate, `run-enrolled
-    /// --renew --ttl-secs 30` as a library call, and this binary as the scheduler process. The provider is the double.
+    /// --renew --ttl-secs 45` as a library call, and this binary as the scheduler process. The provider is the double.
     #[test]
     fn the_scheduler_takes_its_fastenv_token_from_ccsd_and_reads_no_token_file() {
         use fastenv::watcher_token::{self, TokenDestination};
@@ -7521,19 +7534,30 @@ pub(crate) mod tests {
             .chain(scheduler_argv(&r))
             .collect();
         let socket = ccsd.socket.clone();
-        let replaced = replaced_after_15s(&r, &dbl, true, Duration::from_secs(20), move |first| {
-            watcher_token::run_enrolled_renewing(
+        // The first token and two renewals are the three versions asserted below.
+        let renewals = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&renewals);
+        let twice = || renewals.load(Ordering::SeqCst) >= 2;
+        let printed = log.clone();
+        let replaced = replaced_after_15s(&r, &dbl, true, EVENT_BOUND, &twice, move |first| {
+            let code = watcher_token::run_enrolled_renewing(
                 &operator,
                 "scheduler",
-                Some(RENEW_TTL_SECS),
+                Some(CCSD_RENEW_TTL_SECS),
                 &TokenDestination::Ccsd {
                     socket: &socket,
                     path: TOKEN_PATH,
                 },
                 &argv,
                 |t| first.store(t.expires_ms, Ordering::SeqCst),
-                &mut |_| {},
-            )
+                &mut |r| {
+                    counted.fetch_add(u64::from(r.is_ok()), Ordering::SeqCst);
+                    print_renewal(r);
+                },
+            );
+            // Printed here, so a failed assertion on the exit code still shows why the scheduler ended.
+            eprintln!("{}", std::fs::read_to_string(&printed).unwrap_or_default());
+            code
         });
         let output = std::fs::read_to_string(&log).unwrap();
         assert!(
@@ -7544,7 +7568,7 @@ pub(crate) mod tests {
         // The repeated token question released nothing: a release follows a refusal of the token held.
         let (stores, releases) = secret_audit(&ccsd);
         println!("ccsd journal: {stores} SecretStore, {releases} SecretRelease records");
-        assert!(stores >= 3, "{stores} versions stored in 15 s: {output}");
+        assert!(stores >= 3, "{stores} versions stored: {output}");
         assert!(releases >= 2, "{releases} releases: {output}");
         assert!(
             releases <= stores + 2,
@@ -7611,12 +7635,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_scheduler_outlives_its_first_token() {
-        assert!(replica_started_after_15s(
-            "outlive",
-            true,
-            Duration::from_secs(20),
-            0
-        ));
+        assert!(replica_started_after_15s("outlive", true, EVENT_BOUND, 0));
     }
 
     #[test]
@@ -7638,7 +7657,7 @@ pub(crate) mod tests {
         assert!(replica_started_after_15s(
             "outlive-slow",
             true,
-            Duration::from_secs(20),
+            EVENT_BOUND,
             (RENEW_TTL_SECS + 2) * 1000
         ));
     }
