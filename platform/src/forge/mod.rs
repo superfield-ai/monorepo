@@ -57,6 +57,7 @@ pub mod flow;
 pub mod members;
 pub mod pages;
 pub mod plan_client;
+pub mod project_plans;
 pub mod queue;
 pub mod tickets;
 pub mod trunk_build;

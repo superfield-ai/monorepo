@@ -36,6 +36,12 @@
 //!       "source_volume": { "bytes": 2147483648, "inodes": 200000 }
 //!     }
 //!   },
+//!   "project_plans": {
+//!     "program": "/usr/bin/forgectl-hosted-plan",
+//!     "forgectl": "/usr/bin/forgectl",
+//!     "root": "/data/forge-plans",
+//!     "ports": { "first": 27100, "count": 32 }
+//!   },
 //!   "projects": [
 //!     {
 //!       "project": "3f0c2b1e-8a43-4f6e-9f57-0c6b7f1f2a10",
@@ -77,6 +83,12 @@
 //! still be trusted, and the signature, the age, the project, the commit, the workflow and the policy are still
 //! checked. A green or a landing made that way is recorded and shown as unprotected. Without the field it is refused.
 //!
+//! `project_plans` is optional (forge prototype plan, owner decision 15). With it a project that `projects` does not
+//! name gets a plan service of its own on its first forge call: this worker makes its checkout and its plan store under
+//! `root`, and starts one `forgectl-hosted-plan` for it on a port of `ports` (`project_plans.rs`). Such a project has
+//! its tickets and its queue. It has no flowd, so it registers no workflow, runs no queue of its own and lands nothing.
+//! Without the field a project the file does not name is refused, as before.
+//!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
 //!
@@ -104,6 +116,9 @@ use uuid::Uuid;
 use super::build_store::StoreSettings;
 use super::members::{BrowserRole, ReaderGrant};
 use super::plan_client::HostedPlanClient;
+use super::project_plans::{PlanPrograms, ProjectPlans};
+use super::ReposRoot;
+use std::sync::Arc;
 use super::trunk_build::{StepReadSettings, TrunkJobs};
 use super::workflows::WorkflowDigest;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
@@ -149,6 +164,26 @@ struct File {
     projects: Vec<FileProject>,
     #[serde(default)]
     build_store: Option<FileBuildStore>,
+    /// A plan service for every project the file does not name. Off without it.
+    #[serde(default)]
+    project_plans: Option<FileProjectPlans>,
+}
+
+/// `project_plans`: the programs, the folder and the ports of the plan services this worker starts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileProjectPlans {
+    program: PathBuf,
+    forgectl: PathBuf,
+    root: PathBuf,
+    ports: FilePorts,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePorts {
+    first: u16,
+    count: u16,
 }
 
 /// The stores of compiled crates on this host (`build_store.rs`).
@@ -349,7 +384,7 @@ struct FileProject {
 #[derive(Debug)]
 struct ProjectConfig {
     repository: String,
-    plan: Option<HostedPlanClient>,
+    plan: Option<Arc<HostedPlanClient>>,
     landing_workflow: Option<WorkflowDigest>,
     runs_queue: bool,
     parks_failed_runs: bool,
@@ -367,6 +402,8 @@ pub struct ForgeConfig {
     symbol_selection: bool,
     projects: BTreeMap<Uuid, ProjectConfig>,
     build_store: Option<StoreSettings>,
+    /// The plan services of the projects the file does not name (owner decision 15). `None` is off.
+    project_plans: Option<ProjectPlans>,
 }
 
 impl ForgeConfig {
@@ -423,7 +460,7 @@ impl ForgeConfig {
                     if let Some(other) = services.insert(base.clone(), id) {
                         return Err(format!("projects {other} and {id} name one plan service"));
                     }
-                    Some(
+                    Some(Arc::new(
                         HostedPlanClient::new(
                             base,
                             Duration::from_secs(secs),
@@ -431,7 +468,7 @@ impl ForgeConfig {
                         )
                         .map_err(|e| format!("project {id}: {e}"))?
                         .naming_attempts(entry.one_run),
-                    )
+                    ))
                 }
             };
             let address = |a: &String| {
@@ -502,10 +539,26 @@ impl ForgeConfig {
                     .to_string(),
             );
         }
+        let project_plans = match file.project_plans {
+            None => None,
+            Some(p) => {
+                let settings = PlanPrograms {
+                    program: p.program,
+                    forgectl: p.forgectl,
+                    root: p.root,
+                    first_port: p.ports.first,
+                    ports: p.ports.count,
+                    timeout: Duration::from_secs(secs),
+                };
+                settings.check()?;
+                Some(ProjectPlans::new(settings))
+            }
+        };
         Ok(ForgeConfig {
             symbol_selection: file.symbol_selection,
             projects,
             build_store,
+            project_plans,
         })
     }
 
@@ -562,43 +615,95 @@ impl ForgeConfig {
             .as_ref()
     }
 
+    /// Whether the file itself names this project.
+    pub fn names(&self, project: &ProjectRef) -> bool {
+        self.projects.contains_key(&project.project)
+    }
+
+    /// Whether a project the file does not name gets a plan service of its own (owner decision 15).
+    pub fn starts_project_plans(&self) -> bool {
+        self.project_plans.is_some()
+    }
+
+    /// Give a project the file does not name its own plan service, on the first call about it, and start the service
+    /// when it is not running. `repositories` are the project's repositories now, from the database. It does nothing for
+    /// a project the file names, and nothing when `project_plans` is off.
+    pub fn provision(
+        &self,
+        project: &ProjectRef,
+        repositories: &[String],
+        repos: &ReposRoot,
+    ) -> Result<(), ForgeError> {
+        match &self.project_plans {
+            Some(plans) if !self.names(project) => {
+                plans.ensure(project, repositories, repos).map(|_| ())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The plan service of a project. The caller has already found the project in its own tenant.
-    pub fn plan(&self, project: &ProjectRef) -> Result<&HostedPlanClient, ForgeError> {
-        self.projects
+    pub fn plan(&self, project: &ProjectRef) -> Result<Arc<HostedPlanClient>, ForgeError> {
+        if let Some(plan) = self
+            .projects
             .get(&project.project)
             .and_then(|p| p.plan.as_ref())
-            .ok_or_else(|| {
-                Unsupported::new(
-                    "forge_plan_service_not_configured",
-                    Component::Platform,
-                    "an operator who names the project's plan service",
-                )
-                .into()
-            })
+        {
+            return Ok(plan.clone());
+        }
+        match &self.project_plans {
+            Some(plans) if !self.names(project) => plans.started(project),
+            _ => Err(Unsupported::new(
+                "forge_plan_service_not_configured",
+                Component::Platform,
+                "the forge's file, which names this project and no plan service for it",
+            )
+            .into()),
+        }
     }
 
     /// The name of the repository a project's tickets are about.
-    pub fn repository(&self, project: &ProjectRef) -> Result<&str, ForgeError> {
-        self.projects
-            .get(&project.project)
-            .map(|p| p.repository.as_str())
-            .ok_or_else(|| {
-                Unsupported::new(
-                    "forge_project_not_configured",
-                    Component::Platform,
-                    "an operator who names the project's repository",
-                )
-                .into()
-            })
+    pub fn repository(&self, project: &ProjectRef) -> Result<String, ForgeError> {
+        if let Some(p) = self.projects.get(&project.project) {
+            return Ok(p.repository.clone());
+        }
+        match &self.project_plans {
+            Some(plans) => plans.repository(project).ok_or_else(|| ForgeError::Refused {
+                status: 409,
+                code: "forge_project_plan_not_started".to_string(),
+                detail: "the project's plan starts with the first read of its tickets".to_string(),
+                retryable: true,
+            }),
+            None => Err(Unsupported::new(
+                "forge_project_not_configured",
+                Component::Platform,
+                "project_plans in the forge's file, which is off on this host",
+            )
+            .into()),
+        }
+    }
+
+    /// Whether only the queue's landing moves the trunk of `name`, the repository of the project `project`. True for a
+    /// project the file names. A project with a plan service of its own lands nothing, so its trunk stays an agent's
+    /// to push (`project_plans.rs`).
+    pub fn guards_trunk(&self, project: &str, name: &str) -> bool {
+        Uuid::parse_str(project)
+            .ok()
+            .and_then(|id| self.projects.get(&id))
+            .is_some_and(|p| p.repository == name)
     }
 
     /// Whether the file names `name` as the repository of the project `project`, a UUID in text. The caller read both
     /// from the database, for one tenant.
     pub fn governs(&self, project: &str, name: &str) -> bool {
-        Uuid::parse_str(project)
-            .ok()
-            .and_then(|id| self.projects.get(&id))
-            .is_some_and(|p| p.repository == name)
+        let Ok(id) = Uuid::parse_str(project) else {
+            return false;
+        };
+        match (self.projects.get(&id), &self.project_plans) {
+            (Some(p), _) => p.repository == name,
+            (None, Some(plans)) => plans.governs(id, name),
+            (None, None) => false,
+        }
     }
 
     /// The workflow whose green lands a candidate of this project.
@@ -610,7 +715,7 @@ impl ForgeConfig {
                 Unsupported::new(
                     "forge_landing_workflow_not_configured",
                     Component::Platform,
-                    "an operator who names the workflow that trunk needs",
+                    "a flowd for this project: the forge's file names no workflow that its trunk needs",
                 )
                 .into()
             })

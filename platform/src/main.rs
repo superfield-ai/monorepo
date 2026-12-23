@@ -42,6 +42,9 @@ mod payment_adapter_stripe;
 mod payment_http;
 mod payments;
 mod pki;
+mod pre_alpha;
+mod next;
+mod guide;
 mod projects;
 mod quota;
 mod refs;
@@ -293,6 +296,16 @@ async fn run_worker() -> BoxResult<()> {
                             .map_err(|e| format!("audit key: {e:?}"))?,
                     ),
                 ));
+                // Pre-alpha only: an opening balance of fake credit for every organization, off unless set
+                // (`pre_alpha.rs`).
+                if let Some(amount) =
+                    pre_alpha::from_env().map_err(|e| format!("worker refuses to start: {e}"))?
+                {
+                    pre_alpha::spawn(
+                        melt_pg::Pool::new(registry::options_from_env().ok_or("MELT_DB_* changed")?, 1),
+                        amount,
+                    );
+                }
                 let sweep_every = sweep_interval()?;
                 let drainer = ledger.clone();
                 let sweep_audit = audit.clone();
@@ -436,6 +449,9 @@ async fn run_api() -> BoxResult<()> {
     let push_rate = quota::PushRate::from_env()?;
     // The forge is off unless its file is named. The file is checked whole here, so a bad one stops the API at startup.
     let forge = ForgeConfig::from_env()?.is_some();
+    next::set_forge(forge);
+    // A bad pre-alpha setting stops the API at startup, as it stops the worker.
+    pre_alpha::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
     // Bind before anything reads the address: with port 0 the kernel picks the port, and nobody else can
@@ -568,6 +584,8 @@ async fn run_api() -> BoxResult<()> {
     .into_iter()
     .chain(melt_pg::CONFIG_KEYS)
     .chain(quota::WORKER_ENV)
+    // The pre-alpha grant of fake credit, off unless set (`pre_alpha.rs`).
+    .chain(pre_alpha::WORKER_ENV.iter().copied())
     // The flowd receipt keys a green CI result must be signed by (`ci_runs.rs`).
     .chain(ci_runs::WORKER_ENV.iter().copied())
     // The forge's one setting. The worker reads the same file.

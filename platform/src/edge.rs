@@ -275,6 +275,8 @@ fn is_open(path: &str) -> bool {
             | "/v1/eula/terms"
             // The catalog authenticates each caller itself: a browser holds a cookie and no bearer (`api_catalog.rs`).
             | "/v1/catalog"
+            // The guide answers anyone, and reads a caller's own state only behind its session (`guide.rs`).
+            | "/v1/guide"
             | "/v1/catalog/check"
             | discovery::PATH
             | release::STABLE_PATH
@@ -444,6 +446,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (eu6, eu7, eu8, eu9) = (l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
+    let guide_api = lt.clone();
     let router = Router::new()
         .get("/", |_| async {
             html(StatusCode::OK, pairing::BOOTSTRAP_PAGE.to_string())
@@ -606,6 +609,9 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/v1/catalog", move |req| {
             crate::api_catalog::get(ct1.clone(), req)
+        })
+        .get(crate::guide::PATH, move |req| {
+            crate::guide::get(guide_api.clone(), req)
         })
         .post("/v1/catalog", move |req| {
             crate::api_catalog::owner(ct2.clone(), req)
@@ -811,6 +817,9 @@ fn html(status: StatusCode, body: String) -> Response {
 }
 
 fn json(status: StatusCode, value: &serde_json::Value) -> Response {
+    // A refusal says what the agent can do next (`next.rs`, owner decision 16). Only while the forge is on.
+    let advised = crate::next::advise(status.as_u16(), value);
+    let value = advised.as_ref().unwrap_or(value);
     let mut res = http::Response::new(full(value.to_string()));
     *res.status_mut() = status;
     let h = res.headers_mut();
@@ -2062,6 +2071,15 @@ async fn billing_page(api: Arc<Api>, req: Request) -> Response {
     };
     let currency = escape(page["currency"].as_str().unwrap_or(""));
     let owed = money(page["owed_minor"].as_u64().unwrap_or(0), &currency);
+    // Pre-alpha only (`pre_alpha.rs`): the balance, and the grant named as what it is.
+    let pre_alpha = match page["pre_alpha_grant"]["granted_minor"].as_u64() {
+        Some(granted) => format!(
+            "<p>Balance: <strong id=\"balance\">{}</strong></p>\n<p id=\"pre-alpha\">Pre-alpha grant: {} of fake credits are part of this balance. They are not money: never invoiced, never refundable, never paid out.</p>",
+            money(page["balance_minor"].as_i64().unwrap_or(0).max(0) as u64, &currency),
+            money(granted, &currency),
+        ),
+        None => String::new(),
+    };
     html(
         StatusCode::OK,
         format!(
@@ -2077,6 +2095,7 @@ async fn billing_page(api: Arc<Api>, req: Request) -> Response {
 <body>
 <h1>Pay as you go</h1>
 <p>Amount owed: <strong id="owed">{owed}</strong></p>
+{pre_alpha}
 <p>One payment covers what is owed plus any prepaid balance you add. There is no subscription.</p>
 <label>Add prepaid balance ({currency}) <input id="prepaid" type="number" min="0" step="0.01" value="0"></label>
 <button id="pay" type="button">Pay</button>

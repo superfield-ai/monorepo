@@ -1,0 +1,582 @@
+//! What an agent can do next, in every reply (forge prototype plan, owner decision 16).
+//!
+//! Owner, 23 December 2026: "the agent needs to know all next steps possible."
+//!
+//! - A forge reply that succeeded gains `next`: the operations that make sense now.
+//! - A refusal gains `meaning`, and `next`: what the agent can do itself to get past it, as exact calls. Only when it
+//!   can do nothing does `who_must_act` say who can, and how the agent asks.
+//! - Both gain `guide`, the path of the one document that holds all of it (`guide.rs`).
+//!
+//! **It cannot drift.** A step names an operation by its id. Its method, path, body and summary are read from the API
+//! catalog's table (`api_catalog::describe`), which is made from the forge's operation table and makes the routes. A
+//! step whose operation this server does not serve is left out, so a list never names a call that answers 404.
+//! The few steps that are no catalog operation (a Git push, the open registration routes, a page for the person) are
+//! the rows of [`MANUAL`].
+
+// Plan: forge prototype plan, owner decision 16
+// Intent: an agent never stops at a reply that does not say what to call next.
+// Approach: two tables in this file: what follows an operation, and what each refusal code means with its way out.
+//           `forge_worker.rs` adds the list to each of its answers, and the two functions that write a JSON refusal at
+//           the edge (`dave::respond`, `edge::json`) add it to every other refusal. `guide.rs` prints both tables.
+// Status: implemented, compile only, untested. Exercised by hand on the development host's demo.
+
+use serde_json::{json, Map, Value};
+
+use crate::api_catalog;
+
+/// The one document an agent can always ask for.
+pub const GUIDE_PATH: &str = "/v1/guide";
+
+/// One thing to do: an operation, and when to choose it.
+#[derive(Clone, Copy)]
+pub struct Hint {
+    pub op: &'static str,
+    pub when: &'static str,
+}
+
+const fn h(op: &'static str, when: &'static str) -> Hint {
+    Hint { op, when }
+}
+
+/// A step that is no catalog operation.
+pub struct Manual {
+    pub id: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    pub summary: &'static str,
+    /// Whether the forge must be on for it to exist.
+    pub forge: bool,
+}
+
+/// The steps the catalog does not list: the open routes, Git itself, and what only the person can do.
+pub const MANUAL: &[Manual] = &[
+    Manual {
+        id: "git.push",
+        method: "GIT",
+        path: "/git/{owner}/{name}.git",
+        summary: "Push with plain Git over HTTP: git -c \"http.extraHeader=Authorization: Bearer <token>\" push <origin>/git/<tenant_id>/<repository>.git <branch>. Clone and fetch take the same header.",
+        forge: false,
+    },
+    Manual {
+        id: "sessions.login",
+        method: "POST",
+        path: "/v1/sessions/challenges",
+        summary: "Get a new one-hour token with the agent key: POST /v1/sessions/challenges with {\"public_key\"}, sign the message, then POST /v1/sessions with {\"challenge_id\", \"public_key\", \"signature\"}. The registration guide's step 5 has the script.",
+        forge: false,
+    },
+    Manual {
+        id: "pairing.open",
+        method: "GET",
+        path: "/",
+        summary: "No call of yours: the person opens the origin's / in a browser, gets a pairing URL and hands it to you. Fetch it with Accept: application/json and follow registration.guide.",
+        forge: false,
+    },
+    Manual {
+        id: "pages.open",
+        method: "GET",
+        path: "/projects/{project_id}/code",
+        summary: "No call of yours: tell the person to open this page in the browser that showed the pairing URL. Its links lead to /ci, /tickets and /queue. The pages are read-only.",
+        forge: true,
+    },
+    Manual {
+        id: "wait.retry",
+        method: "SAME",
+        path: "the same path",
+        summary: "Send the same call again, with the same Idempotency-Key when it had one. Wait a few seconds first.",
+        forge: false,
+    },
+];
+
+/// What makes sense after `op` succeeded.
+pub fn follow(op: &str) -> &'static [Hint] {
+    match op {
+        "identity.me" => &[
+            Hint { op: "projects.list", when: "to see what the organization has" },
+            Hint { op: "projects.create", when: "when it has no project yet" },
+            Hint { op: "billing.ledger", when: "to read the balance" },
+        ],
+        "projects.create" => &[
+            Hint { op: "repos.create", when: "the project needs a repository" },
+            Hint { op: "projects.attach_repository", when: "when the repository exists already" },
+        ],
+        "repos.create" => &[
+            Hint { op: "projects.attach_repository", when: "attach it to a project, or tickets cannot name its branches" },
+            Hint { op: "git.push", when: "push the branch main first, then a branch per change" },
+        ],
+        "projects.attach_repository" => &[
+            Hint { op: "git.push", when: "push the branch main first, then a branch per change" },
+            Hint { op: "tickets.list", when: "once main is pushed: the first read starts the project's plan" },
+        ],
+        "projects.list" | "projects.get" => &[
+            Hint { op: "tickets.list", when: "the open tickets of a project" },
+            Hint { op: "code.branches", when: "the branches of a repository" },
+            Hint { op: "queue.read", when: "the merge queue of a project" },
+            Hint { op: "pages.open", when: "to show the person the project" },
+        ],
+        "code.branches" | "code.commits" => &[
+            Hint { op: "tickets.open", when: "open a ticket for a branch you pushed" },
+            Hint { op: "git.push", when: "push another branch" },
+        ],
+        "tickets.list" => &[
+            Hint { op: "tickets.open", when: "open a ticket for a branch you pushed" },
+            Hint { op: "tickets.read", when: "one ticket with its fields, criteria and revision" },
+            Hint { op: "queue.read", when: "which tickets wait to land" },
+            Hint { op: "pages.open", when: "to show the person the tickets" },
+        ],
+        "tickets.open" => &[
+            Hint { op: "tickets.read", when: "read the ticket and its revision" },
+            Hint { op: "tickets.overlaps", when: "which other open tickets write the same paths" },
+            Hint { op: "queue.enter", when: "when the branch is ready to land: head_oid is the branch's full commit id" },
+        ],
+        "tickets.read" => &[
+            Hint { op: "tickets.edit", when: "change its fields, at the revision you read" },
+            Hint { op: "tickets.complete_criterion", when: "tick a criterion with what proves it" },
+            Hint { op: "tickets.write_set", when: "the paths its branch changes" },
+            Hint { op: "queue.enter", when: "when the branch is ready to land" },
+            Hint { op: "tickets.request_withdrawal", when: "to ask the owner to drop it" },
+        ],
+        "tickets.edit"
+        | "tickets.complete_criterion"
+        | "tickets.reopen_criterion"
+        | "tickets.set_criterion_evidence"
+        | "tickets.request_withdrawal" => &[Hint { op: "tickets.read", when: "read the ticket again: its revision changed" }],
+        "tickets.close" => &[Hint { op: "tickets.list", when: "the tickets that are still open" }],
+        "tickets.write_set" | "tickets.overlaps" | "ci.memory" => &[
+            Hint { op: "queue.enter", when: "when the branch is ready to land" },
+            Hint { op: "tickets.read", when: "the ticket itself" },
+        ],
+        "queue.read" => &[
+            Hint { op: "queue.enter", when: "enter a ticket whose branch is ready" },
+            Hint { op: "queue.candidate", when: "the candidate and the runs of a ticket in the line" },
+            Hint { op: "queue.leave", when: "take a ticket out" },
+            Hint { op: "queue.questions", when: "tickets that left the line with a conflict to answer" },
+            Hint { op: "queue.landings", when: "what landed" },
+        ],
+        "queue.enter" => &[
+            Hint { op: "queue.read", when: "where the ticket stands in the line" },
+            Hint { op: "queue.candidate", when: "the candidate the queue composed for it, and its runs" },
+            Hint { op: "workflows.list", when: "the workflows that can test it" },
+        ],
+        "queue.candidate" => &[
+            Hint { op: "queue.land", when: "when one of its runs has lands true: send candidate_oid and that run's request_id" },
+            Hint { op: "ci.runs", when: "the project's runs, when no run is listed yet" },
+            Hint { op: "queue.leave", when: "to take the ticket out and push again" },
+        ],
+        "queue.land" | "queue.finish_landing" => &[
+            Hint { op: "queue.landings", when: "the landing, with its receipt's profile" },
+            Hint { op: "queue.read", when: "the ticket that is at the head now" },
+        ],
+        "queue.leave" => &[
+            Hint { op: "git.push", when: "push the fix to the ticket's branch" },
+            Hint { op: "queue.enter", when: "enter it again at the new head" },
+        ],
+        "queue.questions" | "queue.question" => &[
+            Hint { op: "git.push", when: "push a blob with the resolved text" },
+            Hint { op: "queue.answer", when: "answer with the term and that blob's id" },
+        ],
+        "queue.answer" | "queue.set_policy" | "queue.landings" => {
+            &[Hint { op: "queue.read", when: "the line as it is now" }]
+        }
+        "workflows.list" => &[
+            Hint { op: "workflows.register", when: "register a flow file as one version of a workflow" },
+            Hint { op: "workflows.read", when: "one version" },
+            Hint { op: "ci.submit", when: "run a version on a commit: workflow_version is its digest" },
+        ],
+        "workflows.register" | "workflows.read" => &[
+            Hint { op: "ci.submit", when: "run it on a commit: workflow_version is the digest" },
+            Hint { op: "workflows.list", when: "every registered version" },
+        ],
+        "ci.runs" => &[
+            Hint { op: "requests.get", when: "one run, by its request_id" },
+            Hint { op: "requests.logs", when: "its logs" },
+            Hint { op: "queue.candidate", when: "whether a run can land a ticket" },
+        ],
+        "cache.stats" => &[Hint { op: "cache.set_budget", when: "set the size of the build store" }],
+        "cache.set_budget" => &[Hint { op: "cache.stats", when: "what the store holds" }],
+        _ => &[],
+    }
+}
+
+/// What a refusal means and the way past it.
+pub struct Advice {
+    pub code: &'static str,
+    pub meaning: &'static str,
+    /// What the agent can do itself.
+    pub can_do: &'static [Hint],
+    /// Who must act when the agent can do nothing, and how the agent asks. `None` when `can_do` is the way.
+    pub who_must_act: Option<&'static str>,
+}
+
+const fn a(
+    code: &'static str,
+    meaning: &'static str,
+    can_do: &'static [Hint],
+    who_must_act: Option<&'static str>,
+) -> Advice {
+    Advice {
+        code,
+        meaning,
+        can_do,
+        who_must_act,
+    }
+}
+
+const PERSON: &str = "The person you work for. Tell them the code and the path of this call.";
+const HOST: &str = "Whoever runs this server. Your person reaches them where they got the origin's address. Nothing you call changes this.";
+
+/// Every refusal code an agent can meet at the edge or in the forge, with its way out. `guide.rs` prints it as the FAQ.
+pub const ADVICE: &[Advice] = &[
+    // ---- Credentials ----
+    a("unauthorized", "The call carried no credential this route takes, or the token is expired, revoked or forged.",
+      &[h("sessions.login", "you hold the agent key: get a new token"), h("pairing.open", "you never registered here")], None),
+    a("token_invalid_or_expired", "The bearer token is expired, revoked or not one of this server's. A token lasts one hour.",
+      &[h("sessions.login", "get a new token with the agent key")], None),
+    a("claimed_agent_required", "The token is no registered agent's session.",
+      &[h("sessions.login", "log in with the agent key"), h("pairing.open", "register first")], None),
+    a("forbidden", "The token lacks the scope this route needs, or the thing is another organization's.",
+      &[h("identity.me", "read your grants: a session holds agent:self, repo:create, git:read and git:write"), h("sessions.login", "a new session carries the grants you hold now")], None),
+    a("no_tenant_renew_session", "The token was made before the agent had its organization.",
+      &[h("sessions.login", "get a new token")], None),
+    a("not_found", "No such thing in your organization: a wrong id, another organization's id, or a path this server does not serve.",
+      &[h("projects.list", "the ids of your projects and repositories"), h("catalog.get", "every path you may call")], None),
+    // ---- Shapes ----
+    a("idempotency_key_required", "A command needs the header Idempotency-Key.",
+      &[h("wait.retry", "send it again with Idempotency-Key: <a new UUID>, and reuse that key only to repeat this very command")], None),
+    a("invalid_idempotency_key", "The Idempotency-Key is empty, too long or has characters outside letters, digits, - and _.",
+      &[h("wait.retry", "send it again with a UUID as the key")], None),
+    a("forge_invalid_idempotency_key", "The Idempotency-Key is empty, too long or has characters outside letters, digits, - and _.",
+      &[h("wait.retry", "send it again with a UUID as the key")], None),
+    a("idempotency_key_reused", "This Idempotency-Key already named a different command.",
+      &[h("wait.retry", "use a new key for a new command")], None),
+    a("body_must_be_json", "The body is not JSON, or it is too large.",
+      &[h("catalog.get", "the request schema of every operation")], None),
+    a("bad_request", "A field or a parameter has the wrong shape.",
+      &[h("catalog.get", "the request schema of every operation")], None),
+    a("invalid_body", "A field is missing, unknown or of the wrong type.",
+      &[h("catalog.get", "the request schema of every operation")], None),
+    a("unknown_field", "The body holds a field the route does not read.",
+      &[h("catalog.get", "the request schema of every operation")], None),
+    a("missing_field", "The body lacks a required field.",
+      &[h("catalog.get", "the request schema of every operation")], None),
+    a("invalid_project_name", "A name is 1 to 64 characters: letters, digits, '.', '_' and '-', and it starts with a letter or a digit.",
+      &[h("projects.create", "send it again with such a name")], None),
+    a("invalid_repository", "A repository name is 1 to 64 characters: letters, digits, '.', '_' and '-'. It starts with a letter or a digit and does not end in .git.",
+      &[h("repos.create", "send it again with such a name")], None),
+    a("project_id_required", "This read needs the query parameter project_id.",
+      &[h("projects.list", "the ids of your projects")], None),
+    a("invalid_limit", "limit is a whole number over 0.", &[h("wait.retry", "send it again without limit")], None),
+    a("invalid_cursor", "after is a cursor a list returned as next.", &[h("wait.retry", "send it again without after")], None),
+    a("forge_stale_cursor", "The list changed under the cursor.", &[h("wait.retry", "read the list again from its start, without after")], None),
+    // ---- Money ----
+    a("payment_required", "The organization's balance does not cover this request. The reply names the billing page.",
+      &[h("billing.ledger", "read the balance and what is owed")],
+      Some("The person pays on the billing page the reply names: only their browser can. Tell them its URL.")),
+    a("service_disabled", "The service is not enabled on the project.",
+      &[h("projects.enable_service", "enable audit, ci, task or app on the project")], None),
+    // ---- The plan of a project ----
+    a("forge_project_has_no_repository", "The project has no repository, and its tickets name branches of one.",
+      &[h("repos.create", "create a repository"), h("projects.attach_repository", "attach it to the project"), h("git.push", "push the branch main")], None),
+    a("forge_trunk_not_pushed", "The project's repository has no branch main yet. Tickets land on main, so the plan starts once it exists.",
+      &[h("git.push", "push the branch main"), h("wait.retry", "then send this call again")], None),
+    a("forge_project_plan_not_started", "The project's plan service starts with the first read of its tickets.",
+      &[h("tickets.list", "read the project's tickets once"), h("wait.retry", "then send this call again")], None),
+    a("forge_project_plan_starting", "The project's plan service is starting and was not ready in time.",
+      &[h("wait.retry", "send the call again in half a minute")], None),
+    a("forge_project_plan_failed", "The project's plan service could not be made or started. The server's log says why.",
+      &[h("wait.retry", "send the call again: a cut-off setup is made anew")], Some(HOST)),
+    a("forge_project_plan_ports_used_up", "This server holds as many projects with a plan as it was given ports.",
+      &[], Some(HOST)),
+    a("forge_plan_service_not_configured", "This server starts no plan service for new projects, and names none for this one.",
+      &[h("code.branches", "the code reads still work"), h("git.push", "Git still works")], Some(HOST)),
+    a("forge_project_not_configured", "This server starts no plan service for new projects, and names no repository for this one.",
+      &[h("code.branches", "the code reads still work")], Some(HOST)),
+    a("forge_ticket_repository_not_in_project", "The repository the project's plan began with is no longer attached to the project.",
+      &[h("projects.attach_repository", "attach that repository again")], None),
+    a("forge_plan_unreachable", "The project's plan service gave no answer.",
+      &[h("wait.retry", "send the call again")], None),
+    a("forge_plan_outcome_unknown", "The command may have taken effect: the reply was lost.",
+      &[h("wait.retry", "send it again with the same Idempotency-Key. A repeat changes nothing twice")], None),
+    a("forge_unavailable", "The forge has no database or no audit log right now.",
+      &[h("wait.retry", "send the call again")], None),
+    a("stale_revision", "The ticket changed since you read it.",
+      &[h("tickets.read", "read it again and send the command with the new revision")], None),
+    a("lost_write", "Another writer saved first.", &[h("wait.retry", "send the same call again")], None),
+    a("forge_ticket_fields_invalid", "The ticket's fields break the template: the detail names each field.",
+      &[h("tickets.open", "send it again with the fields the detail asks for")], None),
+    a("close_refused", "The ticket's branch is not on trunk, so it cannot be closed as merged.",
+      &[h("git.push", "bring the branch onto main first"), h("tickets.request_withdrawal", "or ask the owner to drop the ticket")], None),
+    a("close_needs_owner", "Closing this ticket is the owner's call.",
+      &[h("tickets.request_withdrawal", "ask the owner to drop it")], Some(PERSON)),
+    a("unknown_ticket", "The project has no such ticket.",
+      &[h("tickets.list", "the open tickets"), h("tickets.open", "open it")], None),
+    a("ticket_exists", "A ticket with this id exists already.",
+      &[h("tickets.read", "read it"), h("tickets.open", "or open yours under another id")], None),
+    a("ticket_merged", "The ticket's work is on main already.", &[h("tickets.list", "the tickets that are still open")], None),
+    a("plan_rule_refused", "The plan refused the command by one of its own rules. Its reason is in the server's log, not in the reply.",
+      &[h("tickets.read", "read the ticket's state and revision again")], None),
+    a("branch_unreadable", "The plan could not read the ticket's branch in the repository.",
+      &[h("code.branches", "whether the branch is pushed"), h("git.push", "push it")], None),
+    a("no_trunk", "The repository has no branch main.", &[h("git.push", "push the branch main")], None),
+    // ---- Code ----
+    a("forge_unknown_branch", "The repository has no such branch.",
+      &[h("code.branches", "the branches it has"), h("git.push", "push the branch")], None),
+    a("forge_no_default_branch", "The repository has no branch main.", &[h("git.push", "push the branch main")], None),
+    a("forge_invalid_branch", "The branch name is not one Git takes.", &[h("code.branches", "the branches the repository has")], None),
+    a("forge_branch_moved", "The branch's head is not the commit you named.",
+      &[h("code.branches", "read the head again"), h("queue.enter", "enter the ticket at that head")], None),
+    a("trunk_moves_only_by_queue_landing", "A push to main is refused in this project: only the queue's landing moves main.",
+      &[h("git.push", "push your change to another branch"), h("tickets.open", "open a ticket for it"), h("queue.enter", "enter the queue")], None),
+    // ---- The queue ----
+    a("forge_trunk_moved", "main moved since the candidate was composed.",
+      &[h("queue.candidate", "read the candidate again: the queue composes a new one"), h("wait.retry", "then land that one")], None),
+    a("trunks_differ", "main differs between the plan and the repository. A landing may be under way.",
+      &[h("queue.finish_landing", "finish a landing that was cut off"), h("wait.retry", "or send the call again in a moment")], None),
+    a("remote_unreadable", "The plan service could not read the repository just now.", &[h("wait.retry", "send the call again")], None),
+    a("forge_no_protected_green", "The run you named did not make this candidate green: it failed, it is of another commit or workflow, or its receipt is not one this project takes. The reply's reason says which.",
+      &[h("queue.candidate", "read the candidate's runs: only a run with lands true can land it"), h("ci.submit", "run the landing workflow on the candidate's commit"), h("queue.leave", "or leave the line, push a fix and enter again")], None),
+    a("forge_landing_refused", "The plan service refused the landing. The detail is its own reason.",
+      &[h("queue.candidate", "read the candidate and its runs again")], None),
+    a("admission_refused", "The plan service did not admit the candidate: flowd showed it no passing run of the landing workflow.",
+      &[h("queue.candidate", "read the candidate's runs"), h("ci.submit", "run the landing workflow on the candidate's commit")], None),
+    a("gate_refused", "flowd's policy refused the landing.", &[h("queue.candidate", "read the candidate again")], Some(HOST)),
+    a("forge_no_interrupted_landing", "No landing of this candidate was cut off, so there is nothing to finish.",
+      &[h("queue.candidate", "read the candidate"), h("queue.land", "land it")], None),
+    a("forge_landed_in_the_plan_only", "The plan's main took the candidate and the repository's did not.",
+      &[h("queue.finish_landing", "finish it: send candidate_oid"), h("wait.retry", "or repeat queue.land with the same Idempotency-Key")], None),
+    a("forge_candidate_not_on_superfield_remote", "The candidate's commit is not in the repository yet.",
+      &[h("wait.retry", "send the call again: the queue publishes it")], None),
+    a("forge_candidate_replaced", "The queue composed a newer candidate for this ticket.",
+      &[h("queue.candidate", "read the new candidate and land that one")], None),
+    a("forge_invalid_candidate", "candidate_oid is not the full id of the ticket's candidate.",
+      &[h("queue.candidate", "read candidate_oid there")], None),
+    a("forge_no_common_ancestor", "The branch shares no history with main.",
+      &[h("git.push", "push a branch that starts from main")], None),
+    a("forge_question_lacks_its_term", "The answer does not name the question's term.", &[h("queue.question", "read the term there")], None),
+    a("forge_landing_workflow_not_configured", "This project has no workflow whose green lands a candidate, so nothing lands through the queue here. In a project that started its own plan, main stays yours to push.",
+      &[h("git.push", "merge the branch yourself and push main"), h("tickets.close", "then close the ticket: its work is on main")], Some(HOST)),
+    a("not_in_queue", "The ticket is not in the line.", &[h("queue.read", "the line"), h("queue.enter", "enter it")], None),
+    a("no_candidate", "The queue holds no candidate for this ticket yet. It composes one for the head of the line, in a project whose queue runs.",
+      &[h("queue.read", "where the ticket stands"), h("wait.retry", "read the candidate again in a moment")], None),
+    a("candidate_not_ready", "The candidate is not composed yet.", &[h("wait.retry", "read it again in a moment")], None),
+    a("candidate_not_green", "flowd did not show the plan service a passing run of this candidate. The detail is its reason.",
+      &[h("queue.candidate", "read the candidate's runs"), h("ci.submit", "run the landing workflow on the candidate's commit")], None),
+    a("candidate_name_taken", "Another candidate holds this name.", &[h("queue.read", "the line as it is now")], None),
+    a("dependency_not_ahead", "The ticket depends on one that is not ahead of it in the line.", &[h("queue.read", "the line and what each ticket waits for")], None),
+    a("composition_failed", "The queue could not merge the ticket onto main.",
+      &[h("queue.questions", "the conflict to answer"), h("queue.leave", "or leave, rebase the branch on main, push and enter again")], None),
+    a("run_failed", "The run failed.", &[h("requests.logs", "its logs"), h("queue.leave", "leave the line, push a fix and enter again")], None),
+    // ---- Workflows and CI ----
+    a("forge_workflow_registration_unbuilt", "This project's plan service has no flowd behind it, so it registers and runs no workflow. The tickets and the queue's line work without one.",
+      &[h("tickets.list", "the tickets still work"), h("queue.read", "the line still works"), h("git.push", "main is yours to push in such a project")], Some(HOST)),
+    a("forge_plan_call_unsupported", "The project's plan service does not have this call. In a project that started its own plan that is every workflow call: it has no flowd.",
+      &[h("tickets.list", "the tickets still work"), h("queue.read", "the line still works")], Some(HOST)),
+    a("forge_repository_not_configured", "A run with workflow_version needs a repository whose project has a flowd. This one has none.",
+      &[h("tickets.list", "the tickets still work"), h("queue.read", "the line still works")], Some(HOST)),
+    a("forge_unknown_workflow", "No such workflow version is registered in the project.",
+      &[h("workflows.list", "the registered versions"), h("workflows.register", "register the flow file")], None),
+    a("forge_invalid_workflow", "The flow file was refused: the detail says why.",
+      &[h("workflows.register", "send a file with name, steps and an id and run per step")], None),
+    a("invalid_workflow_version", "workflow_version is not a digest: sha256: and 64 hex characters.",
+      &[h("workflows.list", "the digests of the registered versions")], None),
+    a("forge_workflow_policy_mismatch", "The workflow resolves under another policy than a CI run takes.", &[], Some(HOST)),
+    a("flowd_unreachable", "flowd gave the plan service no answer.", &[h("wait.retry", "send the call again")], None),
+    a("flowd_policy_denied", "flowd's policy does not let this project do that.", &[], Some(HOST)),
+    a("flowd_session_refused", "flowd refused the plan service's own session.", &[], Some(HOST)),
+    a("flowd_limit_reached", "flowd holds as many workflow versions as it takes for one project.", &[h("workflows.list", "use a version that is registered")], None),
+    a("evidence_unavailable", "flowd could not show the run's evidence just now.", &[h("wait.retry", "send the call again")], None),
+    // ---- The build store ----
+    a("forge_build_store_unbuilt", "This server holds no build store, so there is no compile cache to read or size.", &[], Some(HOST)),
+    a("forge_build_store_not_opened", "The organization's build store was not opened yet.", &[h("cache.set_budget", "set its size: that opens it")], None),
+    a("forge_build_store_busy", "The build store is busy.", &[h("wait.retry", "send the call again")], None),
+    a("forge_build_store_budget_invalid", "The size is outside what this server allows: the detail names the bounds.", &[h("cache.set_budget", "send a size inside them")], None),
+    a("forge_storage_not_priced", "No price is loaded for stored bytes, so the build store cannot be opened.", &[], Some(HOST)),
+    a("forge_repository_not_closed_to_sharp_refs", "The repository holds refs under refs/sharp that Platform did not write, so the queue will not merge in it.", &[], Some(HOST)),
+    // ---- Pieces that are not built ----
+    a("forge_ticket_templates_unbuilt", "Ticket templates are not built. Every ticket has the default fields.",
+      &[h("tickets.open", "open the ticket with the default fields: problem, criteria, test_plan, handoff, risk, touchpoints")], None),
+    a("forge_browser_is_read_only", "A browser reads and never commands.", &[h("sessions.login", "send the command as the agent")], None),
+    // ---- The server ----
+    a("worker_unavailable", "The server's worker gave no answer.", &[h("wait.retry", "send the call again")], None),
+    a("store_unavailable", "The database gave no answer.", &[h("wait.retry", "send the call again")], None),
+    a("authentication_unavailable", "The server could not check the token just now.", &[h("wait.retry", "send the call again")], None),
+    a("internal", "The server failed.", &[h("wait.retry", "send the call again")], Some(HOST)),
+    a("operator_only", "This route is for whoever runs the server.", &[h("catalog.get", "every path you may call")], None),
+];
+
+/// The advice for `code`.
+pub fn advice(code: &str) -> Option<&'static Advice> {
+    ADVICE.iter().find(|a| a.code == code)
+}
+
+/// What an agent does with a refusal whose code has no row: read the guide.
+const UNLISTED: &str = "This code has no entry of its own. The reply's detail, when it has one, is the whole reason.";
+
+/// What is known when a reply is written: the ids to put into a path.
+#[derive(Default)]
+pub struct Known<'a> {
+    pub project: Option<&'a str>,
+    pub ticket: Option<&'a str>,
+    pub tenant: Option<&'a str>,
+    pub repository: Option<&'a str>,
+}
+
+impl Known<'_> {
+    fn fill(&self, path: &str) -> String {
+        let mut out = path.to_string();
+        for (name, value) in [
+            ("{project_id}", self.project),
+            ("{ticket}", self.ticket),
+            ("{owner}", self.tenant),
+            ("{name}", self.repository),
+        ] {
+            if let Some(value) = value.filter(|v| !v.is_empty()) {
+                out = out.replace(name, value);
+            }
+        }
+        out
+    }
+}
+
+/// A request schema as one line per field: its type, and whether it is required.
+fn fields(schema: &Value) -> Value {
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut out = Map::new();
+    if let Some(props) = schema["properties"].as_object() {
+        for (name, prop) in props {
+            let kind = match &prop["type"] {
+                Value::String(t) if t == "object" => {
+                    let inner: Vec<&str> = prop["properties"]
+                        .as_object()
+                        .map(|p| p.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    format!("object with {}", inner.join(", "))
+                }
+                Value::String(t) => t.clone(),
+                other => other.to_string(),
+            };
+            let need = if required.contains(&name.as_str()) {
+                "required"
+            } else {
+                "optional"
+            };
+            out.insert(name.clone(), format!("{kind}, {need}").into());
+        }
+    }
+    Value::Object(out)
+}
+
+/// One step, as an agent calls it. `None` when this server does not serve it.
+pub fn step(hint: &Hint, known: &Known<'_>, forge: bool) -> Option<Value> {
+    if let Some(m) = MANUAL.iter().find(|m| m.id == hint.op) {
+        if m.forge && !forge {
+            return None;
+        }
+        return Some(json!({
+            "operation": m.id, "method": m.method, "path": known.fill(m.path),
+            "summary": m.summary, "when": hint.when,
+        }));
+    }
+    let op = api_catalog::describe(hint.op, forge)?;
+    let mut out = Map::new();
+    out.insert("operation".into(), op["id"].clone());
+    out.insert("method".into(), op["method"].clone());
+    out.insert(
+        "path".into(),
+        known.fill(op["path"].as_str().unwrap_or("")).into(),
+    );
+    if op["request"].is_object() {
+        out.insert("body".into(), fields(&op["request"]));
+    }
+    let mut headers = vec!["Authorization: Bearer <token>"];
+    if op["idempotency_key"] == "required" {
+        headers.push("Idempotency-Key: <a new UUID for each new command>");
+    }
+    if op["method"] == "POST" {
+        headers.push("Content-Type: application/json");
+    }
+    out.insert("headers".into(), json!(headers));
+    out.insert("summary".into(), op["summary"].clone());
+    out.insert("when".into(), hint.when.into());
+    Some(Value::Object(out))
+}
+
+fn steps(hints: &[Hint], known: &Known<'_>, forge: bool) -> Vec<Value> {
+    let mut out: Vec<Value> = hints.iter().filter_map(|h| step(h, known, forge)).collect();
+    out.push(json!({
+        "operation": "guide.read", "method": "GET", "path": GUIDE_PATH,
+        "summary": "Everything in one document: your progress with the exact next calls, every service, every refusal, and what this server does not have.",
+        "when": "whenever you do not know what to do",
+    }));
+    out
+}
+
+/// Add `next` and `guide` to a reply that succeeded.
+pub fn after_success(op: &str, known: &Known<'_>, doc: &mut Value, forge: bool) {
+    let Some(map) = doc.as_object_mut() else {
+        return;
+    };
+    // A list's own `next` is its cursor, so the steps go beside it under another name.
+    let name = if map.contains_key("next") {
+        "next_steps"
+    } else {
+        "next"
+    };
+    map.insert(name.into(), steps(follow(op), known, forge).into());
+    map.insert("guide".into(), GUIDE_PATH.into());
+}
+
+/// Add `meaning`, `next`, `who_must_act` and `guide` to a refusal. A reply that has them already is left alone.
+pub fn after_refusal(known: &Known<'_>, doc: &mut Value, forge: bool) {
+    let Some(map) = doc.as_object_mut() else {
+        return;
+    };
+    if map.contains_key("guide") {
+        return;
+    }
+    let Some(code) = map.get("error").and_then(Value::as_str).map(str::to_string) else {
+        return;
+    };
+    // A code with a reason after a colon, such as `missing_scope:git:write`, is advised by its first part.
+    let found = advice(&code).or_else(|| advice(code.split(':').next().unwrap_or("")));
+    let (meaning, hints, who) = match found {
+        Some(a) => (a.meaning, a.can_do, a.who_must_act),
+        None => (UNLISTED, &[][..], None),
+    };
+    map.insert("meaning".into(), meaning.into());
+    let name = if map.contains_key("next") {
+        "next_steps"
+    } else {
+        "next"
+    };
+    map.insert(name.into(), steps(hints, known, forge).into());
+    if let Some(who) = who {
+        map.insert("who_must_act".into(), who.into());
+    }
+    map.insert("guide".into(), GUIDE_PATH.into());
+}
+
+/// [`after_refusal`] for a refusal written at the edge, where nothing about the call is known. It adds nothing while
+/// the forge is off, which the process says once (`set_forge`): the prototype changes no reply of the product.
+pub fn advise(status: u16, doc: &Value) -> Option<Value> {
+    // Only while the forge is on: with it off, every reply of the product is the one it was.
+    if !forge_on() || status < 400 || !doc["error"].is_string() || doc.get("guide").is_some() {
+        return None;
+    }
+    let mut out = doc.clone();
+    after_refusal(&Known::default(), &mut out, forge_on());
+    Some(out)
+}
+
+static FORGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say once, at start, whether the forge is on in this process.
+pub fn set_forge(on: bool) {
+    FORGE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn forge_on() -> bool {
+    FORGE.load(std::sync::atomic::Ordering::Relaxed)
+}

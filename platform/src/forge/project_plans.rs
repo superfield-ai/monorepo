@@ -1,0 +1,507 @@
+//! A plan service for every project, started by Platform on first use (forge prototype plan, owner decision 15).
+//!
+//! Owner, 23 December 2026: the agent "says: forge_plan_service_not_configured, waiting on an operator who names the
+//! project's plan service". A project that an agent creates by the public API must get its tickets and its queue with no
+//! operator action and no redeploy.
+//!
+//! **Off by default.** Without `project_plans` in the forge's file nothing here runs, and a project the file does not
+//! name is refused as before.
+//!
+//! **What it does.** A project the file does not name gets, on the first forge call about it:
+//! - a folder of its own under `project_plans.root`, named by the project's id, mode 0700;
+//! - a checkout of the project's repository, cloned from the bare repository on this host, with that repository as the
+//!   remote `superfield`. No credential is involved: the worker owns both;
+//! - a plan store beside it, made by `forgectl`;
+//! - a secret of its own in a file, which every call must show;
+//! - a loopback port of its own, taken from `project_plans.ports`;
+//! - one `forgectl-hosted-plan` process on that port, which this worker starts and starts again when it is gone.
+//!
+//! **Separation.** One project has one process, one port, one secret and one folder. The process is started with
+//! `--project <id>` and refuses a call that names another one. The record holds the tenant, and a caller of another
+//! tenant never reaches this code: the worker finds the project in the caller's own tenant first.
+//!
+//! **A redeploy.** The folder is under the data volume, so the record, the checkout and the plan survive. The process
+//! does not. It is started again on the next call, on the same port, with the same secret.
+//!
+//! **What it does not do.** It connects no flowd, so such a project registers no workflow and lands nothing: flowd names
+//! each project in a policy file of its own, which Platform may not write. The refusals say so.
+//!
+//! **Trunk.** Nothing lands in such a project, so its trunk moves by an agent's push, and the push rule that keeps trunk
+//! for the queue is not applied to it (`ForgeConfig::guards_trunk`). ctl never fetches trunk, so this worker
+//! fast-forwards the checkout's `main` to the repository's, at most once in `TRUNK_SYNC_EVERY` per project. A `main`
+//! that was pushed by force is not followed: the plan keeps the trunk it has.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::plan_client::HostedPlanClient;
+use super::{ForgeError, ProjectRef, RepoRef, ReposRoot};
+
+/// The branch a project's tickets land on. The registration guide names it.
+pub const TRUNK: &str = "main";
+/// How long a new process may take to listen. A loaded host is slow, and a short wait would report a start that is
+/// only late.
+const START_WAIT: Duration = Duration::from_secs(180);
+/// How long one `git` or `forgectl` step of the setup may take.
+const STEP_WAIT: Duration = Duration::from_secs(300);
+/// The most ports the file may name.
+const MAX_PORTS: u16 = 2000;
+/// The shortest time between two looks at a project's trunk.
+const TRUNK_SYNC_EVERY: Duration = Duration::from_secs(20);
+
+/// `project_plans` of the forge's file, checked.
+#[derive(Debug)]
+pub struct PlanPrograms {
+    /// `forgectl-hosted-plan`.
+    pub program: PathBuf,
+    /// `forgectl`, which makes a new plan store.
+    pub forgectl: PathBuf,
+    /// An absolute directory that exists, under the data volume.
+    pub root: PathBuf,
+    pub first_port: u16,
+    pub ports: u16,
+    /// How long one call to a plan service may take.
+    pub timeout: Duration,
+}
+
+impl PlanPrograms {
+    pub fn check(&self) -> Result<(), String> {
+        for (name, path) in [("program", &self.program), ("forgectl", &self.forgectl)] {
+            if !path.is_absolute() || !path.is_file() {
+                return Err(format!(
+                    "project_plans.{name} must be the absolute path of a file"
+                ));
+            }
+        }
+        if !self.root.is_absolute() || !self.root.is_dir() {
+            return Err("project_plans.root must be an absolute directory that exists".to_string());
+        }
+        if self.first_port < 1024
+            || self.ports == 0
+            || self.ports > MAX_PORTS
+            || self.first_port.checked_add(self.ports).is_none()
+        {
+            return Err(format!(
+                "project_plans.ports must name a first port of 1024 or more and a count of 1 to {MAX_PORTS}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What the folder of one project records. It holds no secret.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Record {
+    /// The two ids as text: the `uuid` crate is built without serde here.
+    project: String,
+    tenant: String,
+    repository: String,
+    port: u16,
+}
+
+/// One project's running service.
+struct Live {
+    record: Record,
+    client: Arc<HostedPlanClient>,
+    /// `None` for a process another worker of this host started and this one found listening.
+    child: Option<Child>,
+    /// When the checkout's trunk was last brought in step.
+    trunk_synced: Option<Instant>,
+}
+
+/// The plan services this worker started.
+pub struct ProjectPlans {
+    settings: PlanPrograms,
+    live: Mutex<BTreeMap<Uuid, Live>>,
+}
+
+impl std::fmt::Debug for ProjectPlans {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectPlans")
+            .field("settings", &self.settings)
+            .finish()
+    }
+}
+
+fn failed(code: &'static str, detail: impl std::fmt::Display) -> ForgeError {
+    ForgeError::failed(code, detail)
+}
+
+/// The agent can end this refusal itself: `next.rs` says how.
+fn needs(code: &'static str, detail: &str) -> ForgeError {
+    ForgeError::Refused {
+        status: 409,
+        code: code.to_string(),
+        detail: detail.to_string(),
+        retryable: true,
+    }
+}
+
+impl ProjectPlans {
+    pub fn new(settings: PlanPrograms) -> ProjectPlans {
+        ProjectPlans {
+            settings,
+            live: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn dir(&self, project: Uuid) -> PathBuf {
+        self.settings.root.join(project.to_string())
+    }
+
+    fn read_record(&self, project: Uuid) -> Option<Record> {
+        let text = fs::read_to_string(self.dir(project).join("project.json")).ok()?;
+        let record: Record = serde_json::from_str(&text).ok()?;
+        (record.project == project.to_string()).then_some(record)
+    }
+
+    /// The repository this project's tickets are about, once it has a plan.
+    pub fn repository(&self, project: &ProjectRef) -> Option<String> {
+        if let Some(live) = self.live.lock().ok()?.get(&project.project) {
+            return (live.record.tenant == project.tenant.to_string())
+                .then(|| live.record.repository.clone());
+        }
+        self.read_record(project.project)
+            .filter(|r| r.tenant == project.tenant.to_string())
+            .map(|r| r.repository)
+    }
+
+    /// Whether `name` is the repository of the project `project`, whatever its tenant: the caller read both from the
+    /// database, for one tenant.
+    pub fn governs(&self, project: Uuid, name: &str) -> bool {
+        if let Ok(live) = self.live.lock() {
+            if let Some(live) = live.get(&project) {
+                return live.record.repository == name;
+            }
+        }
+        self.read_record(project)
+            .is_some_and(|r| r.repository == name)
+    }
+
+    /// The plan service of `project`, made on the first call and started when it is not running. `repositories` are
+    /// the names of the project's repositories now, from the database, in order.
+    pub fn ensure(
+        &self,
+        project: &ProjectRef,
+        repositories: &[String],
+        repos: &ReposRoot,
+    ) -> Result<Arc<HostedPlanClient>, ForgeError> {
+        let mut live = self
+            .live
+            .lock()
+            .map_err(|_| failed("forge_project_plan_failed", "the plan table is poisoned"))?;
+        if let Some(entry) = live.get_mut(&project.project) {
+            if entry.record.tenant != project.tenant.to_string() {
+                return Err(failed("forge_unknown_project", "another tenant's project"));
+            }
+            let gone = match &mut entry.child {
+                Some(child) => !matches!(child.try_wait(), Ok(None)),
+                None => !listening(entry.record.port),
+            };
+            if !gone {
+                if entry.trunk_synced.is_none_or(|at| at.elapsed() > TRUNK_SYNC_EVERY) {
+                    entry.trunk_synced = Some(Instant::now());
+                    self.sync_trunk(project.project);
+                }
+                return Ok(entry.client.clone());
+            }
+            live.remove(&project.project);
+        }
+        let record = match self.read_record(project.project) {
+            Some(record) if record.tenant == project.tenant.to_string() => record,
+            Some(_) => return Err(failed("forge_unknown_project", "another tenant's project")),
+            None => self.create(project, repositories, repos, &live)?,
+        };
+        self.sync_trunk(project.project);
+        let entry = self.start(project.project, record)?;
+        let client = entry.client.clone();
+        live.insert(project.project, entry);
+        Ok(client)
+    }
+
+    /// The plan service of a project that already has its folder. No database is needed.
+    pub fn started(&self, project: &ProjectRef) -> Result<Arc<HostedPlanClient>, ForgeError> {
+        if self.read_record(project.project).is_none() {
+            return Err(needs(
+                "forge_project_plan_not_started",
+                "the project's plan starts with the first read of its tickets",
+            ));
+        }
+        self.ensure(project, &[], &ReposRoot(PathBuf::new()))
+    }
+
+    /// Make the folder, the checkout, the plan store, the secret and the record of a project.
+    fn create(
+        &self,
+        project: &ProjectRef,
+        repositories: &[String],
+        repos: &ReposRoot,
+        live: &BTreeMap<Uuid, Live>,
+    ) -> Result<Record, ForgeError> {
+        // The first by name. A project with two repositories keeps the one its plan began with.
+        let Some(name) = repositories.first() else {
+            return Err(needs(
+                "forge_project_has_no_repository",
+                "the project has no repository, and its tickets name branches of one",
+            ));
+        };
+        let bare = repos.dir(&RepoRef {
+            tenant: project.tenant,
+            name: name.clone(),
+        })?;
+        let trunk = format!("refs/heads/{TRUNK}");
+        let has_trunk = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["rev-parse", "--verify", "--quiet", &trunk])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_trunk {
+            return Err(needs(
+                "forge_trunk_not_pushed",
+                "the repository has no branch main yet, and tickets land on main",
+            ));
+        }
+        let dir = self.dir(project.project);
+        let said = |e: std::io::Error| failed("forge_project_plan_failed", e);
+        // A folder with no record is a setup that was cut off. Nothing in it was ever served.
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(said)?;
+        }
+        fs::DirBuilder::new().mode(0o700).create(&dir).map_err(said)?;
+        for sub in ["home", "tmp"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.join(sub))
+                .map_err(said)?;
+        }
+        fs::write(
+            dir.join("home/.gitconfig"),
+            "[user]\n\tname = superfield-queue\n\temail = queue@superfield.invalid\n",
+        )
+        .map_err(said)?;
+        let checkout = dir.join("checkout");
+        self.step(
+            &dir,
+            &dir,
+            Command::new("git")
+                .args(["clone", "--quiet", "--origin", "superfield", "--branch", TRUNK])
+                .arg(&bare)
+                .arg(&checkout),
+        )?;
+        // forgectl makes a plan store with its first write. The group is that write, and holds nothing.
+        self.step(
+            &dir,
+            &checkout,
+            Command::new(&self.settings.forgectl)
+                .arg("--db")
+                .arg(dir.join("store.plan"))
+                .args([
+                    "add-group",
+                    "tickets",
+                    "--name",
+                    "Tickets",
+                    "--goal",
+                    "The tickets of this project",
+                ]),
+        )?;
+        let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("credential"))
+            .map_err(said)?;
+        file.write_all(secret.as_bytes()).map_err(said)?;
+        let record = Record {
+            project: project.project.to_string(),
+            tenant: project.tenant.to_string(),
+            repository: name.clone(),
+            port: self.free_port(live)?,
+        };
+        // The record is written last and in one rename: a folder with a record is a whole one.
+        let tmp = dir.join("project.json.new");
+        fs::write(&tmp, serde_json::to_vec(&record).map_err(|e| failed("forge_project_plan_failed", e))?)
+            .map_err(said)?;
+        fs::rename(&tmp, dir.join("project.json")).map_err(said)?;
+        eprintln!(
+            "forge: project {} of tenant {} has a plan of its own on port {}",
+            record.project, record.tenant, record.port
+        );
+        Ok(record)
+    }
+
+    /// A port of the range that no record holds and nothing listens on.
+    fn free_port(&self, live: &BTreeMap<Uuid, Live>) -> Result<u16, ForgeError> {
+        let mut taken: Vec<u16> = live.values().map(|l| l.record.port).collect();
+        if let Ok(entries) = fs::read_dir(&self.settings.root) {
+            for entry in entries.flatten() {
+                let text = fs::read_to_string(entry.path().join("project.json"));
+                if let Some(record) = text.ok().and_then(|t| serde_json::from_str::<Record>(&t).ok()) {
+                    taken.push(record.port);
+                }
+            }
+        }
+        (self.settings.first_port..self.settings.first_port + self.settings.ports)
+            .find(|port| {
+                !taken.contains(port) && TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], *port))).is_ok()
+            })
+            .ok_or_else(|| {
+                failed(
+                    "forge_project_plan_ports_used_up",
+                    "every port of project_plans.ports holds a project",
+                )
+            })
+    }
+
+    /// The environment of every program of one project: its own home, and nothing of the worker's.
+    fn env(&self, dir: &Path, command: &mut Command) {
+        let home = dir.join("home");
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("XDG_RUNTIME_DIR", home.join("runtime"))
+            .env("TMPDIR", dir.join("tmp"))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null());
+    }
+
+    /// Run one step of the setup to its end.
+    fn step(&self, dir: &Path, cwd: &Path, command: &mut Command) -> Result<(), ForgeError> {
+        self.env(dir, command);
+        let mut child = command
+            .current_dir(cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| failed("forge_project_plan_failed", e))?;
+        let begun = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => {
+                    let mut why = String::new();
+                    if let Some(mut err) = child.stderr.take() {
+                        let _ = std::io::Read::read_to_string(&mut err, &mut why);
+                    }
+                    return Err(failed("forge_project_plan_failed", why.trim()));
+                }
+                Ok(None) if begun.elapsed() < STEP_WAIT => std::thread::sleep(Duration::from_millis(100)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(failed("forge_project_plan_failed", "a setup step did not end"));
+                }
+            }
+        }
+    }
+
+    /// Fast-forward the checkout's trunk to the repository's. A failure changes nothing and is logged once per try.
+    fn sync_trunk(&self, project: Uuid) {
+        let dir = self.dir(project);
+        let pull = self.step(
+            &dir,
+            &dir.join("checkout"),
+            Command::new("git").args(["pull", "--quiet", "--ff-only", "--no-tags", "superfield", TRUNK]),
+        );
+        if let Err(why) = pull {
+            eprintln!("forge: project {project}: the plan's trunk was not brought in step: {why}");
+        }
+    }
+
+    /// Start the process of a recorded project, or find the one that still listens.
+    fn start(&self, project: Uuid, record: Record) -> Result<Live, ForgeError> {
+        let dir = self.dir(project);
+        let credential = dir.join("credential");
+        let base = format!("http://127.0.0.1:{}", record.port);
+        let client = || {
+            HostedPlanClient::new(&base, self.settings.timeout, Some(credential.clone())).map(Arc::new)
+        };
+        // A worker that started again finds the process of the one before it. Its secret is the same file.
+        if listening(record.port) {
+            return Ok(Live {
+                client: client()?,
+                record,
+                child: None,
+                trunk_synced: Some(Instant::now()),
+            });
+        }
+        let said = |e: std::io::Error| failed("forge_project_plan_failed", e);
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(dir.join("plan.log"))
+            .map_err(said)?;
+        let mut command = Command::new(&self.settings.program);
+        self.env(&dir, &mut command);
+        let mut child = command
+            .arg("--listen")
+            .arg(format!("127.0.0.1:{}", record.port))
+            .arg("--project")
+            .arg(&record.project)
+            .arg("--repo")
+            .arg(dir.join("checkout"))
+            .arg("--db")
+            .arg(dir.join("store.plan"))
+            .arg("--credential-file")
+            .arg(&credential)
+            .args(["--share-records", "--remote", "superfield"])
+            .current_dir(dir.join("checkout"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .map_err(said)?;
+        let begun = Instant::now();
+        while !listening(record.port) {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return Err(failed(
+                    "forge_project_plan_failed",
+                    format!("the plan service of project {} ended at its start", record.project),
+                ));
+            }
+            if begun.elapsed() > START_WAIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ForgeError::Refused {
+                    status: 503,
+                    code: "forge_project_plan_starting".to_string(),
+                    detail: "the project's plan service is slow to start. Send the call again".to_string(),
+                    retryable: true,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(Live {
+            client: client()?,
+            record,
+            child: Some(child),
+            trunk_synced: Some(Instant::now()),
+        })
+    }
+}
+
+fn listening(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    )
+    .is_ok()
+}

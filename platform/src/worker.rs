@@ -162,6 +162,7 @@ async fn handle(config: Arc<Config>, call: Call) {
         "catalog.member" | "catalog.browser" | "catalog.owner" => {
             crate::api_catalog::worker_op(&config, call).await
         }
+        "guide.read" => crate::guide::worker_op(&config, call).await,
         "surface.create"
         | "surface.list"
         | "surface.catalog"
@@ -709,7 +710,7 @@ async fn git_backend(config: &Config, call: Call) {
                     Some(forge) => registry
                         .projects_beside(&o, &n)?
                         .iter()
-                        .any(|project| forge.governs(project, &n)),
+                        .any(|project| forge.guards_trunk(project, &n)),
                     None => false,
                 };
                 Ok::<_, melt_pg::PgError>((named, governed))

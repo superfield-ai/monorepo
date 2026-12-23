@@ -478,6 +478,17 @@ const OPERATIONS: &[OpDef] = &[
         )
     },
     OpDef {
+        authority: "none, or a session for the caller's own state",
+        ..op(
+            "guide.read",
+            Audience::Member,
+            "GET",
+            "/v1/guide",
+            Effect::Read,
+            "Everything in one document: what you did and the exact next calls, every service with its operations and an example, what each refusal means, and what this server does not have. JSON, or markdown with Accept: text/markdown.",
+        )
+    },
+    OpDef {
         authority: "session",
         ..op(
             "catalog.get",
@@ -846,6 +857,74 @@ fn permitted_ids(policy: &Policy) -> BTreeSet<&'static str> {
         .collect()
 }
 
+/// One operation as the catalog shows it. `forge` says whether the forge is on, which changes the body of `ci.submit`.
+fn op_json(d: &OpDef, forge: bool) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(d.id));
+    m.insert("method".into(), json!(d.method));
+    m.insert("path".into(), json!(d.path));
+    m.insert(
+        "effect".into(),
+        json!(if d.effect == Effect::Write {
+            "write"
+        } else {
+            "read"
+        }),
+    );
+    m.insert("summary".into(), json!(d.summary));
+    m.insert("authority".into(), json!(d.authority));
+    if let Some(s) = d.scope {
+        m.insert("requires_scope".into(), json!(s));
+    }
+    if let Some(s) = d.service {
+        m.insert("requires_service".into(), json!(s));
+    }
+    if let Some(e) = d.entity {
+        m.insert("entity".into(), json!(e));
+    }
+    if let Some(b) = d.body {
+        let b = if forge && b == "request.ci" {
+            "forge.request.ci"
+        } else {
+            b
+        };
+        m.insert("request".into(), request_schema(b));
+    }
+    let forge_command = api::operation(d.id)
+        .is_some_and(|o| o.standing == Standing::Served && o.effect == api::Effect::Command);
+    if d.method == "POST"
+        && (forge_command
+            || matches!(
+                d.id,
+                "audits.submit" | "ci.submit" | "tasks.submit" | "deployments.submit"
+            ))
+    {
+        m.insert("idempotency_key".into(), json!("required"));
+    }
+    Value::Object(m)
+}
+
+// Plan: forge prototype plan, owner decisions 16 and 17 (every reply names the next calls, and one guide holds them)
+// Intent: a `next` list, the guide and this catalog describe a call with the same words, so they cannot disagree.
+// Approach: `next.rs` and `guide.rs` name an operation by its id and take its method, path, body and summary from here.
+// Status: implemented, compile only, untested.
+/// The operation `id` as an agent calls it, in the catalog's own shape. `None` for an id no agent or owner row has, and
+/// for a forge operation while the forge is off.
+pub(crate) fn describe(id: &str, forge: bool) -> Option<Value> {
+    let rows = OPERATIONS
+        .iter()
+        .chain(forge_operations().iter().filter(|_| forge));
+    let mut found: Option<&OpDef> = None;
+    for d in rows.filter(|d| d.id == id) {
+        match d.audience {
+            Audience::Member => return Some(op_json(d, forge)),
+            Audience::Owner => found = found.or(Some(d)),
+            _ => {}
+        }
+    }
+    found.map(|d| op_json(d, forge))
+}
+
 // ---- The pinned Chord vocabulary ----
 
 struct ChordPin {
@@ -904,55 +983,7 @@ pub fn derive(policy: &Policy) -> Result<Value, &'static str> {
         .filter(|d| permitted(d, policy))
         .collect();
 
-    let operations: Vec<Value> = ops
-        .iter()
-        .map(|d| {
-            let mut m = Map::new();
-            m.insert("id".into(), json!(d.id));
-            m.insert("method".into(), json!(d.method));
-            m.insert("path".into(), json!(d.path));
-            m.insert(
-                "effect".into(),
-                json!(if d.effect == Effect::Write {
-                    "write"
-                } else {
-                    "read"
-                }),
-            );
-            m.insert("summary".into(), json!(d.summary));
-            m.insert("authority".into(), json!(d.authority));
-            if let Some(s) = d.scope {
-                m.insert("requires_scope".into(), json!(s));
-            }
-            if let Some(s) = d.service {
-                m.insert("requires_service".into(), json!(s));
-            }
-            if let Some(e) = d.entity {
-                m.insert("entity".into(), json!(e));
-            }
-            if let Some(b) = d.body {
-                let b = if policy.forge && b == "request.ci" {
-                    "forge.request.ci"
-                } else {
-                    b
-                };
-                m.insert("request".into(), request_schema(b));
-            }
-            let forge_command = api::operation(d.id).is_some_and(|o| {
-                o.standing == Standing::Served && o.effect == api::Effect::Command
-            });
-            if d.method == "POST"
-                && (forge_command
-                    || matches!(
-                        d.id,
-                        "audits.submit" | "ci.submit" | "tasks.submit" | "deployments.submit"
-                    ))
-            {
-                m.insert("idempotency_key".into(), json!("required"));
-            }
-            Value::Object(m)
-        })
-        .collect();
+    let operations: Vec<Value> = ops.iter().map(|d| op_json(d, policy.forge)).collect();
 
     let entity_names: BTreeSet<&str> = ops.iter().filter_map(|d| d.entity).collect();
     let entities: Vec<Value> = entity_names.iter().map(|n| entity_schema(n)).collect();

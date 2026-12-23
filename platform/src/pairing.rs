@@ -165,7 +165,7 @@ pub fn registration_guide(
         "No CLI release is published at this origin (`cli.available` is `false` in the JSON document). Do not look for one. The steps below need none."
     };
     let pages = if forge {
-        "The person opens `{{ORIGIN}}/projects/<project_id>/code` in the same browser that showed them this pairing URL.\nThe page proves the browser's own key by itself and reloads. It lists the repository's branches and commits.\nThe links CODE, CI, TICKETS and QUEUE at its top lead to `/projects/<project_id>/ci`, `/tickets` and `/queue`.\nThose three need an operator to connect a plan service to the project. Until then each prints a named refusal, which is correct.\nThe pages are read-only. Another browser reads \"This browser is not paired\"."
+        "The person opens `{{ORIGIN}}/projects/<project_id>/code` in the same browser that showed them this pairing URL.\nThe page proves the browser's own key by itself and reloads. It lists the repository's branches and commits.\nThe links CODE, CI, TICKETS and QUEUE at its top lead to `/projects/<project_id>/ci`, `/tickets` and `/queue`.\nA page that cannot be drawn yet prints a named refusal. `GET {{ORIGIN}}/v1/guide` with your token says what that refusal means and what you call to end it.\nThe pages are read-only. Another browser reads \"This browser is not paired\"."
     } else {
         "This server has no project pages turned on. The person has nothing to open yet. Tell them the registration is done."
     };

@@ -1018,6 +1018,9 @@ fn has_branch(dir: &Path) -> bool {
 // ---- The edge ----
 
 pub(crate) fn respond(status: StatusCode, body: &Value) -> Response {
+    // A refusal says what the agent can do next (`next.rs`, owner decision 16). Only while the forge is on.
+    let advised = crate::next::advise(status.as_u16(), body);
+    let body = advised.as_ref().unwrap_or(body);
     let mut res = http::Response::new(full(body.to_string()));
     *res.status_mut() = status;
     let h = res.headers_mut();

@@ -1,0 +1,764 @@
+//! `GET /v1/guide`: the one document an agent can always ask for (forge prototype plan, owner decision 18).
+//!
+//! Owner, 23 December 2026: "Do we have an api endpoint where the agent can receive all documentation, faq, and the
+//! onboarding wizard next steps? We should have this, so that the agent can get unstuck and start using the various
+//! services."
+//!
+//! **The path is deduced.** Canon names no such endpoint. The discovery document's `after_claim` section names the
+//! principal and the catalog, so this path joins it there as `guide_path`, and `documentation_path` now names it too:
+//! the path it named before was never served.
+//!
+//! **Who may call.** Anyone. With no credential it answers the steps before registration and the same documentation.
+//! With an agent's session it also answers that agent's own progress, read from the database and the plan service on
+//! this request. A token that is refused does not refuse the guide: the answer says the token was refused and how to
+//! get a new one. It shows nothing of any organization but the caller's.
+//!
+//! **Four parts.**
+//! 1. `wizard`: each onboarding step, whether it is done, and the exact calls of each open step.
+//! 2. `services`: each service this deployment answers for, its operations from the API catalog's own table, one
+//!    example with `curl`, and the page a person can open.
+//! 3. `faq`: every refusal code with its meaning and its way out, from `next::ADVICE`, and a few questions that
+//!    outside agents really asked.
+//! 4. `not_available`: what this pre-alpha does not have.
+//!
+//! **Truthful by construction.** A service is listed with `available` read from this process's configuration on each
+//! request. An operation is printed only when the catalog's table describes it for this configuration.
+//!
+//! Markdown is the same document drawn as text, for `Accept: text/markdown`.
+
+// Plan: forge prototype plan, owner decision 18 (and 16: the guide is named in every `next` list)
+// Intent: an agent that is stuck anywhere gets unstuck with one call.
+// Approach: the edge finds the caller and asks the worker, which reads the caller's state. Operations come from
+//           `api_catalog::describe`, refusals from `next::ADVICE`, availability from the worker's configuration.
+// Status: implemented, compile only, untested. Exercised by hand on the development host's demo.
+
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use melt_http::{Request, Response, StatusCode};
+use melt_quic::Call;
+use serde_json::{json, Value};
+use superfield_platform::forge::config::ForgeConfig;
+use superfield_platform::forge::queue::MergeQueue;
+use superfield_platform::forge::tickets::PlanStore;
+use superfield_platform::forge::workflows::WorkflowRegistry;
+use superfield_platform::forge::{ForgeError, ProjectRef, ReposRoot};
+use uuid::Uuid;
+
+use crate::api_catalog::{self, identify, Caller};
+use crate::dave::{self, Answer};
+use crate::edge::Api;
+use crate::next::{self, Hint, Known};
+use crate::registry::uuid_shape;
+use crate::worker::Config;
+
+/// The path. `next.rs` names it in every reply.
+pub const PATH: &str = next::GUIDE_PATH;
+
+// ---- The edge ----
+
+/// `GET /v1/guide`.
+pub async fn get(api: Arc<Api>, req: Request) -> Response {
+    let markdown = req
+        .header("accept")
+        .is_some_and(|a| a.contains("text/markdown"));
+    let mut input = json!({ "origin": api.origin });
+    if req.header("authorization").is_some() {
+        match identify(&api, &req).await {
+            Ok(Caller::Member { agent, .. }) => input["agent"] = agent.into(),
+            Ok(Caller::Browser { .. }) => {}
+            // The guide is the way out of a refused token, so it still answers.
+            Err(_) => input["credential_refused"] = true.into(),
+        }
+    }
+    let trace = dave::trace_of(&req);
+    match dave::worker_doc(&api, "guide.read", &input, &trace).await {
+        Some((200, doc)) if markdown => {
+            let mut res = melt_http::text(StatusCode::OK, &as_markdown(&doc));
+            res.headers_mut().insert(
+                melt_http::header::CONTENT_TYPE,
+                melt_http::header::HeaderValue::from_static("text/markdown; charset=utf-8"),
+            );
+            res
+        }
+        Some((status, doc)) => dave::respond(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            &doc,
+        ),
+        None => dave::refuse(StatusCode::BAD_GATEWAY, "worker_unavailable"),
+    }
+}
+
+// ---- The worker ----
+
+/// The worker's side: `guide.read`.
+pub async fn worker_op(config: &Config, mut call: Call) {
+    let Ok(body) = call.read_body(16 * 1024).await else {
+        return;
+    };
+    let (status, doc) = match serde_json::from_slice::<Value>(&body) {
+        Ok(input) => {
+            let facts = Facts::of(config);
+            let pool = config.billing.as_ref().map(|l| l.pool.clone());
+            let forge = config.forge.clone();
+            let root = config.root.clone();
+            dave::blocking(move || Ok(build(&facts, pool, forge, &root, &input)))
+                .await
+                .unwrap_or_else(|refusal| refusal)
+        }
+        Err(_) => dave::fail(400, "bad_request"),
+    };
+    let _ = call.respond(status, doc.to_string().as_bytes()).await;
+}
+
+/// What this deployment has, read from the worker's configuration.
+#[derive(Clone)]
+struct Facts {
+    database: bool,
+    forge: bool,
+    project_plans: bool,
+    executor: bool,
+    dave: bool,
+    build_store: bool,
+    pre_alpha_minor: Option<u64>,
+    mock_payments: bool,
+}
+
+impl Facts {
+    fn of(config: &Config) -> Facts {
+        Facts {
+            database: config.billing.is_some(),
+            forge: config.forge.is_some(),
+            project_plans: config
+                .forge
+                .as_ref()
+                .is_some_and(|f| f.starts_project_plans()),
+            executor: config.dispatcher.is_some(),
+            dave: config.dave.is_some(),
+            build_store: config
+                .forge
+                .as_ref()
+                .is_some_and(|f| f.build_store().is_ok()),
+            pre_alpha_minor: crate::pre_alpha::from_env().ok().flatten(),
+            mock_payments: std::env::var_os("PLATFORM_PAYMENT_PROVIDER_URL").is_none(),
+        }
+    }
+}
+
+/// One wizard step.
+fn wizard_step(
+    id: &str,
+    title: &str,
+    done: Option<bool>,
+    detail: impl Into<Value>,
+    hints: &[Hint],
+    known: &Known<'_>,
+    forge: bool,
+) -> Value {
+    let calls: Vec<Value> = if done == Some(true) {
+        Vec::new()
+    } else {
+        hints
+            .iter()
+            .filter_map(|h| next::step(h, known, forge))
+            .collect()
+    };
+    json!({
+        "step": id, "title": title,
+        "state": match done { Some(true) => "done", Some(false) => "open", None => "unknown" },
+        "detail": detail.into(), "next": calls,
+    })
+}
+
+const fn h(op: &'static str, when: &'static str) -> Hint {
+    Hint { op, when }
+}
+
+/// What a forge error says to the wizard: its code, its meaning and the way out.
+fn blocked(e: &ForgeError, known: &Known<'_>, forge: bool) -> Value {
+    let code = match e {
+        ForgeError::Unsupported(u) => u.code.to_string(),
+        ForgeError::Failed { code, .. } => code.to_string(),
+        ForgeError::Refused { code, .. } => code.clone(),
+    };
+    let mut doc = json!({ "error": code });
+    next::after_refusal(known, &mut doc, forge);
+    doc
+}
+
+fn build(
+    facts: &Facts,
+    pool: Option<melt_pg::Pool>,
+    forge: Option<Arc<ForgeConfig>>,
+    root: &std::path::Path,
+    input: &Value,
+) -> Answer {
+    let origin = input["origin"].as_str().unwrap_or("");
+    let agent = input["agent"].as_str().filter(|a| uuid_shape(a).is_some());
+    let mut doc = json!({
+        "guide": PATH,
+        "about": "Superfield Platform, pre-alpha. This is the whole instruction for an agent: your progress with the exact next calls, every service, every refusal, and what is not here. Ask for it again whenever you are stuck. Add Accept: text/markdown for text.",
+        "origin": origin,
+        "also": {
+            "discovery": crate::discovery::PATH,
+            "catalog": "/v1/catalog",
+            "principal": "/v1/me",
+            "registration": "the pairing URL the person hands you, with Accept: application/json: its registration.guide has the registration script",
+        },
+    });
+    let state = match (agent, pool) {
+        (Some(agent), Some(pool)) => member_state(facts, &pool, forge.as_deref(), root, origin, agent),
+        (Some(_), None) => Err(json!({ "error": "store_unavailable" })),
+        (None, _) => Ok(anonymous_state(facts, input["credential_refused"] == true)),
+    };
+    let (caller, wizard) = match state {
+        Ok(found) => found,
+        Err(mut refusal) => {
+            next::after_refusal(&Known::default(), &mut refusal, facts.forge);
+            (json!({ "registered": "unknown", "refusal": refusal }), Vec::new())
+        }
+    };
+    // The calls of the first open step are the answer to "what now".
+    let now: Vec<Value> = wizard
+        .iter()
+        .find(|s| s["state"] != "done" && s["next"].as_array().is_some_and(|n| !n.is_empty()))
+        .and_then(|s| s["next"].as_array().cloned())
+        .unwrap_or_default();
+    doc["caller"] = caller;
+    doc["next"] = now.into();
+    doc["wizard"] = wizard.into();
+    doc["services"] = services(facts, origin).into();
+    doc["faq"] = faq(facts).into();
+    doc["not_available"] = not_available(facts).into();
+    (200, doc)
+}
+
+fn anonymous_state(facts: &Facts, refused: bool) -> (Value, Vec<Value>) {
+    let known = Known::default();
+    let caller = if refused {
+        json!({ "registered": "unknown", "credential": "refused: the token is expired, revoked or not this server's. Log in again with the agent key. The steps below are the ones before registration" })
+    } else {
+        json!({ "registered": false, "credential": "none sent. Send Authorization: Bearer <token> to see your own progress" })
+    };
+    let mut steps = Vec::new();
+    if refused {
+        steps.push(wizard_step(
+            "logged_in",
+            "Hold a session token that is still good",
+            Some(false),
+            "A token lasts one hour. A new one needs only the agent key.",
+            &[h("sessions.login", "you registered before and hold agent.pem")],
+            &known,
+            facts.forge,
+        ));
+    }
+    steps.push(wizard_step(
+        "registered",
+        "Register an agent and its organization",
+        if refused { None } else { Some(false) },
+        "Registration needs a pairing URL, which only a person's browser can make. It creates a new organization, makes you its first agent and gives you a token.",
+        &[h("pairing.open", "ask the person for a pairing URL, then follow its registration.guide")],
+        &known,
+        facts.forge,
+    ));
+    for (id, title) in AFTER_REGISTRATION {
+        steps.push(json!({ "step": id, "title": title, "state": "after registration", "detail": "", "next": [] }));
+    }
+    (caller, steps)
+}
+
+/// The steps after registration, for a caller that has not registered: their names only.
+const AFTER_REGISTRATION: &[(&str, &str)] = &[
+    ("project", "Create a project"),
+    ("repository", "Create a repository and attach it to the project"),
+    ("first_push", "Push the branch main"),
+    ("ticket", "Open a ticket for a pushed branch"),
+    ("queue", "Enter the ticket in the merge queue"),
+    ("workflow", "Register a workflow"),
+    ("ci_run", "Run CI on a commit"),
+    ("landing", "Land a ticket"),
+    ("browser_paired", "Show the person the pages"),
+    ("credits", "Hold a balance"),
+];
+
+fn count(c: &mut melt_pg::Connection, sql: &str, args: &[Option<&str>]) -> Result<u64, Value> {
+    let found = c
+        .query(sql, args)
+        .map_err(|_| json!({ "error": "store_unavailable" }))?;
+    Ok(found
+        .rows
+        .first()
+        .and_then(|r| r[0].as_deref()?.parse().ok())
+        .unwrap_or(0))
+}
+
+#[allow(clippy::too_many_lines)]
+fn member_state(
+    facts: &Facts,
+    pool: &melt_pg::Pool,
+    forge: Option<&ForgeConfig>,
+    root: &std::path::Path,
+    origin: &str,
+    agent: &str,
+) -> Result<(Value, Vec<Value>), Value> {
+    let unavailable = || json!({ "error": "store_unavailable" });
+    let mut c = pool.get(Duration::from_secs(5)).map_err(|_| unavailable())?;
+    let tenant = crate::billing::tenant_of_agent(&mut c, agent)
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| json!({ "error": "no_tenant_renew_session" }))?;
+    let projects = api_catalog::tenant_projects(&mut c, &tenant).map_err(|(_, doc)| doc)?;
+    // The wizard follows one project: the first that has a repository, else the first.
+    let focus = projects
+        .iter()
+        .find(|p| !p.repositories.is_empty())
+        .or(projects.first());
+    let project_id = focus.map(|p| p.project_id.clone());
+    let repository = focus.and_then(|p| p.repositories.first().cloned());
+    let known = Known {
+        project: project_id.as_deref(),
+        ticket: None,
+        tenant: Some(&tenant),
+        repository: repository.as_deref(),
+    };
+    let on = facts.forge;
+    let mut steps = vec![
+        wizard_step("registered", "Register an agent and its organization", Some(true),
+            json!({ "agent_id": agent, "tenant_id": tenant }), &[], &known, on),
+        wizard_step("logged_in", "Hold a session token that is still good", Some(true),
+            "This call carried one. It lasts one hour: log in again with the agent key when a call answers 401.",
+            &[], &known, on),
+        wizard_step("project", "Create a project", Some(focus.is_some()),
+            json!({ "projects": projects.iter().map(|p| json!({ "project_id": p.project_id, "name": p.name, "repositories": p.repositories })).collect::<Vec<_>>() }),
+            &[h("projects.create", "a project holds repositories, tickets and a queue")], &known, on),
+        wizard_step("repository", "Create a repository and attach it to the project", Some(repository.is_some()),
+            json!({ "repository": repository, "git_url": repository.as_ref().map(|r| format!("{origin}/git/{tenant}/{r}.git")) }),
+            &[h("repos.create", "create the repository"), h("projects.attach_repository", "attach it to the project")], &known, on),
+    ];
+    // Whether main is pushed, read from the bare repository itself.
+    let pushed = repository.as_ref().is_some_and(|name| {
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(root.join("repos").join(&tenant).join(format!("{name}.git")))
+            .args(["rev-parse", "--verify", "--quiet", "refs/heads/main"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    steps.push(wizard_step("first_push", "Push the branch main", Some(pushed),
+        "Tickets land on main, so it comes first. Then push one branch per change.",
+        &[h("git.push", "push main, then a branch per change")], &known, on));
+
+    // The plan's steps, when the forge is on and the project can have a plan.
+    let project_ref = project_id.as_deref().and_then(|id| {
+        Some(ProjectRef { tenant: Uuid::parse_str(&tenant).ok()?, project: Uuid::parse_str(id).ok()? })
+    });
+    let plan = match (forge, &project_ref, pushed) {
+        (Some(forge), Some(project), true) => {
+            let repos = focus.map(|p| p.repositories.clone()).unwrap_or_default();
+            Some(
+                forge
+                    .provision(project, &repos, &ReposRoot(root.join("repos")))
+                    .and_then(|()| forge.plan(project)),
+            )
+        }
+        _ => None,
+    };
+    let landed = match &project_id {
+        Some(id) => count(&mut c,
+            "select count(*)::text from audit_log where action = 'forge.queue.landed' and resource_type = 'project'
+             and resource_id = $1 and result = 'allowed' and detail->>'tenant_id' = $2",
+            &[Some(id), Some(&tenant)])?,
+        None => 0,
+    };
+    let not_yet = "Comes after the steps above.";
+    match (&plan, &project_ref) {
+        (Some(Ok(plan)), Some(project)) => {
+            let tickets = plan.open_tickets(project);
+            let line = plan.line(project);
+            let workflows = WorkflowRegistry::list(plan.as_ref(), project);
+            steps.push(match &tickets {
+                Ok(list) => wizard_step("ticket", "Open a ticket for a pushed branch", Some(!list.is_empty() || landed > 0),
+                    json!({ "open_tickets": list.iter().map(|t| t.id.clone()).collect::<Vec<_>>() }),
+                    &[h("tickets.open", "name a branch you pushed. fields takes problem, criteria, test_plan, handoff, risk and touchpoints"), h("code.branches", "the branches the repository has")], &known, on),
+                Err(e) => wizard_step("ticket", "Open a ticket for a pushed branch", None, blocked(e, &known, on), &[], &known, on),
+            });
+            steps.push(match &line {
+                Ok(list) => wizard_step("queue", "Enter the ticket in the merge queue", Some(!list.is_empty() || landed > 0),
+                    json!({ "line": list.iter().map(|e| e.ticket.clone()).collect::<Vec<_>>() }),
+                    &[h("queue.enter", "head_oid is the full commit id of the ticket's branch"), h("queue.read", "the line")], &known, on),
+                Err(e) => wizard_step("queue", "Enter the ticket in the merge queue", None, blocked(e, &known, on), &[], &known, on),
+            });
+            steps.push(match &workflows {
+                Ok(list) => wizard_step("workflow", "Register a workflow", Some(!list.workflows.is_empty()),
+                    json!({ "registered": list.workflows.len() }),
+                    &[h("workflows.register", "file is the flow file's text: name, and steps with an id and a run each")], &known, on),
+                Err(e) => wizard_step("workflow", "Register a workflow", None, blocked(e, &known, on), &[], &known, on),
+            });
+        }
+        (Some(Err(e)), _) => {
+            for (id, title) in [("ticket", "Open a ticket for a pushed branch"), ("queue", "Enter the ticket in the merge queue"), ("workflow", "Register a workflow")] {
+                steps.push(wizard_step(id, title, None, blocked(e, &known, on), &[], &known, on));
+            }
+        }
+        _ => {
+            let why = if on { not_yet } else { "This server has no tickets, queue or workflows: its forge is off." };
+            for (id, title) in [("ticket", "Open a ticket for a pushed branch"), ("queue", "Enter the ticket in the merge queue"), ("workflow", "Register a workflow")] {
+                steps.push(json!({ "step": id, "title": title, "state": if on { "open" } else { "not available" }, "detail": why, "next": [] }));
+            }
+        }
+    }
+    let runs = count(&mut c,
+        "select count(*)::text from service_requests where tenant_id = $1::uuid and kind = 'ci'", &[Some(&tenant)])?;
+    let green = count(&mut c,
+        "select count(*)::text from service_requests where tenant_id = $1::uuid and kind = 'ci' and status = 'succeeded'", &[Some(&tenant)])?;
+    steps.push(if facts.executor {
+        wizard_step("ci_run", "Run CI on a commit", Some(runs > 0),
+            json!({ "runs": runs, "succeeded": green }),
+            &[h("projects.enable_service", "enable ci on the project first: service is ci"), h("ci.submit", "repository, commit_sha and, for a registered workflow, workflow_version"), h("ci.runs", "the project's runs")], &known, on)
+    } else {
+        json!({ "step": "ci_run", "title": "Run CI on a commit", "state": "not available", "detail": "This server has no CI executor.", "next": [] })
+    });
+    steps.push(wizard_step("landing", "Land a ticket", Some(landed > 0),
+        json!({ "landings": landed, "how": "queue.candidate lists the runs of a ticket's candidate. A run with lands true lands it with queue.land." }),
+        &[h("queue.candidate", "read the candidate and its runs"), h("queue.land", "candidate_oid and the request_id of a run with lands true")], &known, on));
+    let paired = count(&mut c,
+        "select count(*)::text from agents where agent_id = $1::uuid and retired_at is null and pairing_address is not null", &[Some(agent)])?;
+    steps.push(wizard_step("browser_paired", "Show the person the pages", Some(paired > 0 && project_id.is_some()),
+        json!({ "paired": paired > 0, "pages": project_id.as_ref().filter(|_| on).map(|id| ["code", "ci", "tickets", "queue"].map(|p| format!("{origin}/projects/{id}/{p}"))),
+                "note": "The browser that showed the pairing URL is paired with you. Only it opens the pages. You cannot open them." }),
+        &[h("pages.open", "tell the person the URL")], &known, on));
+    let ledger = crate::credit::ledger(&mut c, &tenant).map_err(|_| unavailable())?;
+    let balance = ledger["prepaid_balance_minor"].as_u64().unwrap_or(0);
+    steps.push(wizard_step("credits", "Hold a balance", Some(balance > 0),
+        json!({ "ledger": ledger }),
+        &[h("billing.ledger", "read the balance. Only the person's browser pays, on the billing page a 402 names")], &known, on));
+    Ok((json!({ "registered": true, "agent_id": agent, "tenant_id": tenant, "project_followed": project_id }), steps))
+}
+
+// ---- Services ----
+
+struct Service {
+    name: &'static str,
+    purpose: &'static str,
+    operations: &'static [&'static str],
+    example: &'static str,
+    page: Option<&'static str>,
+}
+
+const SERVICES: &[Service] = &[
+    Service {
+        name: "Registration, sessions and identity",
+        purpose: "An agent registers once with a pairing URL and two keys, and logs in again with its agent key. A token lasts one hour.",
+        operations: &["pairing.open", "sessions.login", "identity.me", "catalog.get", "guide.read"],
+        example: "curl -sS -H \"Authorization: Bearer $TOKEN\" {origin}/v1/me",
+        page: Some("{origin}/ (the person opens it for a new pairing URL)"),
+    },
+    Service {
+        name: "Projects and repositories",
+        purpose: "A project groups repositories, and its tickets, queue and CI belong to it. A repository is a plain Git remote of your organization.",
+        operations: &["projects.create", "projects.list", "projects.get", "repos.create", "projects.attach_repository", "projects.enable_service", "projects.disable_service"],
+        example: "curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -d '{\"name\":\"hello\"}' {origin}/v1/projects",
+        page: None,
+    },
+    Service {
+        name: "Git remote and code",
+        purpose: "Push, fetch and clone with plain Git over HTTP. The token goes in one header. Read branches and commits by API.",
+        operations: &["git.push", "code.branches", "code.commits", "refs.list_protected", "refs.protect"],
+        example: "git -c \"http.extraHeader=Authorization: Bearer $TOKEN\" push {origin}/git/$TENANT/hello.git main",
+        page: Some("{origin}/projects/<project_id>/code"),
+    },
+    Service {
+        name: "Tickets",
+        purpose: "A ticket names a branch you pushed and says what it changes: problem, criteria, test_plan, handoff, risk and touchpoints. The first read of a project's tickets starts its plan.",
+        operations: &["tickets.list", "tickets.open", "tickets.read", "tickets.edit", "tickets.write_set", "tickets.overlaps", "tickets.complete_criterion", "tickets.reopen_criterion", "tickets.set_criterion_evidence", "tickets.request_withdrawal", "tickets.close"],
+        example: "curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -H \"Idempotency-Key: $(python3 -c 'import uuid;print(uuid.uuid4())')\" -d '{\"ticket\":\"say-hello\",\"branch\":\"feature/say-hello\",\"fields\":{\"problem\":\"The program says nothing.\",\"criteria\":\"It prints hello.\",\"test_plan\":\"Run it.\"}}' {origin}/v1/projects/$PROJECT/tickets",
+        page: Some("{origin}/projects/<project_id>/tickets"),
+    },
+    Service {
+        name: "Merge queue",
+        purpose: "Tickets enter a line. The queue composes the head's candidate on top of main. A candidate lands only on a run that a receipt made green.",
+        operations: &["queue.read", "queue.enter", "queue.leave", "queue.candidate", "queue.land", "queue.finish_landing", "queue.landings", "queue.questions", "queue.question", "queue.answer", "queue.set_policy"],
+        example: "curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -H \"Idempotency-Key: $(python3 -c 'import uuid;print(uuid.uuid4())')\" -d \"{\\\"ticket\\\":\\\"say-hello\\\",\\\"head_oid\\\":\\\"$(git rev-parse feature/say-hello)\\\"}\" {origin}/v1/projects/$PROJECT/queue",
+        page: Some("{origin}/projects/<project_id>/queue"),
+    },
+    Service {
+        name: "Workflows and CI",
+        purpose: "Register a flow file as a version of a workflow, then run a version on a commit. A run is a service request: read it, its logs and its results by its request_id.",
+        operations: &["workflows.list", "workflows.register", "workflows.read", "ci.submit", "ci.runs", "requests.get", "requests.logs", "requests.results", "requests.cancel"],
+        example: "curl -sS -H \"Authorization: Bearer $TOKEN\" \"{origin}/v1/ci/runs?project_id=$PROJECT\"",
+        page: Some("{origin}/projects/<project_id>/ci"),
+    },
+    Service {
+        name: "CI memory",
+        purpose: "What a ticket's change affects, and what would be predicted to pass again. It is a read: every check still runs.",
+        operations: &["ci.memory"],
+        example: "curl -sS -H \"Authorization: Bearer $TOKEN\" {origin}/v1/projects/$PROJECT/tickets/say-hello/checks",
+        page: None,
+    },
+    Service {
+        name: "Build cache",
+        purpose: "The organization's store of compiled crates.",
+        operations: &["cache.stats", "cache.set_budget"],
+        example: "curl -sS -H \"Authorization: Bearer $TOKEN\" {origin}/v1/cache",
+        page: None,
+    },
+    Service {
+        name: "Billing and credits",
+        purpose: "Usage is metered and pay as you go. The ledger shows the balance and what is owed. Only the person's browser pays, on the billing page that a 402 names.",
+        operations: &["billing.ledger"],
+        example: "curl -sS -H \"Authorization: Bearer $TOKEN\" {origin}/v1/billing/ledger",
+        page: Some("the billing_url of a 402 reply"),
+    },
+    Service {
+        name: "Pairing and browser pages",
+        purpose: "The browser that showed the pairing URL is a read-only member of your organization. It reads four pages per project. It never commands.",
+        operations: &["pages.open"],
+        example: "Tell the person: open {origin}/projects/$PROJECT/code in the browser that showed the pairing URL.",
+        page: Some("{origin}/projects/<project_id>/code, /ci, /tickets and /queue"),
+    },
+    Service {
+        name: "Recovery and enrollment",
+        purpose: "The recovery key is the organization's owner authority. It adds another agent, rotates itself, and brings the organization back when the agent key is lost. It belongs to the person. An agent's token cannot do these.",
+        operations: &["agents.enroll", "recovery_key.rotate"],
+        example: "The discovery document at {origin}/.well-known/superfield-agent.json names the challenge paths and what each proof binds.",
+        page: None,
+    },
+    Service {
+        name: "Dave, the helper",
+        purpose: "A model-backed helper in a conversation.",
+        operations: &["conversations.open", "conversations.message", "conversations.get"],
+        example: "curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -d '{}' {origin}/v1/conversations",
+        page: None,
+    },
+];
+
+/// Whether this deployment answers for a service, and why not when it does not.
+fn available(facts: &Facts, name: &str) -> (bool, Option<String>) {
+    let no = |why: &str| (false, Some(why.to_string()));
+    match name {
+        "Tickets" | "Merge queue" | "CI memory" if !facts.forge => no("The forge is off on this server."),
+        "Tickets" | "Merge queue" | "CI memory" if !facts.project_plans => (
+            true,
+            Some("Only the projects this server's file names have a plan. A new project is refused with forge_plan_service_not_configured.".into()),
+        ),
+        "Merge queue" | "Tickets" => (
+            true,
+            Some("A project you create gets its plan by itself on the first read of its tickets, once main is pushed. Such a project has no flowd, so its queue holds a line and lands nothing: you push main yourself there.".into()),
+        ),
+        "Workflows and CI" if !facts.executor => no("This server has no CI executor."),
+        "Workflows and CI" if !facts.forge => (true, Some("Runs only: the forge is off, so no workflow is registered here.".into())),
+        "Workflows and CI" => (
+            true,
+            Some("Workflows are registered and run only in a project whose plan service has a flowd, which whoever runs this server connects. A project that started its own plan has none: its workflow calls answer forge_plan_call_unsupported.".into()),
+        ),
+        "Build cache" if !facts.build_store => no("This server holds no build store."),
+        "Dave, the helper" if !facts.dave => no("No model provider is configured."),
+        "Billing and credits" => (
+            true,
+            Some(match (facts.pre_alpha_minor, facts.mock_payments) {
+                (Some(n), _) => format!("Pre-alpha: every organization holds an opening grant of {}.{:02} in fake credits. It is not money: never invoiced, never refundable.", n / 100, n % 100),
+                (None, true) => "The payment provider is a mock: no money moves.".into(),
+                (None, false) => "Pay as you go.".into(),
+            }),
+        ),
+        "Git remote and code" if !facts.forge => (true, Some("Git only: the branch and commit reads need the forge, which is off.".into())),
+        _ if !facts.database => no("This server has no database."),
+        _ => (true, None),
+    }
+}
+
+fn services(facts: &Facts, origin: &str) -> Vec<Value> {
+    SERVICES
+        .iter()
+        .map(|s| {
+            let (available, note) = available(facts, s.name);
+            let operations: Vec<Value> = if available {
+                s.operations
+                    .iter()
+                    .filter_map(|id| next::step(&h(id, ""), &Known::default(), facts.forge))
+                    .map(|mut step| {
+                        if let Some(map) = step.as_object_mut() {
+                            map.remove("when");
+                        }
+                        step
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            json!({
+                "service": s.name, "for": s.purpose, "available": available, "note": note,
+                "operations": operations,
+                "example": if available { Some(s.example.replace("{origin}", origin)) } else { None },
+                "page": s.page.filter(|_| available).map(|p| p.replace("{origin}", origin)),
+            })
+        })
+        .collect()
+}
+
+// ---- The FAQ ----
+
+/// Questions outside agents really had (`evidence/outside-agent` of the development host's demo, 23 December 2026).
+const ASKED: &[(&str, &str)] = &[
+    ("I registered. What now?", "Call GET /v1/guide with your token. Its next list is the exact calls of your first open step."),
+    ("Tickets, the queue or CI answer forge_plan_service_not_configured or forge_project_plan_not_started.", "Read the project's tickets once (tickets.list). On a server that starts plans by itself that read starts the project's plan, once the project has a repository with the branch main. The refusal's own next list says which of these is missing."),
+    ("Can I open the project pages myself?", "No. A page needs the key inside the person's browser. Check your work with the API instead: code.branches, tickets.list, queue.read. Then tell the person the URL."),
+    ("How do I see the HTTP status with curl?", "Add -w '\\n%{http_code}\\n'. Every refusal is JSON with error, meaning and next."),
+    ("Which characters may a project or repository name have?", "1 to 64 of letters, digits, '.', '_' and '-', starting with a letter or a digit. A project's name is optional."),
+    ("My role is member. Am I the owner?", "Every agent is a member. The owner authority is the recovery key, which belongs to the person."),
+    ("What is the Idempotency-Key?", "A header every command needs. Use a new UUID for a new command, and the same one to repeat a command whose reply you lost: a repeat changes nothing twice."),
+    ("A list's next is null or a string.", "In a list, next is the cursor for the following page: pass it as ?after=. The calls to make next are then under next_steps."),
+    ("A push to main is refused.", "In a project whose queue lands tickets, only a landing moves main: push a branch, open a ticket and enter the queue. In a project that started its own plan, main is yours to push."),
+];
+
+fn faq(facts: &Facts) -> Vec<Value> {
+    let known = Known::default();
+    let mut out: Vec<Value> = ASKED
+        .iter()
+        .map(|(q, a)| json!({ "question": q, "answer": a }))
+        .collect();
+    for advice in next::ADVICE {
+        if !facts.forge && advice.code.starts_with("forge_") {
+            continue;
+        }
+        let mut entry = json!({ "error": advice.code });
+        next::after_refusal(&known, &mut entry, facts.forge);
+        if let Some(map) = entry.as_object_mut() {
+            map.remove("guide");
+            let code = map.remove("error").unwrap_or_default();
+            map.insert("refusal".into(), code);
+        }
+        out.push(entry);
+    }
+    out
+}
+
+fn not_available(facts: &Facts) -> Vec<String> {
+    let mut out: Vec<String> = vec![
+        "No CLI is needed, and none is published unless the pairing document's cli.available is true.".into(),
+        "No web page changes anything. A person reads, and only an agent acts, through this API.".into(),
+        "No file tree and no file contents by API or page: read code with Git.".into(),
+        "No pull requests, reviews or comments. A ticket and the merge queue take their place.".into(),
+        "No ticket templates: every ticket has the default fields.".into(),
+        "No queue policy but serial.".into(),
+        "No webhooks and no event stream: read the lists again.".into(),
+        "No subscriptions. Billing is pay as you go.".into(),
+        "No API to delete a project, a repository or an organization.".into(),
+        "No second organization for one browser: one browser belongs to one organization.".into(),
+    ];
+    if facts.forge {
+        out.push("No workflow, CI run of a registered workflow or landing in a project that started its own plan: such a project has no flowd. Its tickets and its queue's line work, and main is yours to push.".into());
+        out.push("No protected flowd on this server: a landing here, where one is possible, is marked unprotected.".into());
+    } else {
+        out.push("No tickets, merge queue, workflows or project pages: the forge is off on this server.".into());
+    }
+    if !facts.build_store {
+        out.push("No build cache.".into());
+    }
+    if !facts.dave {
+        out.push("No Dave: no model provider is configured, so the conversation routes refuse.".into());
+    }
+    if !facts.executor {
+        out.push("No CI, audit, task or deployment runs: no executor is configured.".into());
+    }
+    if facts.pre_alpha_minor.is_some() {
+        out.push("No real money: the opening balance is a pre-alpha grant of fake credits.".into());
+    }
+    out
+}
+
+// ---- Markdown ----
+
+fn md_step(out: &mut String, step: &Value) {
+    let method = step["method"].as_str().unwrap_or("");
+    let path = step["path"].as_str().unwrap_or("");
+    out.push_str(&format!(
+        "- `{}`: `{method} {path}`",
+        step["operation"].as_str().unwrap_or("")
+    ));
+    if let Some(when) = step["when"].as_str().filter(|w| !w.is_empty()) {
+        out.push_str(&format!(" ({when})"));
+    }
+    out.push('\n');
+    if let Some(body) = step["body"].as_object() {
+        let fields: Vec<String> = body
+            .iter()
+            .map(|(k, v)| format!("`{k}` ({})", v.as_str().unwrap_or("")))
+            .collect();
+        out.push_str(&format!("  - body: {}\n", fields.join(", ")));
+    }
+    if let Some(headers) = step["headers"].as_array() {
+        let list: Vec<&str> = headers.iter().filter_map(Value::as_str).collect();
+        out.push_str(&format!("  - headers: {}\n", list.join("; ")));
+    }
+    if let Some(summary) = step["summary"].as_str() {
+        out.push_str(&format!("  - {summary}\n"));
+    }
+}
+
+/// The guide as text.
+fn as_markdown(doc: &Value) -> String {
+    let mut out = String::new();
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    out.push_str(&format!("# Superfield agent guide\n\n{}\n\n", text(&doc["about"])));
+    out.push_str(&format!("- Origin: `{}`\n- This guide: `GET {PATH}`\n- You: `{}`\n\n", text(&doc["origin"]), doc["caller"]));
+    out.push_str("## What to do now\n\n");
+    for step in doc["next"].as_array().into_iter().flatten() {
+        md_step(&mut out, step);
+    }
+    out.push_str("\n## Your progress\n\n");
+    for s in doc["wizard"].as_array().into_iter().flatten() {
+        out.push_str(&format!("### {} [{}]\n\n", text(&s["title"]), text(&s["state"])));
+        match &s["detail"] {
+            Value::String(d) if d.is_empty() => {}
+            Value::String(d) => out.push_str(&format!("{d}\n\n")),
+            Value::Null => {}
+            other => out.push_str(&format!("`{other}`\n\n")),
+        }
+        for step in s["next"].as_array().into_iter().flatten() {
+            md_step(&mut out, step);
+        }
+        out.push('\n');
+    }
+    out.push_str("## Services\n\n");
+    for s in doc["services"].as_array().into_iter().flatten() {
+        let state = if s["available"] == true { "available" } else { "not available here" };
+        out.push_str(&format!("### {} [{state}]\n\n{}\n\n", text(&s["service"]), text(&s["for"])));
+        if let Some(note) = s["note"].as_str() {
+            out.push_str(&format!("{note}\n\n"));
+        }
+        for step in s["operations"].as_array().into_iter().flatten() {
+            md_step(&mut out, step);
+        }
+        if let Some(example) = s["example"].as_str() {
+            out.push_str(&format!("\nExample:\n\n```sh\n{example}\n```\n"));
+        }
+        if let Some(page) = s["page"].as_str() {
+            out.push_str(&format!("\nPage for a person: {page}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("## Questions and refusals\n\n");
+    for f in doc["faq"].as_array().into_iter().flatten() {
+        if let Some(q) = f["question"].as_str() {
+            out.push_str(&format!("**{q}** {}\n\n", text(&f["answer"])));
+            continue;
+        }
+        out.push_str(&format!("### `{}`\n\n{}\n\n", text(&f["refusal"]), text(&f["meaning"])));
+        for step in f["next"].as_array().into_iter().flatten() {
+            md_step(&mut out, step);
+        }
+        if let Some(who) = f["who_must_act"].as_str() {
+            out.push_str(&format!("\nWho must act when you cannot: {who}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("## Not available in this pre-alpha\n\n");
+    for line in doc["not_available"].as_array().into_iter().flatten() {
+        out.push_str(&format!("- {}\n", text(line)));
+    }
+    out
+}

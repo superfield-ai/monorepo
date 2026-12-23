@@ -39,6 +39,7 @@ use superfield_platform::forge::members::{
     require_project_reader, BrowserRole, Command, Member, PairedBrowser, ReaderGrant,
 };
 use superfield_platform::forge::pages::{self, LandedRow, Nav, PageRows};
+use superfield_platform::forge::plan_client::HostedPlanClient;
 use superfield_platform::forge::queue::{
     Candidate, Landed, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy, SharpEngine,
 };
@@ -110,9 +111,28 @@ pub async fn worker_op(config: &Config, forge: &Arc<ForgeConfig>, mut call: Call
                 engine: SharpEngine { repos },
             };
             // Every step blocks: the database, `git`, Sharp and the plan service.
-            dave::blocking(move || forge.answer(op.strip_prefix("forge.").unwrap_or(""), &input))
-                .await
-                .unwrap_or_else(|refusal| refusal)
+            dave::blocking(move || {
+                let op = op.strip_prefix("forge.").unwrap_or("");
+                let (status, mut doc) = forge.answer(op, &input).unwrap_or_else(|refusal| refusal);
+                // Every answer says what the agent can call next (`next.rs`, owner decision 16). A page is for a
+                // browser and holds no such list.
+                if op != "page" {
+                    let known = crate::next::Known {
+                        project: input["project"].as_str(),
+                        ticket: input["ticket"].as_str().or(input["body"]["ticket"].as_str()),
+                        tenant: input["owner"].as_str(),
+                        repository: input["name"].as_str(),
+                    };
+                    if status < 300 {
+                        crate::next::after_success(op, &known, &mut doc, true);
+                    } else {
+                        crate::next::after_refusal(&known, &mut doc, true);
+                    }
+                }
+                Ok((status, doc))
+            })
+            .await
+            .unwrap_or_else(|refusal| refusal)
         }
         (_, _, Err(_)) => dave::fail(400, "bad_request"),
         // Without a database there is no tenant to answer for and no audit log.
@@ -592,15 +612,44 @@ impl Forge {
         })
     }
 
+    /// Give `project` its own plan service when the forge's file does not name it and `project_plans` is on (owner
+    /// decision 15, `forge::project_plans`). It asks the database only for a project the file does not name.
+    fn provision(&self, project: &ProjectRef) -> Result<(), ForgeError> {
+        if self.config.names(project) || !self.config.starts_project_plans() {
+            return Ok(());
+        }
+        let unavailable = || ForgeError::Refused {
+            status: 503,
+            code: "forge_unavailable".to_string(),
+            detail: "the database gave no answer. Send the call again".to_string(),
+            retryable: true,
+        };
+        let repositories = self.repositories(project).map_err(|_| unavailable())?;
+        self.config
+            .provision(project, &repositories, &self.code.repos)
+    }
+
+    /// The project's plan service, started first when it is one of this worker's own.
+    fn plan(&self, project: &ProjectRef) -> Result<std::sync::Arc<HostedPlanClient>, ForgeError> {
+        self.provision(project)?;
+        self.config.plan(project)
+    }
+
+    /// The name of the repository the project's tickets are about.
+    fn ticket_repository_name(&self, project: &ProjectRef) -> Result<String, ForgeError> {
+        self.provision(project)?;
+        self.config.repository(project)
+    }
+
     /// The repository a project's tickets are about. The configuration names it, and it must still be the project's.
     fn ticket_repository(&self, project: &ProjectRef) -> Result<RepoRef, Answer> {
-        let name = self.config.repository(project).map_err(refusal)?;
-        if !self.repositories(project)?.iter().any(|r| r == name) {
+        let name = self.ticket_repository_name(project).map_err(refusal)?;
+        if !self.repositories(project)?.iter().any(|r| *r == name) {
             return Err(dave::fail(409, "forge_ticket_repository_not_in_project"));
         }
         Ok(RepoRef {
             tenant: project.tenant,
-            name: name.to_string(),
+            name,
         })
     }
 
@@ -804,10 +853,8 @@ impl Forge {
             "workflows.read" => {
                 let digest = WorkflowDigest::parse(text(input, "digest"))
                     .ok_or_else(|| dave::fail(400, "invalid_workflow_version"))?;
-                let held = self
-                    .config
-                    .plan(project)
-                    .and_then(|plan| WorkflowRegistry::read(plan, project, &digest))
+                let held = self.plan(project)
+                    .and_then(|plan| WorkflowRegistry::read(plan.as_ref(), project, &digest))
                     .map_err(refusal)?;
                 json!({ "workflow": workflow_json(&held) })
             }
@@ -818,9 +865,7 @@ impl Forge {
                 json!({ "tickets": rows, "next": list.next })
             }
             "tickets.read" => {
-                let detail = self
-                    .config
-                    .plan(project)
+                let detail = self.plan(project)
                     .and_then(|plan| plan.detail(project, ticket))
                     .map_err(refusal)?;
                 let mut doc = ticket_json(&detail.ticket);
@@ -840,10 +885,8 @@ impl Forge {
             }
             "tickets.write_set" => {
                 let repo = self.ticket_repository(project)?;
-                let ticket = self
-                    .config
-                    .plan(project)
-                    .and_then(|plan| PlanStore::read(plan, project, ticket))
+                let ticket = self.plan(project)
+                    .and_then(|plan| PlanStore::read(plan.as_ref(), project, ticket))
                     .map_err(refusal)?;
                 let (base, head, set) = self.write_set(&repo, &ticket.branch).map_err(refusal)?;
                 json!({
@@ -857,7 +900,7 @@ impl Forge {
             }
             "tickets.overlaps" => self.overlaps(project, ticket)?,
             "queue.read" => {
-                let plan = self.config.plan(project).map_err(refusal)?;
+                let plan = self.plan(project).map_err(refusal)?;
                 let line = plan.line(project).map_err(refusal)?;
                 let policy = plan.policy(project).map_err(refusal)?;
                 let place: BTreeMap<String, usize> = line
@@ -881,9 +924,7 @@ impl Forge {
                 json!({ "policy": policy_json(policy), "entries": rows, "next": list.next })
             }
             "queue.candidate" => {
-                let found = self
-                    .config
-                    .plan(project)
+                let found = self.plan(project)
                     .and_then(|plan| plan.candidate(project, ticket))
                     .map_err(refusal)?;
                 // ctl's verdict is what ctl recorded. It is not a green: only a protected receipt makes one.
@@ -933,7 +974,7 @@ impl Forge {
                 json!({ "questions": rows, "next": list.next })
             }
             "queue.question" => {
-                let plan = self.config.plan(project).map_err(refusal)?;
+                let plan = self.plan(project).map_err(refusal)?;
                 let found = plan.question(project, ticket).map_err(refusal)?;
                 let mut doc = json!({ "question": found.as_ref().map(question_json) });
                 // A failed run parks a ticket too, and no answer brings it back. An agent has to see why it left.
@@ -958,7 +999,7 @@ impl Forge {
         after: Option<&str>,
         limit: usize,
     ) -> Result<(Listing<HeldWorkflow>, bool), ForgeError> {
-        let list = WorkflowRegistry::list(self.config.plan(project)?, project)?;
+        let list = WorkflowRegistry::list(self.plan(project)?.as_ref(), project)?;
         let page = page_of(list.workflows, after, limit, |w| w.workflow.digest.as_str())?;
         Ok((page, list.more))
     }
@@ -968,8 +1009,8 @@ impl Forge {
     /// says whether one can be asked for and whether the head commit has one.
     fn memory(&self, who: &Who, project: &ProjectRef, ticket: &str) -> Result<Value, Answer> {
         let repo = self.ticket_repository(project)?;
-        let plan = self.config.plan(project).map_err(refusal)?;
-        let ticket = PlanStore::read(plan, project, ticket).map_err(refusal)?;
+        let plan = self.plan(project).map_err(refusal)?;
+        let ticket = PlanStore::read(plan.as_ref(), project, ticket).map_err(refusal)?;
         let trunk = self.code.trunk(&repo).map_err(refusal)?.oid;
         let head = self.code.head_oid(&repo, &ticket.branch).map_err(refusal)?;
         // From where the branch left trunk, so what others landed since is not read as this change.
@@ -1108,7 +1149,7 @@ impl Forge {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Listing<Ticket>, ForgeError> {
-        let mut open = self.config.plan(project)?.open_tickets(project)?;
+        let mut open = self.plan(project)?.open_tickets(project)?;
         open.retain(|t| after.is_none_or(|after| t.id.as_str() > after));
         open.sort_by(|a, b| a.id.cmp(&b.id));
         page_of(open, None, limit, |t| &t.id)
@@ -1122,7 +1163,7 @@ impl Forge {
         project: &ProjectRef,
         after: Option<&str>,
     ) -> Result<Listing<Question>, ForgeError> {
-        let plan = self.config.plan(project)?;
+        let plan = self.plan(project)?;
         let in_line: BTreeSet<String> = plan.line(project)?.into_iter().map(|e| e.ticket).collect();
         let mut open = plan.open_tickets(project)?;
         open.retain(|t| {
@@ -1156,8 +1197,8 @@ impl Forge {
     /// silence is never read as independence.
     fn overlaps(&self, project: &ProjectRef, ticket: &str) -> Result<Value, Answer> {
         let repo = self.ticket_repository(project)?;
-        let plan = self.config.plan(project).map_err(refusal)?;
-        let mine = PlanStore::read(plan, project, ticket).map_err(refusal)?;
+        let plan = self.plan(project).map_err(refusal)?;
+        let mine = PlanStore::read(plan.as_ref(), project, ticket).map_err(refusal)?;
         let mut others = plan.open_tickets(project).map_err(refusal)?;
         others.retain(|t| t.id != mine.id);
         others.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1326,9 +1367,7 @@ impl Forge {
         if row.commit_oid != commit_oid {
             return Err(no_green("run_of_another_commit"));
         }
-        let resolved = self
-            .config
-            .plan(project)
+        let resolved = self.plan(project)
             .and_then(|plan| plan.resolve(project, workflow, commit_oid))
             .map_err(refusal)?;
         ProtectedGreen::prove(
@@ -1444,7 +1483,7 @@ impl Forge {
     ) -> Result<Answer, Answer> {
         let b: LandBody = body(input)?;
         let repo = self.ticket_repository(project)?;
-        let plan = self.config.plan(project).map_err(refusal)?;
+        let plan = self.plan(project).map_err(refusal)?;
         let candidate = plan
             .candidate(project, ticket)
             .map_err(refusal)?
@@ -1489,7 +1528,7 @@ impl Forge {
     ) -> Result<Answer, Answer> {
         let FinishBody { candidate_oid: oid } = body(input)?;
         let repo = self.ticket_repository(project)?;
-        let plan = self.config.plan(project).map_err(refusal)?;
+        let plan = self.plan(project).map_err(refusal)?;
         let begun = self
             .begun_landing(project, ticket, &oid)?
             .filter(|begun| begun.repository == repo.name && begun.commit_oid == oid)
@@ -1691,7 +1730,7 @@ impl Forge {
             }
             _ => {}
         }
-        let plan = self.config.plan(project).map_err(refusal)?;
+        let plan = self.plan(project).map_err(refusal)?;
         let at = |revision| TicketAt {
             id: ticket,
             revision,
@@ -1797,7 +1836,7 @@ impl Forge {
                 let b: EnterBody = body(input)?;
                 // The queue takes the commit the agent means, as the Superfield remote holds it.
                 let repo = self.ticket_repository(project)?;
-                let branch = PlanStore::read(plan, project, &b.ticket)
+                let branch = PlanStore::read(plan.as_ref(), project, &b.ticket)
                     .map_err(refusal)?
                     .branch;
                 let head = self.code.head_oid(&repo, &branch).map_err(refusal)?;
@@ -1937,9 +1976,7 @@ impl Forge {
                 rows.tickets = Some(shown(&mut nav, "more tickets", "after", list));
             }
             _ => {
-                let line = self
-                    .config
-                    .plan(&project)
+                let line = self.plan(&project)
                     .and_then(|plan| plan.line(&project))
                     .and_then(|line: Vec<QueueEntry>| {
                         page_of(line, after, MAX_ROWS, |e| &e.ticket)
@@ -2035,7 +2072,7 @@ pub(crate) fn configured_project(
     let held = c
         .query(
             "select 1 from repos where project_id = $1::uuid and tenant_id = $2::uuid and name = $3",
-            &[Some(&id.to_string()), Some(&tenant.to_string()), Some(name)],
+            &[Some(&id.to_string()), Some(&tenant.to_string()), Some(&name)],
         )
         .map_err(|e| e.to_string())?;
     if held.rows.is_empty() {

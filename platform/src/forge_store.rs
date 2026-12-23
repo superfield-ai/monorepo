@@ -117,7 +117,7 @@ fn sweep(pool: &Pool, forge: &ForgeConfig, code: &GitCodeReader, id: Uuid) -> Re
     // No connection is held while the plan service answers.
     let plan = forge.plan(&project).map_err(said)?;
     let freed = store
-        .free(|| live_set(code, plan, &project, &repo))
+        .free(|| live_set(code, plan.as_ref(), &project, &repo))
         .map_err(said)?;
     if freed.freed == 0 {
         return Ok(());

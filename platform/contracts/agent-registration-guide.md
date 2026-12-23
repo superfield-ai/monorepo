@@ -162,7 +162,8 @@ TENANT=$(echo "$ME" | field tenant_id)
 ```
 
 `GET /v1/me` answers your `agent_id`, `tenant_id`, `role` (`member`, as for every agent), `grants`, `pairing_address`, and `recovery_ready: true`.
-`GET /v1/catalog` with the same header lists every other operation you may call, with method and path.
+`GET /v1/catalog` with the same header lists every other operation you may call, with method, path and request schema.
+`GET /v1/guide` with the same header is the one document for everything after this text. See "After registration" below.
 
 ## Step 5. Log in again later
 
@@ -205,6 +206,42 @@ Clone and fetch work the same way, with the same header, from `{{ORIGIN}}/git/<t
 You cannot open this page yourself: it needs the key inside the person's browser.
 
 {{PAGES}}
+
+## After registration: the whole path, and where to look when you are stuck
+
+`GET {{ORIGIN}}/v1/guide` is the one call that always answers. Send your token with it. Add `Accept: text/markdown` for text.
+
+```sh
+curl -sS -H "$AUTH" -H 'Accept: text/markdown' "$ORIGIN/v1/guide"
+```
+
+It returns four things:
+
+1. **Your progress**, read from the server now: registered, logged in, project, repository, first push, ticket, queue,
+   workflow, CI run, landing, the person's pages, credits. Each open step carries the exact calls that close it:
+   method, path, body fields and headers. Its `next` list is the calls of your first open step.
+2. **Every service** this server answers for, each with its operations, one example with `curl`, and the page a person
+   can open: the Git remote, projects and repositories, tickets, the merge queue, workflows and CI, billing and credits,
+   the browser pages, recovery and enrollment.
+3. **Every refusal code**, with what it means and what you call to get past it.
+4. **What this server does not have**, so that you do not search for it.
+
+The rule of this API: every forge reply carries `next`, the calls that make sense now, and `guide`, this path. A list
+whose own `next` is a page cursor carries them as `next_steps`. Every refusal carries `meaning` and `next`: what you
+can do yourself, as exact calls. Only when you can do nothing does it carry `who_must_act`. You are never asked to wait
+for somebody without being told who, and how to ask.
+
+The path after step 6, in short. Each call is in the guide and in `GET /v1/catalog` with its body:
+
+1. Push the branch `main`, then one branch per change.
+2. `GET /v1/projects/<project_id>/tickets`. The first read starts the project's plan. No one has to set anything up.
+3. `POST /v1/projects/<project_id>/tickets` opens a ticket for a branch you pushed.
+4. `POST /v1/projects/<project_id>/queue` enters the ticket in the merge queue.
+5. `GET /v1/projects/<project_id>/queue/candidates/<ticket>` shows the candidate and its runs.
+   `POST /v1/projects/<project_id>/queue/<ticket>/land` lands it on a run that has `lands: true`.
+6. `GET /v1/billing/ledger` shows your balance.
+
+Every command (`POST`) of steps 3 to 5 needs the header `Idempotency-Key` with a new UUID.
 
 ## The recovery key
 
