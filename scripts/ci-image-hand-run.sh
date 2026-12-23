@@ -5,6 +5,7 @@
 #   bash scripts/ci-image-hand-run.sh seed            # once per host, on the host, with network
 #   bash scripts/ci-image-hand-run.sh warm-store [-p <package>...]   # after each merge to main, from the warm worktree
 #   bash scripts/ci-image-hand-run.sh <command...>    # in the image, such as: bash scripts/ci-gates.sh docs
+#   bash scripts/ci-image-hand-run.sh proof-ids       # print "<tree id> <image id>", the pair a run's proofs carry
 #
 # Run it from the worktree or checkout under test. Build the image first: docker build -t monorepo-ci -f ci/Dockerfile .
 # The build dir ~/tmp/monorepo-ci-user/<worktree name> is kept between runs of one worktree, so its target/ is
@@ -28,13 +29,18 @@
 #
 # Result reuse on an identical tree (docs/engineering-strategy.md section 4, gate-steps-reuse-proofs-for-identical-trees).
 # A run computes the tree id of the worktree, uncommitted and untracked files included (a temporary index, git add -A,
-# git write-tree), and the monorepo-ci image id. It passes both to the container as GATE_TREE_ID and GATE_IMAGE_ID and
+# git write-tree: scripts/gate-proofs.py tree-id), and the monorepo-ci image id. It passes both to the container as GATE_TREE_ID and GATE_IMAGE_ID and
 # mounts the proof store of that pair, ~/tmp/monorepo-gate-proofs/<tree>-<image>/, read-only at the same path
 # (GATE_PROOF_DIR). scripts/ci-gates.sh then reuses each step a proof there covers. After the container exits, this
 # script keeps the run's output as gate.log in the run's log directory and writes one proof for each proof-eligible
 # step that ended ok (scripts/gate-proofs.py). A failed step writes nothing, a test step that executed no test writes
 # nothing, and the container never writes the store. CI_FULL=1 reaches the container and mounts no store, so nothing
-# is reused, but its passing steps still write proofs.
+# is reused, but its passing steps still write proofs. A tree that changed while the run went on gets no proof.
+#
+# A package run. scripts/gate-packages.sh names its plan file in GATE_PACKAGE_PLAN. The command's stderr then joins its
+# stdout inside the container, because cargo names each test binary on stderr and the binary prints its result on
+# stdout: as two streams they reach the log out of order. After the run, one proof is written for each test binary that
+# passed (scripts/gate-proofs.py write-binaries), in the same store.
 set -euo pipefail
 
 if [ $# -eq 0 ]; then
@@ -45,6 +51,20 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 d=$HOME/tmp/monorepo-ci-user/$(basename "$PWD")
 name=$(basename "$PWD")
+gate_tree_id() { python3 "$PWD/scripts/gate-proofs.py" tree-id 2>/dev/null || true; }
+gate_image_id() {
+    local id
+    id=$(docker image inspect --format '{{.Id}}' monorepo-ci 2>/dev/null) || return 0
+    id=${id#sha256:}
+    case "$id" in *[!0-9a-f]*) ;; *) printf '%s' "$id" ;; esac
+}
+if [ "$1" = proof-ids ] && [ $# -eq 1 ]; then
+    tree_id=$(gate_tree_id)
+    image_id=$(gate_image_id)
+    [ -n "$tree_id" ] && [ -n "$image_id" ] || exit 1
+    printf '%s %s\n' "$tree_id" "$image_id"
+    exit 0
+fi
 # The user's melt image store, found as melt testpg finds it (melt-runtime src/plain.rs, base_dir).
 images=${MELT_TEST_RUNTIME_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/melt}/images
 mkdir -p "$d/home" "$d/target" "$d/melt/images" "$d/rustc-store"
@@ -202,28 +222,11 @@ if [ "$warm" = 1 ]; then
     set -- cargo test --locked --offline "$@" --no-run
 fi
 
-# The tree id of the worktree with every uncommitted and untracked file included, from a temporary index. Ignored
-# files are not part of it. Prints nothing when git cannot say.
-gate_tree_id() {
-    local idx=$d/.gate-proof-index.$$ src tree=""
-    rm -f "$idx"
-    src=$(git rev-parse --path-format=absolute --git-path index) || return 0
-    if [ -f "$src" ]; then cp "$src" "$idx" || return 0; fi
-    if GIT_INDEX_FILE=$idx git add -A . >/dev/null 2>&1; then
-        tree=$(GIT_INDEX_FILE=$idx git write-tree 2>/dev/null) || tree=""
-    fi
-    rm -f "$idx"
-    printf '%s' "$tree"
-}
-
 image=monorepo-ci
 proof_dir=""
 if [ "$warm" = 0 ]; then
     tree_id=$(gate_tree_id)
-    image_id=$(docker image inspect --format '{{.Id}}' monorepo-ci 2>/dev/null) || image_id=""
-    image_id=${image_id#sha256:}
-    case "$tree_id" in *[!0-9a-f]*) tree_id="" ;; esac
-    case "$image_id" in *[!0-9a-f]*) image_id="" ;; esac
+    image_id=$(gate_image_id)
     if [ -n "$tree_id" ] && [ -n "$image_id" ]; then
         # The run uses the image it measured, so a rebuild during the run cannot put two images under one proof.
         image=sha256:$image_id
@@ -238,6 +241,9 @@ if [ "$warm" = 0 ]; then
     fi
 fi
 if [ -n "${CI_FULL:-}" ]; then args+=(-e CI_FULL="$CI_FULL"); fi
+# scripts/ci-gates.sh in the container never keeps proofs of its own: this script does, under the image's id.
+args+=(-e CI_HOST_PROOFS=off)
+if [ -n "${GATE_PACKAGE_PLAN:-}" ]; then set -- bash -c 'exec "$@" 2>&1' package-run "$@"; fi
 
 if [ -z "$proof_dir" ]; then
     docker run "${args[@]}" "$image" "$@"
@@ -251,6 +257,16 @@ set +e
 docker run "${args[@]}" "$image" "$@" | tee "$gate_log"
 rc=${PIPESTATUS[0]}
 set -e
-python3 "$PWD/scripts/gate-proofs.py" write "$gate_log" "$proof_dir" "$tree_id" "$image_id" "$run_time" ||
-    echo "ci-image-hand-run: could not write the step proofs" >&2
+if [ "$(gate_tree_id)" != "$tree_id" ]; then
+    echo "ci-image-hand-run: the tree changed during the run, so it writes no proof" >&2
+elif [ -n "${GATE_PACKAGE_PLAN:-}" ]; then
+    python3 "$PWD/scripts/gate-proofs.py" write-binaries --plan "$GATE_PACKAGE_PLAN" --log "$gate_log" \
+        --root "$HOME/tmp/monorepo-gate-proofs" --tree "$tree_id" --toolchain "$image_id" --time "$run_time" \
+        --target-dir "$d/target" --rc "$rc" ||
+        echo "ci-image-hand-run: could not write the test binary proofs" >&2
+    exit "$rc"
+else
+    python3 "$PWD/scripts/gate-proofs.py" write "$gate_log" "$proof_dir" "$tree_id" "$image_id" "$run_time" ||
+        echo "ci-image-hand-run: could not write the step proofs" >&2
+fi
 exit "$rc"
