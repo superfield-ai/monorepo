@@ -9,7 +9,9 @@
 //!    last second and the comparisons of each step ([`check_approval`]).
 //! 2. **The log.** flowd then reads its own shadow log. For every step the log must show exactly the comparisons
 //!    the record names, at least [`MIN_SAMPLE_SECS`] apart from first to last, with no miss since the sample began
-//!    ([`admit_enforcement`]). A miss the operator cleared is still a miss here. An unreadable record refuses.
+//!    ([`admit_enforcement`]). A miss the operator cleared is still a miss here. An unreadable record refuses. So does a
+//!    predicted reuse with no recorded result, unless flowd's own attempt record shows that the step never started or
+//!    exited with 0 ([`unresolved`]).
 //! 3. **The request.** Each request checks every precondition of chapter 7 again for every required step. One
 //!    unknown runs the whole gate. Only a protected install signs, and it signs a `flowd.reuse-receipt.v1` that
 //!    names the source run and the fingerprint.
@@ -34,7 +36,8 @@ use forge_flowd_protocol::forge_host::{
     ReuseAnswer, ReuseReceipt, ReuseReceiptPayload, ReuseRequest, REUSED, REUSE_RECEIPT_SCHEMA,
 };
 use forge_flowd_protocol::{
-    ExecutionSpec, GateFlowPin, InstallProfile, ProtocolError, RegisteredProject,
+    AttemptRecord, ExecutionSpec, GateFlowPin, InstallProfile, OperationId, ProtocolError,
+    RegisteredProject,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -124,10 +127,12 @@ pub(crate) fn check_approval(grant: &ReuseGrant, now: u64) -> Result<(), String>
     Ok(())
 }
 
-/// Admit every `mode: enforce` entry, or refuse the start by name. `storage_dir` holds this flowd's shadow log.
+/// Admit every `mode: enforce` entry, or refuse the start by name. `storage_dir` holds this flowd's shadow log, and
+/// `attempt` reads its durable record of an attempt.
 pub fn admit_enforcement(
     grants: &[ReuseGrant],
     storage_dir: &Path,
+    attempt: &dyn Fn(OperationId) -> Option<AttemptRecord>,
     profile: InstallProfile,
     now: u64,
 ) -> Result<Vec<EnforcedProject>, String> {
@@ -144,7 +149,7 @@ pub fn admit_enforcement(
         let Some(approval) = &grant.owner_approval else {
             return Err(refuse(ENFORCE_REFUSED.into()));
         };
-        check_log(approval, storage_dir)
+        check_log(approval, storage_dir, attempt)
             .map_err(|why| refuse(format!("{ENFORCE_REFUSED}. {why}")))?;
         admitted.push(EnforcedProject {
             project_id: id.clone(),
@@ -155,7 +160,11 @@ pub fn admit_enforcement(
 }
 
 /// Whether the shadow log shows the approved sample, with no miss since it began.
-fn check_log(approval: &OwnerApproval, storage_dir: &Path) -> Result<(), String> {
+fn check_log(
+    approval: &OwnerApproval,
+    storage_dir: &Path,
+    attempt: &dyn Fn(OperationId) -> Option<AttemptRecord>,
+) -> Result<(), String> {
     let project_id = &approval.project_id;
     let sample = &approval.sample;
     for step in &approval.steps {
@@ -192,6 +201,21 @@ fn check_log(approval: &OwnerApproval, storage_dir: &Path) -> Result<(), String>
                     record.execution_id
                 ));
             }
+            if step.would_reuse.is_some() && step.passed.is_none() {
+                let attempt = attempt(record.execution_id);
+                // An attempt a restart cut off settles after this check, and a miss it then records stops the reuse.
+                let open = attempt.as_ref().is_some_and(|a| !a.state().is_terminal());
+                if record.decided_at > sample.to && open {
+                    continue;
+                }
+                if let Some(why) = unresolved(attempt.as_ref(), name) {
+                    return Err(format!(
+                        "A reuse of step {name} was predicted for execution {}, and no result is recorded: {why}. \
+                         It may have been a miss. With `mode: shadow` flowd starts",
+                        record.execution_id
+                    ));
+                }
+            }
             if record.decided_at > sample.to
                 || step.would_reuse.is_none()
                 || step.passed != Some(true)
@@ -218,6 +242,27 @@ fn check_log(approval: &OwnerApproval, storage_dir: &Path) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Why a predicted step with no result in the shadow log may have failed. `None` when flowd's own record of the attempt
+/// shows that the step never started, or that it exited with 0.
+fn unresolved(attempt: Option<&AttemptRecord>, step: &str) -> Option<String> {
+    let Some(attempt) = attempt else {
+        return Some("flowd holds no record of the attempt".into());
+    };
+    if !attempt.state().is_terminal() {
+        return Some(format!("the attempt is {}", attempt.state()));
+    }
+    let Some(ran) = attempt.steps.iter().find(|s| s.step_id == step) else {
+        return Some("the attempt names no such step".into());
+    };
+    if ran.started_at.is_none() || ran.exit_code == Some(0) {
+        return None;
+    }
+    Some(match ran.exit_code {
+        Some(code) => format!("the step exited with {code}"),
+        None => "the step started, and its outcome is lost".into(),
+    })
 }
 
 /// The folder of one step's misses. Neither id is a safe path component, so a digest names it.

@@ -692,6 +692,13 @@ impl AttemptEngine {
                     s.finished_at = Some(now);
                     s.status = AttemptStepStatus::Failed;
                 }
+                // The step failed, so a predicted reuse of it was a miss. After an exit of 0 nobody read the output, and
+                // that is no result.
+                if code.is_some_and(|c| c != 0) {
+                    if let Some(id) = record.steps.get(step).map(|s| s.step_id.clone()) {
+                        self.shadow_end(record.execution_id, &id, false);
+                    }
+                }
                 let cause = if code == Some(0) {
                     StopCause::Interrupted
                 } else {

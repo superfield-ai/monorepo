@@ -952,6 +952,7 @@ fn main() -> ExitCode {
     let reuse_enforced = match forge_flowd::reuse_enforce::admit_enforcement(
         &reuse_policy,
         &shadow_dir.unwrap_or_default(),
+        &|id| durable.as_ref()?.load_attempt(&id).ok().flatten(),
         install_profile,
         forge_flowd::config::unix_now(),
     ) {
