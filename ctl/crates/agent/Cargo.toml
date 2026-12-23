@@ -25,5 +25,7 @@ rustls-pemfile = "2"
 webpki-roots = "1.0.10"
 
 [dev-dependencies]
+# The per-test CA and server certificate of the TLS Vault double (`vault.rs`).
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 forge-test-skip = { path = "../test-skip" }
 forge-core = { path = "../core" }

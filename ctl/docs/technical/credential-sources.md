@@ -49,7 +49,8 @@ mounted as before.
 - **file** — a path on this host. Default resolution produces this kind.
 - **vault** — one field of one KV v2 secret, read with
   `GET /v1/<mount>/data/<path>` over `http://` (development servers) or
-  `https://` (rustls with the webpki roots plus `ca_file`). Auth is `token`
+  `https://` (rustls with the webpki roots plus `ca_file`). The TLS config names
+  ring as its crypto provider and installs no process-level one. Auth is `token`
   (literal, or `token_env`, default `$VAULT_TOKEN`) or `approle`
   (`POST /v1/auth/<mount>/login` with `role_id` and `secret_id` or
   `secret_id_env`, default `$VAULT_SECRET_ID`). One request per fetch,
@@ -159,8 +160,10 @@ login.
 
 - `crates/agent`: config parsing for every kind and refusal; Vault token,
   AppRole, chunked replies, refused read, missing field and unreachable server
-  against a loopback KV v2 double; the fetched file's mode, location, absence
-  under HOME, and removal on drop; the unconfined refusal; the ccsd probe.
+  against a loopback KV v2 double; an https fetch through a per-test `ca_file`
+  and the refusal of an untrusted certificate, against the same double over TLS;
+  the fetched file's mode, location, absence under HOME, and removal on drop; the
+  unconfined refusal; the ccsd probe.
 - `workctl`: the sandbox argv mounts the run's login directory, nothing under
   HOME; `work --dry-run` reports a vault source and refuses an unreachable one.
 - A real ccsd daemon cannot be exercised until it stores secrets; that gate is
