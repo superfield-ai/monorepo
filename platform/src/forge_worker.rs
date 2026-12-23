@@ -379,6 +379,12 @@ struct AnswerBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LandingWorkflowBody {
+    workflow_version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyBody {
     policy: String,
     #[serde(default)]
@@ -1368,7 +1374,7 @@ impl Forge {
             return Err(no_green("run_of_another_commit"));
         }
         let resolved = self.plan(project)
-            .and_then(|plan| plan.resolve(project, workflow, commit_oid))
+            .and_then(|plan| plan.resolve(project, &workflow, commit_oid))
             .map_err(refusal)?;
         ProtectedGreen::prove(
             project,
@@ -1409,7 +1415,7 @@ impl Forge {
             .map_err(dave::pg)?;
         // With none configured no run lands anything.
         let landing = self.config.landing_workflow(project).ok();
-        let landing = landing.map(WorkflowDigest::as_str);
+        let landing = landing.as_ref().map(WorkflowDigest::as_str);
         let named = |row: &[Option<String>]| landing.is_some() && row[3].as_deref() == landing;
         let manifests: Vec<&str> = r
             .rows
@@ -1882,6 +1888,22 @@ impl Forge {
                     .set_policy(&by, project, policy, b.lock_out_older_forgectl)
                     .map_err(refusal)?;
                 (200, json!({ "policy": policy_json(set) }))
+            }
+            // Owner decision 21: the project's agent chooses the workflow whose green lands a candidate. It must be one
+            // the project registered, which the plan service answers from flowd.
+            "queue.set_landing_workflow" => {
+                let b: LandingWorkflowBody = body(input)?;
+                let digest = WorkflowDigest::parse(&b.workflow_version)
+                    .ok_or_else(|| dave::fail(400, "invalid_workflow_version"))?;
+                let held = WorkflowRegistry::read(plan.as_ref(), project, &digest).map_err(refusal)?;
+                self.record(op, &by, project, input)?;
+                self.config
+                    .set_landing_workflow(project, &digest)
+                    .map_err(refusal)?;
+                (
+                    200,
+                    json!({ "landing_workflow": workflow_json(&held), "trunk": "only a landing moves main from now on" }),
+                )
             }
             _ => return Err(dave::fail(404, "unknown_operation")),
         };

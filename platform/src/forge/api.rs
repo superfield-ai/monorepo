@@ -399,6 +399,15 @@ pub const OPERATIONS: &[ForgeOp] = &[
         Some("forge.queue.policy"),
         "Set the project's queue policy. Needs an Idempotency-Key header.",
     ),
+    command(
+        "queue.set_landing_workflow",
+        "queue",
+        "/v1/projects/:id/queue/landing-workflow",
+        "config::ForgeConfig::set_landing_workflow",
+        GIT_WRITE,
+        Some("forge.queue.landing_workflow"),
+        "Choose the registered workflow whose green run lands a candidate of this project. From then on only a landing moves main. Needs an Idempotency-Key header.",
+    ),
     // Cache.
     read(
         "cache.stats",

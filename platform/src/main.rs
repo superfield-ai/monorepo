@@ -270,9 +270,17 @@ async fn run_worker() -> BoxResult<()> {
     );
     // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): the projects whose forge configuration takes an
     // unprotected flowd receipt. Empty unless the operator wrote `prototype_only_accept_unprotected_flowd_receipt`.
-    let prototype_unprotected = ForgeConfig::from_env()?
+    let prototype_forge = ForgeConfig::from_env()?.map(Arc::new);
+    let prototype_unprotected = prototype_forge
+        .as_ref()
         .map(|f| f.prototype_unprotected_projects())
         .unwrap_or_default();
+    // The same for a project that gets its plan service later (owner decision 21): asked at each receipt.
+    let prototype_rule: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |project: &str| {
+        prototype_forge
+            .as_ref()
+            .is_some_and(|f| f.prototype_accepts_unprotected_receipt(project))
+    });
     let (registry, challenges, ledger, payments, audit, dispatcher) =
         match registry::options_from_env() {
             Some(opts) => {
@@ -338,7 +346,8 @@ async fn run_worker() -> BoxResult<()> {
                                 .map_err(|e| format!("worker refuses to start: {e}"))?
                                 .with_audit(audit.clone())
                                 .with_ci_keys(ci_keys)
-                                .with_prototype_unprotected_projects(prototype_unprotected),
+                                .with_prototype_unprotected_projects(prototype_unprotected)
+                                .with_prototype_unprotected_rule(prototype_rule),
                         );
                         dispatch::spawn_loop(
                             d.clone(),

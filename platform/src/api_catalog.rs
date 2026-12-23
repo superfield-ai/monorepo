@@ -723,6 +723,10 @@ fn request_schema(name: &str) -> Value {
                     "lock_out_older_forgectl": { "type": "boolean" } }),
             &["policy"],
         ),
+        "forge.queue.landing_workflow" => object(
+            json!({ "workflow_version": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$" })) }),
+            &["workflow_version"],
+        ),
         "forge.cache.budget" => object(
             json!({ "bytes": { "type": "integer", "minimum": 1 } }),
             &["bytes"],

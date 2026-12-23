@@ -42,7 +42,7 @@ const ATTEMPT: &str = "attempt.json";
 /// Look at every configured line now and after each interval, for as long as the worker lives. It does nothing when no
 /// project has `runs_queue`.
 pub fn spawn(pool: melt_pg::Pool, forge: Arc<ForgeConfig>, admitter: Admitter) {
-    if forge.queue_projects().next().is_none() {
+    if !forge.may_run_queues() {
         return;
     }
     std::thread::spawn(move || {

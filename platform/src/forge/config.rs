@@ -177,6 +177,29 @@ struct FileProjectPlans {
     forgectl: PathBuf,
     root: PathBuf,
     ports: FilePorts,
+    /// The deployment's flowd, for every plan service this worker starts (owner decision 21). Absent connects none.
+    #[serde(default)]
+    flowd: Option<FilePlanFlowd>,
+}
+
+/// `project_plans.flowd`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePlanFlowd {
+    endpoint: String,
+    installation: String,
+    trust_file: PathBuf,
+    parent_credential_file: PathBuf,
+    #[serde(default)]
+    tls_domain: Option<String>,
+    admissions_dir: PathBuf,
+    landing_receipt_keys: String,
+    /// PROTOTYPE ONLY, as the field of the same name of a project.
+    #[serde(default)]
+    prototype_only_accept_unprotected_flowd_receipt: bool,
+    /// What a step runs in here, for the guide: the image, the shell, the network. The operator's words.
+    #[serde(default)]
+    runner_note: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -549,6 +572,18 @@ impl ForgeConfig {
                     first_port: p.ports.first,
                     ports: p.ports.count,
                     timeout: Duration::from_secs(secs),
+                    flowd: p.flowd.map(|f| super::project_plans::PlanFlowd {
+                        endpoint: f.endpoint,
+                        installation: f.installation,
+                        trust_file: f.trust_file,
+                        parent_credential_file: f.parent_credential_file,
+                        tls_domain: f.tls_domain,
+                        admissions_dir: f.admissions_dir,
+                        landing_receipt_keys: f.landing_receipt_keys,
+                        prototype_unprotected_receipt: f
+                            .prototype_only_accept_unprotected_flowd_receipt,
+                        runner_note: f.runner_note,
+                    }),
                 };
                 settings.check()?;
                 Some(ProjectPlans::new(settings))
@@ -569,12 +604,68 @@ impl ForgeConfig {
             .ok_or_else(super::build_cache::unbuilt)
     }
 
-    /// The projects whose line the worker composes and tests.
-    pub fn queue_projects(&self) -> impl Iterator<Item = Uuid> + '_ {
-        self.projects
+    /// The projects whose line the worker composes and tests: the ones the file marks, and every project with a plan
+    /// service of its own whose agent chose a landing workflow (owner decision 21). The second part is read from disk at
+    /// each call, so a project joins with no restart.
+    pub fn queue_projects(&self) -> Vec<Uuid> {
+        let mut out: Vec<Uuid> = self
+            .projects
             .iter()
             .filter(|(_, p)| p.runs_queue)
             .map(|(id, _)| *id)
+            .collect();
+        if let Some(plans) = &self.project_plans {
+            out.extend(
+                plans
+                    .landing_projects()
+                    .into_iter()
+                    .filter(|id| !self.projects.contains_key(id)),
+            );
+        }
+        out
+    }
+
+    /// Whether any project's line may ever be run by the worker.
+    pub fn may_run_queues(&self) -> bool {
+        self.projects.values().any(|p| p.runs_queue)
+            || self.project_plans.as_ref().is_some_and(|p| p.has_flowd())
+    }
+
+    /// What the operator says a step of such a project runs in.
+    pub fn project_runner_note(&self) -> Option<&str> {
+        self.project_plans.as_ref()?.runner_note()
+    }
+
+    /// Whether a project the file does not name takes an unprotected receipt by the rule. PROTOTYPE ONLY.
+    pub fn project_plans_unprotected(&self) -> bool {
+        self.project_plans
+            .as_ref()
+            .is_some_and(|p| p.unprotected_by_rule())
+    }
+
+    /// Whether the projects this worker starts are connected to a flowd.
+    pub fn project_plans_have_flowd(&self) -> bool {
+        self.project_plans.as_ref().is_some_and(|p| p.has_flowd())
+    }
+
+    /// Record the landing workflow a project's agent chose. Only for a project with a plan service of its own: the
+    /// file's own projects name theirs in the file.
+    pub fn set_landing_workflow(
+        &self,
+        project: &ProjectRef,
+        version: &WorkflowDigest,
+    ) -> Result<(), ForgeError> {
+        match &self.project_plans {
+            Some(plans) if !self.names(project) => {
+                plans.set_landing_workflow(project.project, version.as_str())
+            }
+            _ => Err(ForgeError::Refused {
+                status: 409,
+                code: "forge_landing_workflow_is_the_operators".to_string(),
+                detail: "this project's landing workflow is named in the server's own file".to_string(),
+                retryable: false,
+            }),
+        }
     }
 
     /// Whether a failed run takes its ticket out of this project's line.
@@ -687,10 +778,17 @@ impl ForgeConfig {
     /// project the file names. A project with a plan service of its own lands nothing, so its trunk stays an agent's
     /// to push (`project_plans.rs`).
     pub fn guards_trunk(&self, project: &str, name: &str) -> bool {
-        Uuid::parse_str(project)
-            .ok()
-            .and_then(|id| self.projects.get(&id))
-            .is_some_and(|p| p.repository == name)
+        let Ok(id) = Uuid::parse_str(project) else {
+            return false;
+        };
+        match (self.projects.get(&id), &self.project_plans) {
+            (Some(p), _) => p.repository == name,
+            // A project that chose a landing workflow lands by its queue from then on (owner decision 21).
+            (None, Some(plans)) => {
+                plans.landing_workflow(id).is_some() && plans.governs(id, name)
+            }
+            (None, None) => false,
+        }
     }
 
     /// Whether the file names `name` as the repository of the project `project`, a UUID in text. The caller read both
@@ -707,27 +805,35 @@ impl ForgeConfig {
     }
 
     /// The workflow whose green lands a candidate of this project.
-    pub fn landing_workflow(&self, project: &ProjectRef) -> Result<&WorkflowDigest, ForgeError> {
-        self.projects
-            .get(&project.project)
-            .and_then(|p| p.landing_workflow.as_ref())
-            .ok_or_else(|| {
+    pub fn landing_workflow(&self, project: &ProjectRef) -> Result<WorkflowDigest, ForgeError> {
+        let chosen = match (self.projects.get(&project.project), &self.project_plans) {
+            (Some(p), _) => p.landing_workflow.clone(),
+            (None, Some(plans)) => plans
+                .landing_workflow(project.project)
+                .and_then(|text| WorkflowDigest::parse(&text)),
+            (None, None) => None,
+        };
+        chosen.ok_or_else(|| {
                 Unsupported::new(
                     "forge_landing_workflow_not_configured",
                     Component::Platform,
-                    "a flowd for this project: the forge's file names no workflow that its trunk needs",
+                    "a landing workflow for this project: register a workflow and choose it with queue.set_landing_workflow",
                 )
                 .into()
-            })
+        })
     }
 
     /// PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): whether the project `project`, a UUID in
     /// text, takes a receipt from a flowd that is not protected. False for any project the file does not mark.
     pub fn prototype_accepts_unprotected_receipt(&self, project: &str) -> bool {
-        Uuid::parse_str(project)
-            .ok()
-            .and_then(|id| self.projects.get(&id))
-            .is_some_and(|p| p.prototype_unprotected_receipt)
+        let Ok(id) = Uuid::parse_str(project) else {
+            return false;
+        };
+        match (self.projects.get(&id), &self.project_plans) {
+            (Some(p), _) => p.prototype_unprotected_receipt,
+            (None, Some(plans)) => plans.prototype_unprotected_receipt(id),
+            (None, None) => false,
+        }
     }
 
     /// The projects marked with the prototype setting, as text. For the dispatcher, which links no forge type.

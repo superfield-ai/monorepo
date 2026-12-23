@@ -221,7 +221,7 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "git.push", when: "push a blob with the resolved text" },
             Hint { op: "queue.answer", when: "answer with the term and that blob's id" },
         ],
-        "queue.answer" | "queue.set_policy" | "queue.landings" => {
+        "queue.answer" | "queue.set_policy" | "queue.landings" | "queue.set_landing_workflow" => {
             &[Hint { op: "queue.read", when: "the line as it is now" }]
         }
         "workflows.list" => &[
@@ -399,8 +399,6 @@ pub const ADVICE: &[Advice] = &[
     a("forge_no_common_ancestor", "The branch shares no history with main.",
       &[h("git.push", "push a branch that starts from main")], None),
     a("forge_question_lacks_its_term", "The answer does not name the question's term.", &[h("queue.question", "read the term there")], None),
-    a("forge_landing_workflow_not_configured", "This project has no workflow whose green lands a candidate, so nothing lands through the queue here. In a project that started its own plan, main stays yours to push.",
-      &[h("git.push", "merge the branch yourself and push main"), h("tickets.close", "then close the ticket: its work is on main")], Some(HOST)),
     a("not_in_queue", "The ticket is not in the line.", &[h("queue.read", "the line"), h("queue.enter", "enter it")], None),
     a("no_candidate", "The queue holds no candidate for this ticket yet. It composes one for the head of the line, in a project whose queue runs.",
       &[h("queue.read", "where the ticket stands"), h("wait.retry", "read the candidate again in a moment")], None),
@@ -416,8 +414,12 @@ pub const ADVICE: &[Advice] = &[
     // ---- Workflows and CI ----
     a("forge_workflow_registration_unbuilt", "This project's plan service has no flowd behind it, so it registers and runs no workflow. The tickets and the queue's line work without one.",
       &[h("tickets.list", "the tickets still work"), h("queue.read", "the line still works"), h("git.push", "main is yours to push in such a project")], Some(HOST)),
-    a("forge_plan_call_unsupported", "The project's plan service does not have this call. In a project that started its own plan that is every workflow call: it has no flowd.",
-      &[h("tickets.list", "the tickets still work"), h("queue.read", "the line still works")], Some(HOST)),
+    a("forge_plan_call_unsupported", "The project's plan service does not have this call. On a server that connects its CI runner to every project this ends by itself: the plan service is started again with the connection at the project's next call after the server's next start, so send the call again. On a server that does not, a project you created has no CI: its tickets and its queue's line work, and main is yours to push. The guide's section ci says which of the two this server is.",
+      &[h("wait.retry", "the plan service may have been started before the connection existed"), h("workflows.list", "it answers once the project is connected"), h("tickets.list", "the tickets work either way"), h("queue.read", "the line works either way"), h("git.push", "without CI, main is yours to push")], Some(HOST)),
+    a("forge_landing_workflow_not_configured", "The project has chosen no workflow whose green lands a ticket, so nothing lands yet.",
+      &[h("workflows.register", "register a flow file first"), h("queue.set_landing_workflow", "then choose its version"), h("git.push", "until then main is yours to push")], None),
+    a("forge_landing_workflow_is_the_operators", "This project's landing workflow is named in the server's own file, and no call changes it.",
+      &[h("queue.candidate", "the candidate's runs say which workflow lands it")], None),
     a("forge_repository_not_configured", "A run with workflow_version needs a repository whose project has a flowd. This one has none.",
       &[h("tickets.list", "the tickets still work"), h("queue.read", "the line still works")], Some(HOST)),
     a("forge_unknown_workflow", "No such workflow version is registered in the project.",

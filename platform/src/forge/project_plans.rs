@@ -23,11 +23,21 @@
 //! **A redeploy.** The folder is under the data volume, so the record, the checkout and the plan survive. The process
 //! does not. It is started again on the next call, on the same port, with the same secret.
 //!
-//! **What it does not do.** It connects no flowd, so such a project registers no workflow and lands nothing: flowd names
-//! each project in a policy file of its own, which Platform may not write. The refusals say so.
+//! **flowd.** Without `project_plans.flowd` it connects no flowd, so such a project registers no workflow and lands
+//! nothing, and the refusals say so. With it (forge prototype plan, owner decision 21) every plan service this worker
+//! starts is connected to the deployment's flowd, by a rule and with no operator step:
+//! - the worker writes one admission file per project, `<admissions_dir>/<project>.json`, naming the project's
+//!   repository. flowd's operator named that directory in a `hosted_projects` rule of flowd's own policy, with the
+//!   template every such project gets. Platform writes no policy: the image, the limits and the destination are the
+//!   operator's;
+//! - the plan service is started with the credential of a parent session. It makes itself a child session that flowd
+//!   binds to this one project, and uses only that. flowd refuses that session every other project;
+//! - the project's agent chooses the workflow whose green lands a candidate (`queue.set_landing_workflow`). The choice
+//!   is one file in the project's folder, which the plan service reads at each use.
 //!
-//! **Trunk.** Nothing lands in such a project, so its trunk moves by an agent's push, and the push rule that keeps trunk
-//! for the queue is not applied to it (`ForgeConfig::guards_trunk`). ctl never fetches trunk, so this worker
+//! **Trunk.** Until a project has chosen a landing workflow nothing lands in it, so its trunk moves by an agent's push,
+//! and the push rule that keeps trunk for the queue is not applied to it (`ForgeConfig::guards_trunk`). Once it has
+//! chosen one, only a landing moves its trunk, as in a project the file names. ctl never fetches trunk, so this worker
 //! fast-forwards the checkout's `main` to the repository's, at most once in `TRUNK_SYNC_EVERY` per project. A `main`
 //! that was pushed by force is not followed: the plan keeps the trunk it has.
 
@@ -73,7 +83,72 @@ pub struct PlanPrograms {
     pub ports: u16,
     /// How long one call to a plan service may take.
     pub timeout: Duration,
+    /// The deployment's flowd, for every plan service this worker starts. `None` connects none.
+    pub flowd: Option<PlanFlowd>,
 }
+
+// Plan: forge prototype plan, owner decision 21 (23 December 2026): a project Platform starts is connected to the
+//       deployment's flowd by a rule.
+// Intent: workflow registration, the queue's run and a landing work for a project an agent made, with no operator step,
+//         and no project reaches another's workflows or attempts.
+// Approach: see the module text. flowd enforces the separation: the session is bound to the project.
+// Status: implemented, compile only, untested.
+/// `project_plans.flowd` of the forge's file, checked.
+#[derive(Debug, Clone)]
+pub struct PlanFlowd {
+    /// The flowd v2 listener, `https://host:port`.
+    pub endpoint: String,
+    pub installation: String,
+    /// The certificate flowd is trusted by.
+    pub trust_file: PathBuf,
+    /// The bearer token of the parent session the plan services delegate from.
+    pub parent_credential_file: PathBuf,
+    pub tls_domain: Option<String>,
+    /// Where this worker writes one admission file per project. flowd's `hosted_projects` rule names the same folder.
+    pub admissions_dir: PathBuf,
+    /// The receipt keys a landing attempt may be signed with, as `PLATFORM_CI_RECEIPT_KEYS` writes them.
+    pub landing_receipt_keys: String,
+    /// PROTOTYPE ONLY (owner decisions 12 and 14): the receipt of a flowd that is not protected lands a candidate.
+    pub prototype_unprotected_receipt: bool,
+    /// What a step runs in on this deployment, in the operator's words. The guide prints it. Platform cannot know it.
+    pub runner_note: Option<String>,
+}
+
+impl PlanFlowd {
+    fn check(&self) -> Result<(), String> {
+        if !self.endpoint.starts_with("https://") || self.installation.trim().is_empty() {
+            return Err("project_plans.flowd needs an https endpoint and an installation".to_string());
+        }
+        for (name, path) in [
+            ("trust_file", &self.trust_file),
+            ("parent_credential_file", &self.parent_credential_file),
+        ] {
+            if !path.is_absolute() || !path.is_file() {
+                return Err(format!(
+                    "project_plans.flowd.{name} must be the absolute path of a file"
+                ));
+            }
+        }
+        if !self.admissions_dir.is_absolute() || !self.admissions_dir.is_dir() {
+            return Err(
+                "project_plans.flowd.admissions_dir must be an absolute directory that exists".to_string(),
+            );
+        }
+        if self.landing_receipt_keys.trim().is_empty() {
+            return Err("project_plans.flowd.landing_receipt_keys names no key".to_string());
+        }
+        Ok(())
+    }
+
+    /// The id of the first receipt key, which the prototype flag of the plan service names.
+    fn first_key_id(&self) -> &str {
+        let first = self.landing_receipt_keys.split(',').next().unwrap_or("");
+        first.split(':').next().unwrap_or("").trim()
+    }
+}
+
+/// The file in a project's folder that holds the workflow its agent chose for landing.
+const LANDING_FILE: &str = "landing-workflow";
 
 impl PlanPrograms {
     pub fn check(&self) -> Result<(), String> {
@@ -95,6 +170,9 @@ impl PlanPrograms {
             return Err(format!(
                 "project_plans.ports must name a first port of 1024 or more and a count of 1 to {MAX_PORTS}"
             ));
+        }
+        if let Some(flowd) = &self.flowd {
+            flowd.check()?;
         }
         Ok(())
     }
@@ -220,6 +298,87 @@ impl ProjectPlans {
         self.read_record(project.project)
             .filter(|r| r.tenant == project.tenant.to_string())
             .map(|r| r.repository)
+    }
+
+    /// PROTOTYPE ONLY: whether the rule lets the receipt of a flowd that is not protected land a candidate.
+    pub fn unprotected_by_rule(&self) -> bool {
+        self.settings.flowd.as_ref().is_some_and(|f| f.prototype_unprotected_receipt)
+    }
+
+    /// What the operator says a step runs in.
+    pub fn runner_note(&self) -> Option<&str> {
+        self.settings.flowd.as_ref()?.runner_note.as_deref()
+    }
+
+    /// Whether the plan services are connected to a flowd.
+    pub fn has_flowd(&self) -> bool {
+        self.settings.flowd.is_some()
+    }
+
+    /// PROTOTYPE ONLY: whether a project with a folder here takes the receipt of a flowd that is not protected.
+    pub fn prototype_unprotected_receipt(&self, project: Uuid) -> bool {
+        self.settings.flowd.as_ref().is_some_and(|f| f.prototype_unprotected_receipt)
+            && self.read_record(project).is_some()
+    }
+
+    /// The workflow the project's agent chose for landing. `None` when it chose none, or no flowd is connected.
+    pub fn landing_workflow(&self, project: Uuid) -> Option<String> {
+        self.settings.flowd.as_ref()?;
+        self.read_record(project)?;
+        let text = fs::read_to_string(self.dir(project).join(LANDING_FILE)).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    /// Record the workflow whose green lands a candidate of `project`. `version` is a checked workflow version. The
+    /// file is replaced in one step, and the plan service reads it at its next use.
+    pub fn set_landing_workflow(&self, project: Uuid, version: &str) -> Result<(), ForgeError> {
+        if self.settings.flowd.is_none() {
+            return Err(needs(
+                "forge_plan_call_unsupported",
+                "this server connects no flowd to the projects it starts, so no workflow lands anything",
+            ));
+        }
+        if self.read_record(project).is_none() {
+            return Err(needs(
+                "forge_project_plan_not_started",
+                "the project has no plan yet. Read its tickets once",
+            ));
+        }
+        let said = |e: std::io::Error| failed("forge_project_plan_failed", e);
+        let dir = self.dir(project);
+        let new = dir.join(format!("{LANDING_FILE}.new"));
+        fs::write(&new, format!("{version}\n")).map_err(said)?;
+        fs::rename(&new, dir.join(LANDING_FILE)).map_err(said)
+    }
+
+    /// The projects with a folder here that chose a landing workflow: the ones whose line the worker runs.
+    pub fn landing_projects(&self) -> Vec<Uuid> {
+        if self.settings.flowd.is_none() {
+            return Vec::new();
+        }
+        let Ok(entries) = fs::read_dir(&self.settings.root) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| Uuid::parse_str(e.file_name().to_str()?).ok())
+            .filter(|id| self.landing_workflow(*id).is_some())
+            .collect()
+    }
+
+    /// Write the admission file flowd reads for `record`'s project: its id and its repository under the repositories
+    /// root, `<tenant>/<name>.git`. The file is replaced in one step.
+    fn admit(&self, flowd: &PlanFlowd, record: &Record) -> Result<(), ForgeError> {
+        let said = |e: std::io::Error| failed("forge_project_plan_failed", format!("flowd admission: {e}"));
+        let body = serde_json::json!({
+            "project_id": record.project,
+            "repository": format!("{}/{}.git", record.tenant, record.repository),
+        });
+        let path = flowd.admissions_dir.join(format!("{}.json", record.project));
+        let new = flowd.admissions_dir.join(format!(".{}.json.new", record.project));
+        fs::write(&new, format!("{body}\n")).map_err(said)?;
+        fs::rename(&new, &path).map_err(said)
     }
 
     /// Whether `name` is the repository of the project `project`, whatever its tenant: the caller read both from the
@@ -477,8 +636,11 @@ impl ProjectPlans {
         let dir = self.dir(project);
         let credential = dir.join("credential");
         let base = format!("http://127.0.0.1:{}", record.port);
+        // With a flowd the plan service checks the very attempt that made a candidate green, so the client names it.
+        let names_attempts = self.settings.flowd.is_some();
         let client = || {
-            HostedPlanClient::new(&base, self.settings.timeout, Some(credential.clone())).map(Arc::new)
+            HostedPlanClient::new(&base, self.settings.timeout, Some(credential.clone()))
+                .map(|c| Arc::new(c.naming_attempts(names_attempts)))
         };
         // A worker that started again finds the process of the one before it. Its secret is the same file.
         if listening(record.port) {
@@ -510,7 +672,34 @@ impl ProjectPlans {
             .arg("--credential-file")
             .arg(&credential)
             .args(["--share-records", "--remote", "superfield"])
-            .current_dir(dir.join("checkout"))
+            .current_dir(dir.join("checkout"));
+        if let Some(flowd) = &self.settings.flowd {
+            // flowd admits the project by this file, under its operator's rule. Written at every start, so a project
+            // that existed before the rule gets it too.
+            self.admit(flowd, &record)?;
+            command
+                .arg("--flowd")
+                .arg(&flowd.endpoint)
+                .arg("--flowd-installation")
+                .arg(&flowd.installation)
+                .arg("--flowd-trust")
+                .arg(&flowd.trust_file)
+                .arg("--flowd-parent-credential")
+                .arg(&flowd.parent_credential_file)
+                .arg("--landing-workflow-file")
+                .arg(dir.join(LANDING_FILE))
+                .arg("--landing-receipt-keys")
+                .arg(&flowd.landing_receipt_keys);
+            if let Some(domain) = &flowd.tls_domain {
+                command.arg("--flowd-tls-domain").arg(domain);
+            }
+            if flowd.prototype_unprotected_receipt {
+                command
+                    .arg("--prototype-only-landing-unprotected-key")
+                    .arg(flowd.first_key_id());
+            }
+        }
+        command
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
         let mut child = spawn_tied_to_worker(command).map_err(said)?;

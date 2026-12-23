@@ -118,6 +118,12 @@ struct Facts {
     database: bool,
     forge: bool,
     project_plans: bool,
+    /// The projects this server starts are connected to a flowd (owner decision 21).
+    project_flowd: bool,
+    /// What the operator says a step runs in.
+    runner_note: Option<String>,
+    /// PROTOTYPE ONLY: a landing in such a project is marked unprotected.
+    project_unprotected: bool,
     executor: bool,
     dave: bool,
     build_store: bool,
@@ -134,6 +140,18 @@ impl Facts {
                 .forge
                 .as_ref()
                 .is_some_and(|f| f.starts_project_plans()),
+            project_flowd: config
+                .forge
+                .as_ref()
+                .is_some_and(|f| f.project_plans_have_flowd()),
+            runner_note: config
+                .forge
+                .as_ref()
+                .and_then(|f| f.project_runner_note().map(str::to_string)),
+            project_unprotected: config
+                .forge
+                .as_ref()
+                .is_some_and(|f| f.project_plans_unprotected()),
             executor: config.dispatcher.is_some(),
             dave: config.dave.is_some(),
             build_store: config
@@ -229,6 +247,7 @@ fn build(
     doc["next"] = now.into();
     doc["wizard"] = wizard.into();
     doc["coming_back"] = coming_back();
+    doc["ci"] = ci_how_to(facts, origin);
     doc["services"] = services(facts, origin).into();
     doc["faq"] = faq(facts).into();
     doc["not_available"] = not_available(facts).into();
@@ -378,7 +397,10 @@ fn member_state(
     // A project whose plan this server started itself has no flowd, so it has no workflows, no CI of a registered
     // workflow and no queue landing (`forge/project_plans.rs`). The guide says so and names what the agent does instead.
     let own_plan = match (forge, &project_ref) {
-        (Some(forge), Some(project)) => forge.starts_project_plans() && !forge.names(project),
+        // A project this server started has no CI behind its plan, unless the rule connects one (owner decision 21).
+        (Some(forge), Some(project)) => {
+            forge.starts_project_plans() && !forge.names(project) && !forge.project_plans_have_flowd()
+        }
         _ => false,
     };
     const NO_FLOWD: &str = "Not available in this project. This server started the project's plan by itself, and such a project has no CI runner behind its plan. Tickets and the queue's line work.";
@@ -561,12 +583,20 @@ fn available(facts: &Facts, name: &str) -> (bool, Option<String>) {
             true,
             Some("Only the projects this server's file names have a plan. A new project is refused with forge_plan_service_not_configured.".into()),
         ),
+        "Merge queue" | "Tickets" if facts.project_flowd => (
+            true,
+            Some("A project you create gets its plan by itself on the first read of its tickets, once main is pushed. Its plan is connected to this server's CI runner. Until you choose a landing workflow (queue.set_landing_workflow) nothing lands and main is yours to push. After that only a landing moves main. The section ci has the whole path with an example.".into()),
+        ),
         "Merge queue" | "Tickets" => (
             true,
             Some("A project you create gets its plan by itself on the first read of its tickets, once main is pushed. Such a project has no flowd, so its queue holds a line and lands nothing: you push main yourself there.".into()),
         ),
         "Workflows and CI" if !facts.executor => no("This server has no CI executor."),
         "Workflows and CI" if !facts.forge => (true, Some("Runs only: the forge is off, so no workflow is registered here.".into())),
+        "Workflows and CI" if facts.project_flowd => (
+            true,
+            Some("Every project has it, with no setup by anyone: a project you create is connected to this server's CI runner when its plan starts. One project never sees another's workflows or runs. The section ci has an example flow file this server accepts and every call.".into()),
+        ),
         "Workflows and CI" => (
             true,
             Some("Workflows are registered and run only in a project whose plan service has a flowd, which whoever runs this server connects. A project that started its own plan has none: its workflow calls answer forge_plan_call_unsupported.".into()),
@@ -614,6 +644,67 @@ fn services(facts: &Facts, origin: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+// ---- CI: one example that this server accepts ----
+
+/// The flow file of the example. It is the file the path was proven with on the development host's demo.
+pub const EXAMPLE_FLOW_PATH: &str = ".forgectl/check.yaml";
+pub const EXAMPLE_FLOW_FILE: &str = "name: check\nsteps:\n  - id: readme\n    run: \"test -f README.md\"\n  - id: tree\n    run: \"ls -la && test -d .forgectl\"\n";
+
+// Plan: forge prototype plan, owner decision 21 (23 December 2026).
+// Intent: an agent that asks "send an example flow file, and which operation values does ci.submit take" finds both
+//         answers here, with every call, and the true state of CI on this server.
+// Approach: the operation rule is `wire::valid_component`, the one check `requests::Submission::check` makes. No table
+//           of values exists, and the text says so.
+// Status: implemented, compile only, untested.
+fn ci_how_to(facts: &Facts, origin: &str) -> Value {
+    let known = Known::default();
+    let call = |op: &'static str, when: &'static str| next::step(&h(op, when), &known, facts.forge);
+    let steps: Vec<Value> = [
+        call("git.push", "1. Commit the flow file at the path below, byte for byte, and push the branch. A run reads the file from the commit it tests."),
+        call("workflows.register", "2. Register it. Body: name is the workflow's name, path is the file's path in the repository, file is the file's whole text. The reply's workflow.digest is the workflow_version, sha256: and 64 hex. The same text registers once: a repeat answers 200 with the same version."),
+        call("projects.enable_service", "3. Grant the project CI, once: service is ci."),
+        call("ci.submit", "4. Run it on a commit that holds the file. Body: repository, commit_sha (40 hex), operation, workflow_version. The reply's request_id names the run."),
+        call("requests.get", "5. Read the run until status is succeeded or failed. ci.green is true only with a receipt Platform verified."),
+        call("queue.set_landing_workflow", "6. Optional: make this workflow the one whose green lands a ticket. From then on only a landing moves main."),
+        call("queue.enter", "7. Enter a ticket. The server composes the candidate at the head of the line and runs the landing workflow on it by itself."),
+        call("queue.candidate", "8. Read the candidate and its runs. A run with lands true can land it."),
+        call("queue.land", "9. Land it, naming that run."),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let state = if !facts.executor {
+        "This server has no CI executor: ci.submit is refused.".to_string()
+    } else if !facts.forge {
+        "Runs only: the forge is off, so no workflow is registered here. ci.submit takes workflow_digest.".to_string()
+    } else if facts.project_flowd {
+        format!(
+            "Registration, runs, the queue's own run and landing are connected for every project, with no setup. {}{}",
+            facts.runner_note.as_deref().unwrap_or("This server does not say what a step runs in."),
+            if facts.project_unprotected {
+                " PROTOTYPE: the CI runner here is not a protected install, so every landing is recorded and shown as UNPROTECTED."
+            } else {
+                ""
+            }
+        )
+    } else {
+        "Only the projects this server's own file names have CI. In a project you create, workflow calls answer forge_plan_call_unsupported: nothing you call changes that.".to_string()
+    };
+    json!({
+        "state": state,
+        "example_flow_file": { "path": EXAMPLE_FLOW_PATH, "text": EXAMPLE_FLOW_FILE,
+            "rules": "name is the workflow's name. steps is a list. Each step has an id, unique in the file, and run, one shell command line. The steps run in order in a checkout of the commit, and the first that fails ends the run. A changed file is a new version." },
+        "register_body": { "name": "check", "path": EXAMPLE_FLOW_PATH, "file": EXAMPLE_FLOW_FILE },
+        "operation_values": {
+            "rule": "operation is a label you choose: 1 to 64 characters of letters, digits, '-', '_' and '.', not starting with '.'. The code holds no list of values. It selects nothing: every step of the workflow version runs, whatever the label says. It is stored with the run and shown back. Anything else answers invalid_operation.",
+            "examples": ["test", "check", "ci"],
+        },
+        "names_the_workflow": "ci.submit takes exactly one of workflow_version (a registered version, the usual way) and workflow_digest (a pinned execution manifest, for a server with no registry). Both together answer workflow_named_twice.",
+        "calls": steps,
+        "example": format!("FILE=$(cat {EXAMPLE_FLOW_PATH})\nVERSION=$(curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -H \"Idempotency-Key: $(python3 -c 'import uuid;print(uuid.uuid4())')\" -d \"$(python3 -c 'import json,sys;print(json.dumps({{\"name\":\"check\",\"path\":\"{EXAMPLE_FLOW_PATH}\",\"file\":open(sys.argv[1]).read()}}))' {EXAMPLE_FLOW_PATH})\" {origin}/v1/projects/$PROJECT/workflows | python3 -c 'import sys,json;print(json.load(sys.stdin)[\"workflow\"][\"digest\"])')\ncurl -sS -X POST -H \"Authorization: Bearer $TOKEN\" {origin}/v1/projects/$PROJECT/services/ci/enable\ncurl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -H \"Idempotency-Key: $(python3 -c 'import uuid;print(uuid.uuid4())')\" -d \"{{\\\"repository\\\":\\\"$REPOSITORY\\\",\\\"commit_sha\\\":\\\"$(git rev-parse HEAD)\\\",\\\"operation\\\":\\\"test\\\",\\\"workflow_version\\\":\\\"$VERSION\\\"}}\" {origin}/v1/ci/runs"),
+    })
 }
 
 // ---- Coming back ----
@@ -779,6 +870,21 @@ fn as_markdown(doc: &Value) -> String {
         }
         out.push('\n');
     }
+    out.push_str("## CI: an example this server accepts\n\n");
+    let ci = &doc["ci"];
+    out.push_str(&format!("{}\n\n", text(&ci["state"])));
+    out.push_str(&format!(
+        "The flow file, at `{}`:\n\n```yaml\n{}```\n\n{}\n\n",
+        text(&ci["example_flow_file"]["path"]),
+        text(&ci["example_flow_file"]["text"]),
+        text(&ci["example_flow_file"]["rules"])
+    ));
+    out.push_str(&format!("**operation.** {} Examples: `test`, `check`, `ci`.\n\n", text(&ci["operation_values"]["rule"])));
+    out.push_str(&format!("{}\n\n", text(&ci["names_the_workflow"])));
+    for step in ci["calls"].as_array().into_iter().flatten() {
+        md_step(&mut out, step);
+    }
+    out.push_str(&format!("\nExample:\n\n```sh\n{}\n```\n\n", text(&ci["example"])));
     out.push_str("## Coming back\n\n");
     let back = &doc["coming_back"];
     out.push_str(&format!("{}\n\n", text(&back["first"])));

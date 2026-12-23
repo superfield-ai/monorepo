@@ -214,6 +214,9 @@ pub struct Dispatcher {
     /// PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): the projects whose forge configuration has
     /// `prototype_only_accept_unprotected_flowd_receipt`. Empty without it, and then no developer receipt counts.
     prototype_unprotected_projects: Arc<Vec<String>>,
+    /// PROTOTYPE ONLY: the same question for a project that is in no list, such as one that got its plan service after
+    /// this worker started (owner decision 21). The forge's configuration answers it.
+    prototype_unprotected_rule: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 /// One record joined with its request, as a step reads it.
@@ -295,6 +298,7 @@ impl Dispatcher {
             audit: None,
             ci_keys: Arc::default(),
             prototype_unprotected_projects: Arc::default(),
+            prototype_unprotected_rule: None,
         })
     }
 
@@ -302,6 +306,15 @@ impl Dispatcher {
     /// PROTOTYPE ONLY: the projects that take an unprotected flowd receipt (`forge/config.rs`).
     pub fn with_prototype_unprotected_projects(mut self, projects: Vec<String>) -> Dispatcher {
         self.prototype_unprotected_projects = Arc::new(projects);
+        self
+    }
+
+    /// PROTOTYPE ONLY: a rule that says whether a project outside the list takes an unprotected flowd receipt.
+    pub fn with_prototype_unprotected_rule(
+        mut self,
+        rule: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) -> Dispatcher {
+        self.prototype_unprotected_rule = Some(rule);
         self
     }
 
@@ -688,7 +701,10 @@ impl Dispatcher {
             &d.policy_version,
             d.project_id
                 .as_ref()
-                .is_some_and(|p| self.prototype_unprotected_projects.contains(p)),
+                .is_some_and(|p| {
+                    self.prototype_unprotected_projects.contains(p)
+                        || self.prototype_unprotected_rule.as_ref().is_some_and(|rule| rule(p))
+                }),
         ) else {
             return Outcome::failed("ci_receipt_refused: request_unbound", String::new());
         };
