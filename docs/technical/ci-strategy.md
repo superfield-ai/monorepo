@@ -23,11 +23,26 @@ A change takes one of two lanes.
 
 Documents never widen a lane. A change with one Rust file and ten documents is a code change that tests what the Rust file reaches.
 
-Planned: `bash scripts/ci-scope.sh` prints `lane=docs` or `lane=code` as its first line, and `bash scripts/ci-scope.sh --changed FILE` answers for the path list in `FILE`. It reads the document globs from trunk, so a branch cannot lighten its own lane. The docs lane runs no cargo. A package job and a `cargo test` on a docs change are refused. Feature: `ci-docs-lane-without-cargo-and-docs-only-refusals`. Not in force today. Today the agent decides the lane by the definition above, as `AGENTS.md` says, and the `docs` mode of `scripts/ci-gates.sh` still calls cargo.
+In force. `bash scripts/ci-scope.sh` prints `lane=docs` or `lane=code` as its first line, then one line per path that made the change code. `bash scripts/ci-scope.sh --changed FILE` answers for the path list in `FILE`. It reads the document globs from trunk, so a branch cannot lighten its own lane. It reads the embeds from trunk and from the working tree. Every doubt is code. Feature: `ci-docs-lane-without-cargo-and-docs-only-refusals`.
+
+An embed is tests-only when one of these holds. Every other embed is shipped.
+
+- Its `.rs` file is under a `tests/` or `benches/` directory.
+- Its `.rs` file is named `tests.rs` or `*_tests.rs`.
+- The embed is inside an item marked `#[cfg(test)]`.
+
+`bash scripts/ci-scope.sh --embeds` lists every embed of a document with its kind.
+
+`bash scripts/ci-gates.sh lane` runs the lane of the change. The docs lane is `bash scripts/ci-gates.sh docs`: the checks of `fast` that call no cargo. A cargo call fails it. The code lane is `fast`.
+
+Two refusals hold a docs change to its lane. `CI_DOCS_GUARD=off` turns both off.
+
+- `bash scripts/gate-packages.sh <package>...` prints `gate-packages: refused: docs-only change` and exits 2 before any run starts.
+- A Claude Code hook of the forgectl plugin refuses `cargo test`, `scripts/gate-packages.sh`, and the `ci`, `ctl`, `platform`, `full` and `wham` modes of `scripts/ci-gates.sh`. It takes force on a host once the plugin version that carries it is installed (0.33.40).
 
 ## The doc-facts check
 
-Some Rust tests read a document and compare a statement in it with code. A docs lane with no cargo would skip them. The doc-facts check, `scripts/check-doc-facts.sh`, checks the same statements with no build. It keeps one row for each such reader, marked `mirrored` (checked without a build) or `code-lane` (the change is code). It fails when a reader has no row. Feature: `ci-docs-lane-without-cargo-and-docs-only-refusals`. Not in force today.
+Some Rust tests read a document and compare a statement in it with code. A docs lane with no cargo skips them. The doc-facts check, `scripts/check-doc-facts.sh`, checks such statements with no build. It keeps one row for each reader. `mirrored` means the check compares the same statements without a build. `code-lane` means the Rust test is the only check. That test runs when a code change next reaches its package, and at the release gate. So a document edit can break a `code-lane` reader unseen until then. `bash scripts/check-doc-facts.sh --list` prints the rows. The check fails when a reader has no row, or a row has no reader. Every mode of `scripts/ci-gates.sh` runs it. In force. Feature: `ci-docs-lane-without-cargo-and-docs-only-refusals`.
 
 ## Tree proofs
 
@@ -88,7 +103,7 @@ A `gate-lane fail` line for the tip is recorded, and the batch reads red.
 
 `bash scripts/integration-batch.sh accepts-lane` is the landing probe. It exits 0 when the forgectl on `PATH` accepts a `gate-lane` line, and 2 with a named message when it does not.
 
-The landing on a lane proof is built (`forgectl-landing-accepts-lane-proof`). It takes force on a host once a ctl build that carries it is on `PATH`. The command that writes the line is not built yet: `ci-docs-lane-without-cargo-and-docs-only-refusals` builds it. The forgectl on `PATH` today (0.25.0) accepts only a `gate-packages` line. So a code change keeps today's landing: one package job on the batch tip, then `bash scripts/integration-batch.sh land --evidence <file>`.
+The landing on a lane proof is built (`forgectl-landing-accepts-lane-proof`). It takes force on a host once a ctl build that carries it is on `PATH`. The command that writes the line is built (`ci-docs-lane-without-cargo-and-docs-only-refusals`). It refuses a tree with uncommitted or untracked files with exit 2. It writes no line and exits 3 when `HEAD` or a tracked file changed during the run. The forgectl on `PATH` today (0.25.0) accepts only a `gate-packages` line. So a code change keeps today's landing: one package job on the batch tip, then `bash scripts/integration-batch.sh land --evidence <file>`.
 
 ### Landing a docs-only change today
 
@@ -111,7 +126,7 @@ A state is `planned` or `in force`. A feature that lands a rule changes its row 
 | Rule                                                           | Feature                                                   | Script or tool                                       | Rollback switches                                                                                                                                  | State    |
 | -------------------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
 | A code change lands on a lane proof (with a ctl that has it)   | `forgectl-landing-accepts-lane-proof`                     | forgectl, `scripts/integration-batch.sh`             | none                                                                                                                                               | in force |
-| Lane picker, docs lane with no cargo, refusals on docs changes | `ci-docs-lane-without-cargo-and-docs-only-refusals`       | `scripts/ci-scope.sh`, `scripts/check-doc-facts.sh`  | `CI_LANES` in `scripts/ci-scope.sh`, `CI_DOCS_READER_TESTS` in `scripts/ci-gates.sh`, `CI_DOCS_GUARD` in `scripts/gate-packages.sh`                | planned  |
+| Lane picker, docs lane with no cargo, refusals on docs changes | `ci-docs-lane-without-cargo-and-docs-only-refusals`       | `scripts/ci-scope.sh`, `scripts/check-doc-facts.sh`  | `CI_LANES` in `scripts/ci-scope.sh`, `CI_DOCS_READER_TESTS` in `scripts/ci-gates.sh`, `CI_DOCS_GUARD` in `scripts/gate-packages.sh`                | in force |
 | Tree proofs, failed-only reruns, closure selection             | `ci-tree-proofs-failed-only-reruns-and-closure-selection` | `scripts/gate-packages.sh`, `scripts/gate-proofs.py` | `CI_HOST_PROOFS` in `scripts/ci-gates.sh`, `CI_RERUN_FAILED_ONLY` in `scripts/gate-packages.sh`, `CI_CLOSURE_SELECT` in `scripts/gate-packages.sh` | planned  |
 | Run ledger and waste report                                    | `ci-run-ledger-and-waste-report`                          | `scripts/ci-waste.sh`                                | `CI_LEDGER` in `scripts/ci-gates.sh`                                                                                                               | planned  |
 | A document edit selects only its readers                       | `ci-select-packages-doc-edit-scope`                       | `ci/affected-packages.py`                            | none                                                                                                                                               | in force |

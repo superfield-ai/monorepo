@@ -182,7 +182,7 @@ check() {
     while IFS=: read -r n text; do
       [[ "$text" == *'integration-batch.sh accepts-lane'* ]] ||
         fail "$f:$n names a lane-proof landing without 'integration-batch.sh accepts-lane': ${text:0:120}"
-    done < <(grep -nE 'gate-lane|ci-gates\.sh["'"'"'`]?[[:space:]]+lane' "$f" || true)
+    done < <(grep -nE 'gate-lane|ci-gates\.sh["'"'"'`]?[[:space:]]+lane[[:space:]]+--evidence' "$f" || true)
   done
   local agents="$root/AGENTS.md"
   grep -E '[Ll]and a code change.*package job' "$agents" | grep -Eqv '([Nn]ever|[Nn]ot) land a (code|docs)' ||
@@ -308,6 +308,8 @@ selftest() {
   # Defeat run: a lane-proof landing with no probe on the line.
   echo '- Write the proof with `bash scripts/ci-gates.sh lane --evidence <file>`.' >>"$agents"
   expect_fail "lane landing without probe" 'AGENTS.md:[0-9]+ names a lane-proof landing'
+  echo '- Run `bash scripts/ci-gates.sh lane` before every commit.' >>"$agents"
+  expect_pass "the lane before a commit"
   echo 'Record a gate-lane line.' >>"$T/r/ctl/AGENTS.md"
   expect_fail "gate-lane without probe" 'ctl/AGENTS.md:[0-9]+ names a lane-proof landing'
   echo '- When `integration-batch.sh accepts-lane` exits 0, land on a `gate-lane` line.' >>"$agents"
