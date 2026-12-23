@@ -103,13 +103,16 @@ pub enum AttemptState {
         resumable: bool,
         cause: Option<StopCause>,
     },
-    /// No conclusion within the reconcile budget. Holds the slot forever;
-    /// an operator must resolve it.
+    /// No conclusion within the reconcile budget. Holds the slot until the
+    /// runtime is confirmed gone: flowd looks again by itself, and a cancel
+    /// asks the runtime to end again. Then it ends as failed, cancelled or
+    /// timed out, never as a pass.
     Unknown,
 }
 
 impl AttemptState {
-    /// Terminal: no further transition is legal.
+    /// Terminal: no further transition is legal, except that `Unknown` may
+    /// still end through `Stopping` once its runtime is confirmed gone.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,

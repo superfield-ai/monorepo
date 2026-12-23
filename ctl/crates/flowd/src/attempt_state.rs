@@ -17,6 +17,7 @@
 //! {Running, Finalizing, Ready, Preparing} → Reconciling (runtime fate unknown)
 //! Reconciling → Ready(n)                               (only when nothing was running)
 //! Reconciling → Stopping(cause) | Unknown              (budget exhausted)
+//! Unknown → Stopping(cause)                            (runtime later confirmed gone, or a cancel confirmed it)
 //! ```
 //!
 //! The table is [`check_transition`]; an illegal move is the typed error
@@ -33,7 +34,13 @@
 //! report, a restart mid-step, a container that will not confirm it is
 //! gone — sits in `Reconciling` while the reaper probes it; once the
 //! reconcile budget is spent with no conclusion the attempt becomes
-//! `Unknown` and keeps its slot until an operator resolves it.
+//! `Unknown` and keeps its slot until its outcome is established. The reaper
+//! and every start look at an `Unknown` attempt's runtime again, and a
+//! `CancelExecution` asks the supervisor to end it again
+//! ([`AttemptEngine::resolve_unknown`]). Once the runtime is confirmed gone
+//! the attempt ends as its recorded stop cause says, never as a pass, and the
+//! slot is free. While the runtime cannot be confirmed gone the attempt stays
+//! `Unknown`, and only the host's operator can end what holds it.
 //!
 //! ## A failed step ends the whole attempt
 //!
@@ -130,6 +137,10 @@ pub fn check_transition(from: AttemptState, to: AttemptState) -> Result<(), Ille
         (Stopping { .. }, Reconciling { .. }) => true,
         (Reconciling { resumable, .. }, Ready { .. }) => resumable,
         (Reconciling { .. }, Stopping { .. }) | (Reconciling { .. }, Unknown) => true,
+        // Later verified evidence may resolve an unknown outcome (`docs/flowd-transports.md`, "Unknown is an
+        // unresolved outcome"): once the runtime is confirmed gone the attempt leaves through `Stopping`, as every
+        // other exit does. It never leaves to a state that can pass.
+        (Unknown, Stopping { .. }) => true,
         _ => false,
     };
     if legal {
@@ -423,9 +434,12 @@ impl AttemptEngine {
         reason: Option<String>,
         now: u64,
     ) -> Result<AttemptState, ProtocolError> {
+        // The reconcile budget runs from the moment the attempt's fate became uncertain. A caller that ran a step
+        // passes the time the step began as `now`: a step longer than the budget then became `Unknown` at the first
+        // look, with no time to see its runtime go (the forge demo, 23 December 2026).
         let since = match record.state() {
             AttemptState::Reconciling { since, .. } => since,
-            _ => now,
+            _ => (self.clock)().max(now),
         };
         if record.state() != (AttemptState::Stopping { cause }) {
             self.advance(record, AttemptState::Stopping { cause }, now)?;
@@ -590,6 +604,42 @@ impl AttemptEngine {
         Ok(record.state())
     }
 
+    /// Look again at an attempt whose outcome is `Unknown`. `terminate` asks the supervisor to end the runtime first
+    /// (a `CancelExecution`); without it the runtime is only looked at (the reaper, a start). When the runtime is
+    /// confirmed gone, the attempt ends through `Stopping` as its recorded stop cause says (`Cancelled` when a cancel
+    /// found no cause recorded), its workspace is removed and its slot is free. That is evidence of where the runtime
+    /// is, never of a result the attempt did not record: no path from here reaches `Succeeded`. While the runtime is
+    /// found or cannot be asked, the attempt stays `Unknown` with its slot.
+    pub(crate) fn resolve_unknown(
+        &self,
+        record: &mut AttemptRecord,
+        terminate: bool,
+        now: u64,
+    ) -> Result<AttemptState, ProtocolError> {
+        if record.state() != AttemptState::Unknown {
+            return Ok(record.state());
+        }
+        let probe = if terminate {
+            self.supervisor.terminate(record)
+        } else {
+            self.supervisor.probe(record)
+        };
+        if probe != RuntimeProbe::Absent {
+            return Ok(AttemptState::Unknown);
+        }
+        let cause = record.stop_cause.unwrap_or(if terminate {
+            StopCause::Cancelled
+        } else {
+            StopCause::Interrupted
+        });
+        let was = record.failure_reason.clone().unwrap_or_default();
+        let reason = format!(
+            "settled after an unknown outcome: the runtime is confirmed gone ({}); before that: {was}",
+            cause.as_str()
+        );
+        self.stop(record, cause, Some(reason), now)
+    }
+
     /// Rebuild the reservation table from durable attempt records and
     /// adopt every live attempt into the state machine. Never restarts
     /// work: a `Running` attempt becomes `Reconciling` (then `Failed` only
@@ -636,6 +686,13 @@ impl AttemptEngine {
                         .reservations
                         .entry(record.project_id.clone())
                         .or_insert(record.execution_id);
+                    // Its runtime may be gone by now. Then it ends, and the slot is free.
+                    if self
+                        .resolve_unknown(&mut record, false, now)
+                        .is_ok_and(|state| state != AttemptState::Unknown)
+                    {
+                        reconciled += 1;
+                    }
                 }
                 continue;
             }
@@ -883,7 +940,7 @@ impl AttemptEngine {
             return report;
         };
         for mut record in attempts {
-            if record.state().is_terminal() {
+            if record.state().is_terminal() && record.state() != AttemptState::Unknown {
                 continue;
             }
             let lock = self.attempt_lock(record.execution_id);
@@ -896,6 +953,11 @@ impl AttemptEngine {
             record = fresh;
             let outcome = match record.state() {
                 AttemptState::Running { .. } => continue,
+                // Later evidence may resolve it: the runtime is looked at, never touched, on every tick.
+                AttemptState::Unknown => match self.resolve_unknown(&mut record, false, now) {
+                    Ok(AttemptState::Unknown) => continue,
+                    other => other,
+                },
                 AttemptState::Stopping { cause } => self.stop(&mut record, cause, None, now),
                 AttemptState::Reconciling { resumable, .. } if !resumable => {
                     self.reconcile_uncertain(&mut record, now)

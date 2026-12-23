@@ -515,6 +515,10 @@ impl OperationStatus {
             (OperationStatus::Reconciling, OperationStatus::Failed) => true,
             (OperationStatus::Reconciling, OperationStatus::Unknown) => true,
 
+            // Unknown transitions: later verified evidence may resolve it, never to a pass.
+            (OperationStatus::Unknown, OperationStatus::Failed) => true,
+            (OperationStatus::Unknown, OperationStatus::Cancelled) => true,
+
             // All other transitions are rejected
             _ => false,
         }
