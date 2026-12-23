@@ -50,7 +50,7 @@ CCSD_EVIDENCE_DIR=/path/to/dir bash scripts/ci-gates.sh ccsd-evidence
 
 What it runs, after the `fast` file checks every mode runs:
 
-1. `ci/ccsd-repro-check.sh`: two release builds of the ccsd binaries in two directories, a digest comparison, a signed manifest and its verification.
+1. `ci/ccsd-repro-check.sh`: two release builds of the nine ccsd binaries and the `melt` program in two directories, a digest comparison, the `melt` SBOM against the package list of `melt-cli`, a signed manifest, and its verification by `ccsd-ctl` and by `melt cred ctl`. The build refuses a cargo feature on `ccsd-core` or `ccsd-audit` first.
 2. `ccsd/scripts/m5-suite.sh`: the 29 M5 process-test steps.
 
 Both always run, so one failure never hides the other. The lane exits non-zero if either failed.
@@ -59,7 +59,7 @@ Both always run, so one failure never hides the other. The lane exits non-zero i
 
 **Records.** The lane writes them under `CCSD_EVIDENCE_DIR`. The default is `ccsd-evidence` under `CARGO_TARGET_DIR`, else a new temporary directory that the run keeps. The files are `repro-record.txt` (commit, date, PASS or FAIL, seconds), `repro.log`, `m5/record.txt` (one line per step and the final `RESULT` line, which names the tier and what is not proven) and one log per step in `m5/`. The run log prints both records. Publish the directory as the run's artifact: the lane has no upload step of its own, because the CI lane has no egress and the plan holds no artifact store. A host that runs it by hand keeps or copies the directory.
 
-**Cost.** About 13 minutes on a warm build directory on the reference host: the two-build check about 1.5 to 5 minutes (two release builds, which do not share the build directory), the M5 suite 388 to 457 seconds on two runs, and the `fast` file checks about 5 minutes. A cold build is longer. The suite needs no root and one UID.
+**Cost.** About 13 minutes on a warm build directory on the reference host: the two-build check about 1.5 to 5 minutes before it built `melt` (two release builds, which do not share the build directory), the M5 suite 388 to 457 seconds on two runs, and the `fast` file checks about 5 minutes. A cold build is longer. The suite needs no root and one UID. The two-build check with `melt` took 1090 s from an empty build directory on 23 December 2026, on the developer host with four cargo jobs, and its two build directories held 1.9G.
 
 **Isolated-child cases: which hosts run them.** Five tests in `proxy_transport.rs` need the fastenv host grant, which is the installed `/usr/local/libexec/fastenv/fastenv-ns`. The suite looks for that file (`FASTENV_THROWAWAY_NS` names another path, as it does for the tests).
 
@@ -74,7 +74,7 @@ A skip is not a pass. The suite exits 1 when it skipped a test, unless `M5_ADVIS
 
 **What a pass means.** Both records say PASS: every M5 process test the suite did not list as `SKIPPED BY NAME` ran and passed, and two builds of the same tracked tree gave identical binary digests that the verifier accepted. It does not mean hardened release. The tier is local two-process: one host, one UID, software seal, fixtures. Real two-host, hardware, object-lock, SPIFFE and human review evidence are not covered.
 
-**What a fail means.** A red `repro-record.txt` means a ccsd binary is not reproducible, or the verifier refused the set: do not cut a release. A red suite step names the failing test in `m5/record.txt`. Neither blocks a merge, because the lane is advisory. File a plan feature for the cause. `RETRY=1` labels a pass on rerun FLAKY and still fails the suite.
+**What a fail means.** A red `repro-record.txt` means a ccsd binary or `melt` is not reproducible, `melt.cdx.json` does not hold the closure of `melt-cli`, or a verifier refused the set: do not cut a release. A red suite step names the failing test in `m5/record.txt`. Neither blocks a merge, because the lane is advisory. File a plan feature for the cause. `RETRY=1` labels a pass on rerun FLAKY and still fails the suite.
 
 **Defeat runs.** An `assert!(false)` in one M5 test turns the lane red (the record is in m5-evidence-record.md). The lane's first run on main was also red, with a real defect: `ccsd/scripts/repro-build.sh` listed every `[[bin]]`, including the test-only `ccsd-idgw-fixture` that needs a cargo feature, so the check had never passed since that fixture was added. The script now skips bins with `required-features`.
 
