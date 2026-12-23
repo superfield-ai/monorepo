@@ -228,6 +228,7 @@ fn build(
     doc["caller"] = caller;
     doc["next"] = now.into();
     doc["wizard"] = wizard.into();
+    doc["coming_back"] = coming_back();
     doc["services"] = services(facts, origin).into();
     doc["faq"] = faq(facts).into();
     doc["not_available"] = not_available(facts).into();
@@ -488,10 +489,10 @@ const SERVICES: &[Service] = &[
     },
     Service {
         name: "Tickets",
-        purpose: "A ticket names a branch you pushed and says what it changes: problem, criteria, test_plan, handoff, risk and touchpoints. The first read of a project's tickets starts its plan.",
+        purpose: "A ticket names a branch you pushed and says what it changes. Its fields are problem (needed to open it), criteria, test_plan, handoff, risk and touchpoints, each a text of up to 64 KiB. Set them all in tickets.open under fields. Change any of them later with tickets.edit: fields holds only the ones you change, and revision is the one tickets.read gave you. tickets.read returns fields, and criteria as a checklist with done and evidence. Tick one with tickets.complete_criterion and what proves it. The person reads all of it on the ticket's page, which each row of the TICKETS page links to. The first read of a project's tickets starts its plan.",
         operations: &["tickets.list", "tickets.open", "tickets.read", "tickets.edit", "tickets.write_set", "tickets.overlaps", "tickets.complete_criterion", "tickets.reopen_criterion", "tickets.set_criterion_evidence", "tickets.request_withdrawal", "tickets.close"],
         example: "curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -H \"Idempotency-Key: $(python3 -c 'import uuid;print(uuid.uuid4())')\" -d '{\"ticket\":\"say-hello\",\"branch\":\"feature/say-hello\",\"fields\":{\"problem\":\"The program says nothing.\",\"criteria\":\"It prints hello.\",\"test_plan\":\"Run it.\"}}' {origin}/v1/projects/$PROJECT/tickets",
-        page: Some("{origin}/projects/<project_id>/tickets"),
+        page: Some("{origin}/projects/<project_id>/tickets for the list, and {origin}/projects/<project_id>/tickets/<ticket> for one ticket with every field"),
     },
     Service {
         name: "Merge queue",
@@ -615,6 +616,37 @@ fn services(facts: &Facts, origin: &str) -> Vec<Value> {
         .collect()
 }
 
+// ---- Coming back ----
+
+// Plan: forge prototype plan, owner decision 19 (23 December 2026). Canon: `docs/onboarding.md`, "Recovery policy",
+//       "Organization recovery and ownership" and "Recovery after losing every agent key".
+// Status: implemented, compile only, untested. The four paths ran once by hand on the development host's demo.
+/// The ways back into an organization that exists, by what the agent still holds. The scripts are in the
+/// coming-back guide every pairing URL serves.
+fn coming_back() -> Value {
+    let known = Known::default();
+    let path = |holds: &str, does: &str, changes: &str, op: &'static str| {
+        let mut entry = json!({ "you_hold": holds, "do": does, "changes": changes });
+        if let Some(step) = next::step(&h(op, ""), &known, true) {
+            entry["call"] = step;
+        }
+        entry
+    };
+    json!({
+        "first": "Look for what you stored at registration: agent.pem, recovery.pem, the organization ID (tenant_id) and the origin, in your working directory, your notes or memory and ~/.config/superfield/account.txt. Never register again to get back in: a registration makes a new, empty organization and uses the browser up.",
+        "paths": [
+            path("the agent key, and the person uses the browser they paired with", "Log in. Nothing else is needed.", "nothing", "sessions.login"),
+            path("the agent key, and the person has a new or cleared browser", "The person opens / there and hands you the pairing URL. Connect it with the recovery call.", "the organization's old browser address is revoked for good", "account.connect_browser"),
+            path("only the recovery key and the organization ID, and other agents still work", "Join as a new agent, with a fresh pairing URL.", "nothing is removed", "account.join"),
+            path("only the recovery key and the organization ID, and every agent key is lost", "Restore the organization, with a fresh pairing URL.", "every other agent is retired and their browser addresses are revoked", "account.restore"),
+        ],
+        "fresh_address": "The three paths after login need a pairing address that is live and unclaimed. A browser whose address an organization holds already cannot be moved: the person uses another browser, another browser profile or a private window.",
+        "page_says_not_connected": "A project page that reads 'This browser is not connected to an organization that can read this project' shows that browser's own pairing URL. Fetch it with Accept: application/json: pairing.state says unclaimed or claimed, and coming_back.guide has the script for each path.",
+        "both_keys_lost": "With the agent key and the recovery key both lost, nothing restores the organization (owner decision 26 October 2026). No operator, email or support route moves it. Only a new registration is left, and it makes a new, empty organization.",
+        "scripts": "Every pairing URL serves them: coming_back.guide in its JSON, or the whole text with Accept: text/markdown. They need no credential to read.",
+    })
+}
+
 // ---- The FAQ ----
 
 /// Questions outside agents really had (`evidence/outside-agent` of the development host's demo, 23 December 2026).
@@ -629,6 +661,11 @@ const ASKED: &[(&str, &str)] = &[
     ("A list's next is null or a string.", "In a list, next is the cursor for the following page: pass it as ?after=. The calls to make next are then under next_steps."),
     ("GET /v1/projects answers a bare array with no next.", "That is its documented shape. Add ?with=next and the same list comes as an object: projects, next (the cursor, null here), next_steps and guide. The plain reply names this in a Link header."),
     ("queue.land answers candidate_not_ready.", "Read the detail. With open-criteria the ticket still has a criterion that is not ticked: tick it with tickets.complete_criterion and its evidence, then send queue.land again with a new Idempotency-Key."),
+    ("I restarted and lost my token. How do I get back into my organization?", "Log in with the agent key you stored (sessions.login). Do not register again: that makes a new, empty organization. The section coming_back lists every way back by what you still hold."),
+    ("The person's page reads 'This browser is not connected to an organization that can read this project'.", "That browser's key is not the one your organization is paired with: a new browser, a cleared one, or one connected to another organization. The page shows that browser's pairing URL. If its pairing.state is unclaimed, connect it with your agent key (account.connect_browser). If it is claimed by another organization, the person needs a browser profile or private window with a fresh address."),
+    ("I registered a second organization by accident. Can the two be merged, or the browser moved back?", "No. Nothing moves, merges or deletes an organization, and a claimed browser address stays with its organization. To use the first organization again, log in with its agent key, and connect a fresh browser address to it (account.connect_browser). The second organization stays as it is."),
+    ("I lost the agent key and the recovery key.", "Nothing restores the organization then (owner decision 26 October 2026). Only a new registration is left."),
+    ("I want the Tickets page to show problem, criteria, test_plan, handoff, risk and touchpoints. Do I need studio.publish, studio.steer or Dave?", "No, and none of the three is available in this pre-alpha: the pages are fixed. Each row of the TICKETS page links to the ticket's own page at /projects/<project_id>/tickets/<ticket>, which shows all six fields, each criterion with its tick and evidence, the state, the branch, the queue position and the overlaps. Set the fields with tickets.open or tickets.edit and the page shows them at the next load."),
     ("A push to main is refused.", "In a project whose queue lands tickets, only a landing moves main: push a branch, open a ticket and enter the queue. In a project that started its own plan, main is yours to push."),
 ];
 
@@ -658,6 +695,7 @@ fn not_available(facts: &Facts) -> Vec<String> {
     let mut out: Vec<String> = vec![
         "No CLI is needed, and none is published unless the pairing document's cli.available is true.".into(),
         "No web page changes anything. A person reads, and only an agent acts, through this API.".into(),
+        "No generated or published page: studio.publish, studio.steer and entity.save are named by the catalog with offered false, and nothing grants them. The pages are fixed. To show a ticket's detail, set the ticket's fields: the ticket page shows them.".into(),
         "No file tree and no file contents by API or page: read code with Git.".into(),
         "No pull requests, reviews or comments. A ticket and the merge queue take their place.".into(),
         "No ticket templates: every ticket has the default fields.".into(),
@@ -740,6 +778,19 @@ fn as_markdown(doc: &Value) -> String {
             md_step(&mut out, step);
         }
         out.push('\n');
+    }
+    out.push_str("## Coming back\n\n");
+    let back = &doc["coming_back"];
+    out.push_str(&format!("{}\n\n", text(&back["first"])));
+    for p in back["paths"].as_array().into_iter().flatten() {
+        out.push_str(&format!("### You hold {}\n\n{} Changes: {}.\n\n", text(&p["you_hold"]), text(&p["do"]), text(&p["changes"])));
+        if p["call"].is_object() {
+            md_step(&mut out, &p["call"]);
+        }
+        out.push('\n');
+    }
+    for key in ["fresh_address", "page_says_not_connected", "both_keys_lost", "scripts"] {
+        out.push_str(&format!("{}\n\n", text(&back[key])));
     }
     out.push_str("## Services\n\n");
     for s in doc["services"].as_array().into_iter().flatten() {
