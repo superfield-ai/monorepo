@@ -1,17 +1,5 @@
 # Decisions
 
-## 2026-12-21: the schema migration compares the wanted schema with the live catalog
-
-Status: the owner ruled on 16 December 2026 that there is one schema operation, it assumes no prior state, it is never destructive, its SQL holds only what the current schema needs, and no outside tool is required. The choices below are engineering choices for feature `melt-schema-migration-converges-by-catalog-compare`. They supersede the file, the command and the drop rules of the 2026-10-01 master seed entry and the 2026-10-02 `melt migrate` entry.
-Choice: `melt_data::converge` builds the wanted schema in a scratch schema inside the transaction, compares the two catalogs, and applies the difference (`docs/design/data.md`, "The schema migration"). The file is `db/schema.json` and the command `melt migrate schema`. The framework DDL of `melt-data`, `melt-auth` and `melt-queue` holds wanted tables only, with no `ALTER`.
-Alternatives: numbered files; hand-written idempotent statements; versioned object names with a sweep; a schema model that writes the SQL; an outside diff tool (refused by the owner).
-Choices inside it:
-- A grant is removed only from a role the file grants to, now or before. The table `schema_grantees` remembers those roles. Removing every grant the file does not name would take away the runtime role's rights that `melt init-host` grants.
-- A dump is compared object by object, not by column order. Postgres can only append a column.
-- `melt_data::seed` stays as the compiled statement program, for Platform, whose statements create roles and move ownership. It no longer reads files. Platform carries the `task_queue` catch-up statements itself until it moves.
-- A file with a drop object or an `ALTER` is refused under the old names too.
-- Provisioning (`melt_data::provision`) keeps the statement program. A comparison there with only the framework tables would remove an application's empty tables.
-
 This is the only place Melt's direction changes. `README.md` and `docs/plan.md` set the direction. An entry that changes direction names the owner's decision and its date. An entry marked "owner confirmation pending" records a past choice the owner has not confirmed. It agrees with the README and `docs/plan.md`, and it changes nothing until the owner confirms it. No other document, the engineering plan included, can change direction.
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
@@ -35,6 +23,18 @@ Choice:
 - A response that does not decode is not `BatchRefused`, because the provider may hold the batch and single calls would pay twice.
 - The host passes no provider error message to the app, in a refusal or in an errored item. A provider message can echo document text, prompts or credentials. Passing a bounded and sanitized diagnostic is an open owner question.
 Alternatives: a new `PortReply` variant in `forge-flow` (out of scope: the driver logs a failed step's text); passing the raw message (not done without an owner decision).
+
+## 2026-12-21: the schema migration compares the wanted schema with the live catalog
+
+Status: the owner ruled on 16 December 2026 that there is one schema operation, it assumes no prior state, it is never destructive, its SQL holds only what the current schema needs, and no outside tool is required. The choices below are engineering choices for feature `melt-schema-migration-converges-by-catalog-compare`. They supersede the file, the command and the drop rules of the 2026-10-01 master seed entry and the 2026-10-02 `melt migrate` entry.
+Choice: `melt_data::converge` builds the wanted schema in a scratch schema inside the transaction, compares the two catalogs, and applies the difference (`docs/design/data.md`, "The schema migration"). The file is `db/schema.json` and the command `melt migrate schema`. The framework DDL of `melt-data`, `melt-auth` and `melt-queue` holds wanted tables only, with no `ALTER`.
+Alternatives: numbered files; hand-written idempotent statements; versioned object names with a sweep; a schema model that writes the SQL; an outside diff tool (refused by the owner).
+Choices inside it:
+- A grant is removed only from a role the file grants to, now or before. The table `schema_grantees` remembers those roles. Removing every grant the file does not name would take away the runtime role's rights that `melt init-host` grants.
+- A dump is compared object by object, not by column order. Postgres can only append a column.
+- `melt_data::seed` stays as the compiled statement program, for Platform, whose statements create roles and move ownership. It no longer reads files. Platform carries the `task_queue` catch-up statements itself until it moves.
+- A file with a drop object or an `ALTER` is refused under the old names too.
+- Provisioning (`melt_data::provision`) keeps the statement program. A comparison there with only the framework tables would remove an application's empty tables.
 
 ## 2026-12-17: fastenv reads OCI image documents itself, and `oci-spec` is dropped
 
