@@ -1058,7 +1058,7 @@ fn admit(
     if !queue::still_in_line(db, &record) {
         return Err(refused(
             "line_changed",
-            format!("a ticket of this candidate left the line or moved; compose {ticket} again"),
+            format!("a ticket of this candidate left the line or moved; the queue composes {ticket} again when it is at the head of the line"),
         ));
     }
     take_pass(db, &record, attempt, Some(now), now)?;

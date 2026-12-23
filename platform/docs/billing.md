@@ -151,7 +151,7 @@ The payment method is whatever the billing page's payment provider accepts. The 
 - `POST /v1/billing/eligibility/challenges` with `{"public_key"}` issues a device challenge.
 - `POST /v1/billing/eligibility` with `{"device": {"challenge_id", "public_key", "signature"}, "harness": {"name", "installation_id", "version"}, "instrument": {"token"}}` scores the signals. A part left out makes that signal missing. The answer names the version, the score, the threshold, and each signal's status: `pass`, `missing`, `invalid`, or `reused`. It answers `503` when the payment provider cannot say whether the instrument is verified. A passing decision carries the offer and its terms. Any other decision carries the pay-as-you-go `billing_url`.
 - `POST /v1/billing/advance` with `{"decision_id", "accept": true, "amount_minor", "terms_version"}` takes the advance. A replay changes nothing. A decision below the threshold answers `403`.
-- `GET /v1/billing/ledger` shows the advance (`none`, `open`, or `closed`, with granted, used, and remaining amounts), the amount owed, the prepaid balance, and the latest decision.
+- `GET /v1/billing/ledger` shows the advance (`none`, `open`, or `closed`, with granted, used, and remaining amounts), the amount owed, the prepaid balance, and the latest decision. Since 23 December 2026 it also names the tenant billed (`billed_to`) and lists the newest 50 usage rows (`usage`), each with the request, the agent the row names, the quantity, the price and the amount. Compile only, untested, ran on the forge demo.
 - The browser signal is recorded when a paired browser proves possession of its key.
 
 **The `sf` commands, 13 October 2026.** `sf` reaches the three routes above.

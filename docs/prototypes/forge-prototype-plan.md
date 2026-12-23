@@ -74,6 +74,13 @@ Sharp is agent version control on Git's own formats (`crates/sharp/README.md`). 
 
 **What the gate needs.** A scratch checkout, the project's toolchains, and a sandbox launcher that needs the fastenv host grant. Its timeout is 600 seconds.
 
+**The gate in the prototype's queue, 23 December 2026.** Deduced from canon, not decided by the owner. Platform's container holds no project toolchain and no sandbox launcher, and the launcher needs a host grant. Section 4.9 step 6 already splits the work: "The queue tests trunk, plus the tickets ahead, plus this ticket. Sharp merges." So in the prototype the queue's own flowd run of the candidate is the gate, and Sharp is asked to run none.
+
+- **It is asked for by name.** `sharp compose-candidate` takes `"gate": "caller"`, `forgectl-hosted-plan` takes `--sharp-gate-by-queue-run`, and Platform's file takes `project_plans.sharp.gate_by_queue_run`. Each is off by default.
+- **Nothing is bypassed.** Without the setting Sharp still refuses a tree that has a gate (`sandbox_unavailable`), and the queue answers `composition_failed` with that reason.
+- **What it costs.** A candidate is proven to compile only as far as the project's landing workflow builds it. Sharp's report says `gated: false` and names the gate it owes.
+- **Standing.** Compile only, untested. It ran once on the development host's demo.
+
 ### 4.1 Git remote and code browser
 
 - **Exists.** Tenant-scoped Git over TLS, quotas, audit, backup (`platform/docs/architecture.md`, "Tenants and Git ingress"). Platform shells out to `git` for every read. `GET /v1/projects` and `GET /v1/projects/:id` exist.
