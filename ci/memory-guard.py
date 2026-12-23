@@ -7,10 +7,13 @@ cargo artifacts read by every test link), which `forgectl run-ci` counts as used
 inactive file). The cache is reclaimable, so the kernel never killed anything, but the run shows memory=HIGH and a
 real leak would hide behind it.
 
-This guard samples the container's cgroup. When usage minus inactive file passes the trigger it syncs and asks the
-kernel to drop the cache of the files under the given directories (POSIX_FADV_DONTNEED, clean pages only, no
-privilege). No test is skipped or reordered. It also reports the kernel's own verdict: any OOM kill in
-memory.events is printed as an infrastructure failure naming memory.
+This guard samples the container's cgroup. When usage minus inactive file passes the trigger it writes out the
+files under the given directories (sync_file_range) and asks the kernel to drop their cache (POSIX_FADV_DONTNEED, clean
+pages only, no privilege). It never calls sync(): that waits for the writes of the whole host, and on 23 December 2026
+it held a gate for 21 minutes behind other sessions. fdatasync per file also waits for the file system's journal: on
+that host 200 new files of 100 KB took 39 seconds with it and 4 this way, and the same files once clean took 22
+seconds with it and under 0.01 this way. No test is skipped or reordered. It also reports the kernel's own verdict:
+any OOM kill in memory.events is printed as an infrastructure failure naming memory.
 
   memory-guard.py watch DIR...      loop until stdin closes or SIGTERM; prints one summary line on exit
   memory-guard.py --once DIR...     one sample and, over the trigger, one eviction (used by the selftest)
@@ -18,6 +21,7 @@ memory.events is printed as an infrastructure failure naming memory.
 Environment: MEMORY_GUARD_CGROUP (default /sys/fs/cgroup), MEMORY_GUARD_TRIGGER_BYTES (default 4500000000, 56 percent of
 the lane's 8 GB), MEMORY_GUARD_INTERVAL (seconds, default 0.5).
 """
+import ctypes
 import os
 import signal
 import sys
@@ -56,26 +60,47 @@ def used():
     return cur - read_key("memory.stat", "inactive_file")
 
 
-def evict(dirs):
-    """Drop the clean page cache of every file under dirs. Returns the number of files asked."""
-    os.sync()
+# The flags of sync_file_range(2). It writes the pages of one file and leaves the rest of the host alone.
+WAIT_BEFORE, WRITE, WAIT_AFTER = 1, 2, 4
+LIBC = ctypes.CDLL(None)
+LIBC.sync_file_range.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+
+
+def each_file(paths, act):
+    """Call act with a descriptor of every file that opens. Returns the number of calls that worked."""
     n = 0
-    for top in dirs:
-        for root, _, files in os.walk(top, followlinks=False):
-            for name in files:
-                path = os.path.join(root, name)
-                try:
-                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                except OSError:
-                    continue
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                    n += 1
-                except OSError:
-                    pass
-                finally:
-                    os.close(fd)
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            act(fd)
+            n += 1
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
     return n
+
+
+def drop(fd):
+    """Wait for the file's own writes, then drop its cache. A page that stays dirty stays cached."""
+    LIBC.sync_file_range(fd, 0, 0, WAIT_BEFORE | WRITE | WAIT_AFTER)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def evict(dirs):
+    """Drop the page cache of every file under dirs. Returns the number of files asked."""
+    paths = [
+        os.path.join(root, name)
+        for top in dirs
+        for root, _, files in os.walk(top, followlinks=False)
+        for name in files
+    ]
+    # Every write starts before the first wait, so the disk gets them together.
+    each_file(paths, lambda fd: LIBC.sync_file_range(fd, 0, 0, WRITE))
+    return each_file(paths, drop)
 
 
 class Stats:
