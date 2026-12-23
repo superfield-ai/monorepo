@@ -30,7 +30,8 @@
 # land     runs `forgectl batch-record <name> --evidence FILE`, which binds the last `gate-packages` or `gate-lane`
 #          line to the tip (it refuses a stale sha or tree, a fail, a refused line naming its not_run packages, a
 #          missing package, and a docs lane on a change that needs code). A last line that is a `gate-lane` line is
-#          refused here, before forgectl is asked, when accepts-lane would exit 2. Then, under `flock -o -w 900 <lock>`, it runs `forgectl merge-feature --batch <name> --no-push`,
+#          refused here, before forgectl is asked, when accepts-lane would exit 2. Then, under
+#          `flock -o -w 900 <lock>`, it runs `forgectl merge-feature --batch <name> --no-push`,
 #          which lands every member whole by compare-and-swap on trunk, or nothing. When INTEGRATION_FORGECTL_GUARD
 #          names the guarded wrapper (~/.agents/scripts/_shared/forgectl-guarded.sh) the landing runs through it.
 #          The lock defaults to <git common dir>/superfield-merge.lock (INTEGRATION_MERGE_LOCK or --lock overrides
