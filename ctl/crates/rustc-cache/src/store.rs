@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const META: &str = "meta.json";
+/// The dep-info output. Cargo reads it the moment the wrapper exits, so a
+/// stored one is turned back into the restoring side's paths
+/// (`ci-host-store-keys-match-paths`).
+pub(crate) const DEP_INFO: &str = ".d";
 
 /// `ci-library-cache-size`: libraries and metadata compress to about a
 /// quarter of their size (measured: rlib 22%, rmeta 33% at level 3, 22 ms to
@@ -311,10 +315,11 @@ pub fn has_writable_output(dir: &Path) -> bool {
 }
 
 /// Restore `name` from the entry into `out_dir`: a reflink where the
-/// filesystem supports it, else a hardlink on one mount, else a copy. The
-/// restored file's modification time is set to now so cargo's own freshness
-/// check, which the next build still runs, sees an output newer than its
-/// inputs; on a hardlink that is also the store file's last-use time.
+/// filesystem supports it, else a hardlink on one mount, else a copy. A file
+/// with its own inode gets the time now. A hardlink keeps the store file's
+/// time: another build dir shares that inode, and a linker reading it there
+/// stops when the time moves. Cargo's freshness check needs one new output
+/// per crate, which [`time_carrier`] picks and [`restore_copy`] writes.
 ///
 /// A hardlink shares the store file's inode, so the store file is read-only.
 /// If it is not (someone made it writable through a link), the entry is
@@ -329,6 +334,24 @@ pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<Rest
 /// allowed: it is a separate inode.
 pub fn restore_copy(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<Restored> {
     restore_from(entry, name, out_dir, false)
+}
+
+/// The one output of an entry a restore must give its own inode and the time
+/// now (`rustc-cache-restore-changes-files-a-linker-reads`). Cargo takes the
+/// newest of a crate's outputs and wants it no older than its dependencies'
+/// outputs, among them a build script's, which every build dir writes new.
+/// The smallest output costs the least disk: for a library the `.rmeta`,
+/// which no linker reads. Cargo does not compare the dep-info file.
+pub fn time_carrier<'a>(entry: &Path, outputs: &'a [String]) -> Option<&'a str> {
+    outputs
+        .iter()
+        .filter(|name| !name.ends_with(DEP_INFO))
+        .min_by_key(|name| {
+            stored_name(entry, name)
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or(u64::MAX, |m| m.len())
+        })
+        .map(String::as_str)
 }
 
 /// Clone `from` into a new file `to` with `FICLONE`. Fails when the
@@ -406,10 +429,9 @@ fn restore_from(
         perm.set_readonly(false);
         let _ = std::fs::set_permissions(&to, perm);
     }
-    // Opened read-only on purpose: the owner may set the times through a
-    // read-only descriptor, and a hardlinked store file cannot be opened for
-    // write at all.
-    let _ = std::fs::File::open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    if how != Restored::Hardlink {
+        let _ = std::fs::File::open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    }
     Ok(how)
 }
 
@@ -475,6 +497,41 @@ mod tests {
         )
         .unwrap();
         assert!(!has_writable_output(&entry));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `rustc-cache-restore-changes-files-a-linker-reads`: two build dirs
+    /// restored by hard link share one inode. A linker that has the first
+    /// dir's library open compares its modification time and stops when it
+    /// moved, so the second restore must leave that time alone.
+    #[test]
+    fn a_second_linked_restore_leaves_the_first_dirs_time_alone() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("forge-rc-two-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (entry, one, two) = (dir.join("entry"), dir.join("one"), dir.join("two"));
+        for d in [&entry, &one, &two] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (name, stored) = ("libx.rlib", entry.join("libx.rlib"));
+        std::fs::write(&stored, b"library").unwrap();
+        std::fs::set_permissions(&stored, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let first = restore(&entry, name, &one).unwrap();
+        let before = std::fs::metadata(one.join(name)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let second = restore(&entry, name, &two).unwrap();
+        let after = std::fs::metadata(one.join(name)).unwrap();
+        assert_eq!(first, second);
+        if second == Restored::Hardlink {
+            let shared = std::fs::metadata(two.join(name)).unwrap().ino();
+            assert_eq!(after.ino(), shared, "a hard link shares the inode");
+        }
+        assert_eq!(
+            before.modified().unwrap(),
+            after.modified().unwrap(),
+            "the second restore changed the first dir's file"
+        );
+        assert_eq!(before.mode(), after.mode());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
