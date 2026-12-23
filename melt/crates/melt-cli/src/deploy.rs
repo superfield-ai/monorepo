@@ -888,14 +888,14 @@ pub struct Spec {
 }
 
 /// Reads one YAML mapping and refuses any key nobody asked for.
-struct Fields<'a> {
-    what: String,
+pub(crate) struct Fields<'a> {
+    pub(crate) what: String,
     map: &'a Map<String, Value>,
     seen: BTreeSet<&'static str>,
 }
 
 impl<'a> Fields<'a> {
-    fn new(what: &str, v: &'a Value) -> Result<Fields<'a>, String> {
+    pub(crate) fn new(what: &str, v: &'a Value) -> Result<Fields<'a>, String> {
         let map = v
             .as_object()
             .ok_or_else(|| format!("{what} must be a mapping"))?;
@@ -906,12 +906,12 @@ impl<'a> Fields<'a> {
         })
     }
 
-    fn get(&mut self, key: &'static str) -> Option<&'a Value> {
+    pub(crate) fn get(&mut self, key: &'static str) -> Option<&'a Value> {
         self.seen.insert(key);
         self.map.get(key).filter(|v| !v.is_null())
     }
 
-    fn string(&mut self, key: &'static str) -> Result<Option<String>, String> {
+    pub(crate) fn string(&mut self, key: &'static str) -> Result<Option<String>, String> {
         match self.get(key) {
             None => Ok(None),
             Some(Value::String(s)) => Ok(Some(s.clone())),
@@ -919,7 +919,7 @@ impl<'a> Fields<'a> {
         }
     }
 
-    fn required(&mut self, key: &'static str) -> Result<String, String> {
+    pub(crate) fn required(&mut self, key: &'static str) -> Result<String, String> {
         self.string(key)?
             .ok_or_else(|| format!("{}: {key} is required", self.what))
     }
@@ -942,7 +942,7 @@ impl<'a> Fields<'a> {
         }
     }
 
-    fn done(self) -> Result<(), String> {
+    pub(crate) fn done(self) -> Result<(), String> {
         for k in self.map.keys() {
             if !self.seen.contains(k.as_str()) {
                 return Err(format!("{}: unknown field {k}", self.what));

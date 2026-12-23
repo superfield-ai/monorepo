@@ -1,13 +1,16 @@
 //! The release set against the real `ccsd-ctl` binary (feature
 //! `ccsd-m5-reproducible-artifacts`, ADR 0028).
 //!
-//! The set is the real built ccsd binaries (copied from this build), an SBOM
-//! made from the workspace `Cargo.lock`, and a manifest signed with a fresh
-//! release key. Every command runs as a child process, as this test's one UID.
+//! The set is the real built ccsd binaries (copied from this build), a stand-in
+//! file named `melt` (a `ccsd-core` test cannot build the `melt` program), two
+//! SBOM files made from the workspace `Cargo.lock`, and a manifest signed with a
+//! fresh release key. Every command runs as a child process, as this test's one UID.
 //!
 //! - `the_genuine_set_is_accepted_and_each_defect_is_refused_by_name`: accept,
 //!   then a flipped binary byte, a changed manifest, a wrong signer, a missing
 //!   file and an unlisted file are each refused, and the output names it.
+//! - `the_sbom_command_names_the_program_and_holds_exactly_the_listed_packages`:
+//!   `--name` and `--version`, and `ccsd` without them.
 //! - `defeat_run_a_verifier_that_skips_the_digest_check_accepts_a_flipped_byte`:
 //!   the digest check is the only thing that refuses a flipped binary byte, so
 //!   a re-signed manifest over the changed byte (what an attacker without the
@@ -15,7 +18,8 @@
 //!   manifest does not pass, and that signing the flipped set under a wrong
 //!   key is refused as a wrong signer.
 //!
-//! The byte-for-byte rebuild is `ccsd/scripts/repro-build.sh`, run by hand.
+//! The byte-for-byte rebuild is `ccsd/scripts/repro-build.sh`, run by hand. It
+//! and `ci/ccsd-repro-check.sh` use the real `melt` program.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -54,6 +58,15 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// `ccsd-ctl artifacts sbom` over the workspace `Cargo.lock`, with `extra`.
+fn sbom(out: &Path, extra: &[&str]) {
+    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Cargo.lock");
+    let mut args = vec!["artifacts", "sbom", "--lock", s(&lock), "--out", s(out)];
+    args.extend(extra);
+    let o = ctl(&args);
+    assert!(o.status.success(), "{}", text(&o));
+}
+
 /// A signed release set in a new directory, with its trusted public key.
 fn signed_set(root: &Path, name: &str) -> (PathBuf, String) {
     let dir = root.join(name);
@@ -61,16 +74,12 @@ fn signed_set(root: &Path, name: &str) -> (PathBuf, String) {
     for (n, src) in BINS {
         std::fs::copy(src, dir.join(n)).unwrap();
     }
-    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Cargo.lock");
-    let o = ctl(&[
-        "artifacts",
-        "sbom",
-        "--lock",
-        s(&lock),
-        "--out",
-        s(&dir.join("ccsd.cdx.json")),
-    ]);
-    assert!(o.status.success(), "{}", text(&o));
+    std::fs::write(dir.join("melt"), "a stand-in for the melt program").unwrap();
+    sbom(&dir.join("ccsd.cdx.json"), &[]);
+    sbom(
+        &dir.join("melt.cdx.json"),
+        &["--name", "melt", "--version", "0.5.0"],
+    );
     let key = root.join(format!("{name}.key"));
     let o = ctl(&["release-key", "create", s(&key)]);
     assert!(o.status.success(), "{}", text(&o));
@@ -96,7 +105,7 @@ fn the_genuine_set_is_accepted_and_each_defect_is_refused_by_name() {
     assert!(sbom.contains("\"bomFormat\": \"CycloneDX\"") && sbom.contains("pkg:cargo/ring@"));
     let ok = verify(&dir, &public);
     assert!(ok.status.success(), "{}", text(&ok));
-    assert!(text(&ok).contains("verified 10 files"), "{}", text(&ok));
+    assert!(text(&ok).contains("verified 12 files"), "{}", text(&ok));
 
     let refused = |o: Output, want: &str| {
         assert!(!o.status.success(), "accepted, wanted {want}");
@@ -110,6 +119,28 @@ fn the_genuine_set_is_accepted_and_each_defect_is_refused_by_name() {
     std::fs::write(&bin, &flipped).unwrap();
     refused(verify(&dir, &public), "modified file ccsd-proxy");
     std::fs::write(&bin, &orig).unwrap();
+
+    let melt = dir.join("melt");
+    let orig = std::fs::read(&melt).unwrap();
+    let mut flipped = orig.clone();
+    flipped[0] ^= 1;
+    std::fs::write(&melt, &flipped).unwrap();
+    refused(verify(&dir, &public), "modified file melt:");
+    std::fs::remove_file(&melt).unwrap();
+    refused(verify(&dir, &public), "missing file melt\n");
+    // The manifest lists `melt`, so that refusal needs no list of required
+    // names. The signer's refusal does: no signed set comes without `melt`.
+    let key = root.path().join("rel.key");
+    refused(
+        ctl(&["artifacts", "sign", "--dir", s(&dir), "--key", s(&key)]),
+        "cannot sign: melt is missing from",
+    );
+    std::fs::write(&melt, &orig).unwrap();
+
+    let melt_sbom = std::fs::read(dir.join("melt.cdx.json")).unwrap();
+    std::fs::remove_file(dir.join("melt.cdx.json")).unwrap();
+    refused(verify(&dir, &public), "missing file melt.cdx.json");
+    std::fs::write(dir.join("melt.cdx.json"), &melt_sbom).unwrap();
 
     let manifest = std::fs::read_to_string(dir.join("MANIFEST")).unwrap();
     std::fs::write(
@@ -134,6 +165,66 @@ fn the_genuine_set_is_accepted_and_each_defect_is_refused_by_name() {
     refused(verify(&dir, &public), "unlisted file stray");
     std::fs::remove_file(dir.join("stray")).unwrap();
     assert!(verify(&dir, &public).status.success());
+}
+
+#[test]
+fn the_sbom_command_names_the_program_and_holds_exactly_the_listed_packages() {
+    let root = tempfile::tempdir().unwrap();
+    let lock =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Cargo.lock"))
+            .unwrap();
+    let ring = lock
+        .split("name = \"ring\"\nversion = \"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .expect("ring in Cargo.lock");
+    let list = root.path().join("list");
+    std::fs::write(
+        &list,
+        format!("ccsd-core v0.1.0 (/some/dir)\nring v{ring}\n"),
+    )
+    .unwrap();
+    let make = |name: &str, extra: &[&str]| {
+        let out = root.path().join(name);
+        let mut args = vec!["--packages", s(&list)];
+        args.extend(extra);
+        sbom(&out, &args);
+        std::fs::read_to_string(out).unwrap()
+    };
+    let melt = ["--name", "melt", "--version", "9.8.7"];
+    let one = make("one", &melt);
+    assert_eq!(one, make("two", &melt), "two runs differ");
+    let doc: serde_json::Value = serde_json::from_str(&one).unwrap();
+    assert_eq!(doc["metadata"]["component"]["name"], "melt");
+    assert_eq!(doc["metadata"]["component"]["version"], "9.8.7");
+    let purls: Vec<_> = doc["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["purl"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        purls,
+        [
+            "pkg:cargo/ccsd-core@0.1.0".to_string(),
+            format!("pkg:cargo/ring@{ring}")
+        ]
+    );
+    let doc: serde_json::Value = serde_json::from_str(&make("plain", &[])).unwrap();
+    assert_eq!(doc["metadata"]["component"]["name"], "ccsd");
+    assert_eq!(
+        doc["metadata"]["component"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+
+    // One flag without the other would name a program with another's version.
+    let o = ctl(&["artifacts", "sbom", "--lock", s(&list), "--name", "melt"]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o).contains("--name and --version go together"),
+        "{}",
+        text(&o)
+    );
 }
 
 #[test]
