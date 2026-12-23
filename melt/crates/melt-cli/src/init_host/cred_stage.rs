@@ -32,6 +32,8 @@ use crate::dev_ccsd::{
 };
 use crate::dev_run::own_binary;
 
+/// How each value of a scaffolded settings file starts that the operator must replace (`docs/design/new.md`).
+const PLACEHOLDER: &str = "FILL-IN-";
 const CORE: &str = "core";
 const SEAL: &str = "seal-service";
 /// The keeper's word. It is Melt's own and not in the usage line.
@@ -308,6 +310,9 @@ impl Stage {
     /// The refusals of a start.
     fn check(&self) -> Result<(), String> {
         let name = self.file.display();
+        if let Some(what) = placeholder(&self.settings) {
+            return Err(format!("{name}: {what}: replace the {PLACEHOLDER} value"));
+        }
         let Some(core) = self.settings.start.iter().find(|e| e.role == CORE) else {
             return Ok(());
         };
@@ -515,6 +520,37 @@ impl Stage {
             std::thread::sleep(POLL);
         }
     }
+}
+
+/// The first value that still holds a placeholder, by its key, or by its role and argument. A UID and a key of hex
+/// digits cannot hold one, because the reader refuses it.
+fn placeholder(s: &Settings) -> Option<String> {
+    let held = |v: &str| v.contains(PLACEHOLDER);
+    let keys = [
+        ("socket", &s.socket),
+        ("store", &s.store),
+        ("state", &s.state),
+        ("seal: socket", &s.seal_socket),
+        ("seal: dir", &s.seal_dir),
+    ];
+    if let Some((key, _)) = keys.iter().find(|k| k.1.as_deref().is_some_and(held)) {
+        return Some((*key).into());
+    }
+    if s.users_pg_brokers.iter().any(|b| held(&b.1)) {
+        return Some("users: pg_brokers: provider".into());
+    }
+    s.start.iter().find_map(|entry| {
+        let role = &entry.role;
+        if entry.ready.as_deref().is_some_and(held) {
+            return Some(format!("start: ready of {role}"));
+        }
+        let at = entry.args.iter().position(|a| held(a))?;
+        // A value is named by its flag.
+        let flag = at.checked_sub(1).map(|i| &entry.args[i]);
+        let named = flag.filter(|f| f.starts_with("--"));
+        let argument = named.unwrap_or(&entry.args[at]);
+        Some(format!("start: args of {role}: {argument}"))
+    })
 }
 
 /// Sends `SIGTERM` to `pid`, and `SIGKILL` when it still runs after `grace`. Returns the signal that ended it.

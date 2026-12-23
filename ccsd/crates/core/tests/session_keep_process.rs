@@ -7,14 +7,20 @@
 //! login through the broker's socket, and the audit is read from core's signed journal. The waits are real: a
 //! session lasts 60 seconds.
 //!
-//! The scaffold guide's step 1 starts `ccsd-seal-service` and `ccsd` on it with `--seal-service` (feature
+//! The scaffold guide's step 1 starts the seal service and core on it (feature
 //! `melt-host-guide-uses-remote-operator-seal`), and its "Moving a host to the remote seal" moves a software-sealed
-//! store. Both run here as written, with the real service and a stand-in for `ssh` that links the forwarded socket path
-//! to the service's socket on the same host.
+//! store. Both run here with the real service and a stand-in for `ssh` that links the forwarded socket path to the
+//! service's socket on the same host.
 //!
-//! The guide's step 1 also starts `ccsd-audit-sink` and `ccsd-audit-verifier --serve`, and `ccsd` with
-//! `--audit-shipper` and `--receipt-issuer-key` (feature `ccsd-journal-compacts-on-a-melt-deployed-host`). The guide
-//! tests run them as written, with the audit crate's shipped (default feature) programs. Under the small journal bound
+//! The guide names one program, `melt` (feature `melt-new-deploy-guide-uses-melt-cred`), which is not this crate's. So
+//! `melt` is a stand-in here ([`melt_stand_in`]): `melt cred ctl` and `melt cred pg-broker` are this crate's programs
+//! with the socket Melt fills in. What `melt init-host --cred-only` starts is read from the settings files `melt new`
+//! writes, after the guide's own commands filled them ([`Settings`]). The real `melt` runs the guide's step 1 in
+//! melt-cli's `tests/new_cred_settings.rs`.
+//!
+//! The settings start the audit sink and verifier, and core with `--audit-shipper` and `--receipt-issuer-key` (feature
+//! `ccsd-journal-compacts-on-a-melt-deployed-host`). The guide tests run them with the audit crate's shipped (default
+//! feature) programs. Under the small journal bound
 //! of the feature `test-journal-bounds`, the three kept sessions of steps 4 and 7 make core compact its journal each
 //! time it passes half the bound, across a restart of core, and the sink keeps every record core signed.
 //!
@@ -1180,6 +1186,9 @@ fn session_keep_refuses_what_it_cannot_keep() {
 
 /// `docs/deploy.md` of an app `melt new` writes.
 const GUIDE: &str = include_str!("../../../../melt/crates/melt-cli/templates/deploy-guide.md");
+/// `deploy/cred.yaml` and `deploy/cred-seal.yaml` of that app.
+const CRED: &str = include_str!("../../../../melt/crates/melt-cli/templates/cred.yaml");
+const CRED_SEAL: &str = include_str!("../../../../melt/crates/melt-cli/templates/cred-seal.yaml");
 
 /// Each broker the guide's steps start: its endpoint under `pg/`, and the role and database a login through it names.
 /// `health`, `schema` and `server` are the endpoints of the scaffold's deploy specs.
@@ -1272,9 +1281,113 @@ ln -sfn "${forward#*:}" "${forward%%:*}"
 exec sleep 100000
 "#;
 
-/// The control host of step 1 of "The first deploy", run as written in `dir/control`: the seal service and the
-/// forward loop with [`SSH_STAND_IN`] for `ssh`. `fill` maps the guide's paths. The shell, and the service's public
-/// key it printed, once the forwarded socket answers.
+/// A stand-in `melt` for the commands of the guide, whose core listens on `socket`. `melt cred ctl` and `melt cred
+/// pg-broker` run `ctl` and this crate's broker with the socket in front, as Melt fills it from the settings.
+/// `melt init-host --cred-only --settings FILE` starts the seal service of FILE and records its key. Nothing else is
+/// answered.
+fn melt_stand_in(socket: &Path, ctl: &Path) -> String {
+    format!(
+        r#"#!/bin/bash
+set -e
+case "$1 $2" in
+"cred ctl") shift 2; exec '{ctl}' --socket '{socket}' "$@" ;;
+"cred pg-broker") shift 2; exec '{broker}' --core-socket '{socket}' "$@" ;;
+"init-host --cred-only") ;;
+*) echo "melt stand-in: $*" >&2; exit 2 ;;
+esac
+[[ "$3" == "--settings" ]] || {{ echo "melt stand-in: $*" >&2; exit 2; }}
+key() {{ sed -n "s/^ *$1: //p" "$file"; }}
+file=$4
+state=$(key state)
+mkdir -p -m 700 "$state"
+'{seal}' --dir "$(key dir)" --socket "$(key socket)" 2> "$state/seal-service.log" &
+until grep -q 'listening on' "$state/seal-service.log"; do sleep 0.1; done
+sed -n 's/^ccsd-seal-service: public key //p' "$state/seal-service.log" > "$state/seal-key"
+"#,
+        ctl = ctl.display(),
+        socket = socket.display(),
+        broker = env!("CARGO_BIN_EXE_ccsd-pg-broker"),
+        seal = env!("CARGO_BIN_EXE_ccsd-seal-service"),
+    )
+}
+
+/// The settings file of the serving host after the guide's commands filled it. It reads the shape of the template and
+/// no other YAML: one key on a line, and lists in brackets.
+struct Settings(String);
+
+impl Settings {
+    fn read(app: &Path) -> Settings {
+        let text = std::fs::read_to_string(app.join("deploy/cred.yaml")).unwrap();
+        assert!(
+            !text
+                .lines()
+                .any(|l| !l.starts_with('#') && l.contains("FILL-IN-")),
+            "{text}"
+        );
+        Settings(text)
+    }
+
+    /// The value of the first line that starts with `key`, its indent included, without quotes and brackets.
+    fn value(&self, key: &str) -> Option<&str> {
+        let value = self
+            .0
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(": "))?;
+        Some(value.trim_matches(['"', '[', ']']))
+    }
+
+    fn required(&self, key: &str) -> &str {
+        self.value(key)
+            .unwrap_or_else(|| panic!("no {key:?}: {}", self.0))
+    }
+
+    /// The `args` of `role` in the `start` list.
+    fn args(&self, role: &str) -> Vec<String> {
+        let (_, entry) = self
+            .0
+            .split_once(&format!("  - role: {role}\n    args: "))
+            .unwrap_or_else(|| panic!("no {role}: {}", self.0));
+        let end = entry.find(']').expect("a list");
+        serde_json::from_str(&entry[..=end]).unwrap()
+    }
+
+    /// The start of core as `melt cred core` fills it: the flags of the keys, `--store-id` or `--create-store`, then
+    /// `args`.
+    fn core(&self, args: &[String]) -> String {
+        let store = match self.value("store_id") {
+            Some(id) => format!("--store-id {id}"),
+            None => "--create-store".into(),
+        };
+        let broker = self.required("    - { uid");
+        let (broker, provider) = broker
+            .trim_end_matches(" }")
+            .split_once(", provider: ")
+            .expect("a broker");
+        format!(
+            "ccsd --socket {} --store {} {store} --allow-uid {} --admin {} --pg-broker {broker}={provider} \
+             --seal-service {} --seal-service-uid {} --seal-service-key {} {}\n",
+            self.required("socket"),
+            self.required("store"),
+            self.required("  allow"),
+            self.required("  admin"),
+            self.required("  socket"),
+            self.required("  uid"),
+            self.required("  key"),
+            args.join(" ")
+        )
+    }
+}
+
+/// The app's settings files in `app/deploy`, as `melt new` writes them, with the guide's paths mapped by `fill`.
+fn scaffold_settings(app: &Path, fill: &dyn Fn(String) -> String) {
+    std::fs::create_dir(app.join("deploy")).unwrap();
+    std::fs::write(app.join("deploy/cred.yaml"), fill(CRED.into())).unwrap();
+    std::fs::write(app.join("deploy/cred-seal.yaml"), fill(CRED_SEAL.into())).unwrap();
+}
+
+/// The control host of step 1 of "The first deploy", run as written in `dir`, the app's directory: the seal service
+/// and the forward loop with [`SSH_STAND_IN`] for `ssh`. `fill` maps the guide's paths. The shell, and the service's
+/// public key, once the forwarded socket answers.
 fn guide_control_host(
     dir: &Path,
     bin: &Path,
@@ -1285,28 +1398,28 @@ fn guide_control_host(
     let blocks = guide_section_step_blocks("The first deploy", 1);
     assert_eq!(
         blocks.len(),
-        3,
-        "step 1: the control host, the audit sink and verifier, then ccsd: {blocks:?}"
+        5,
+        "step 1: the seal service, the forward, the settings, the verifier's key, then the roles: {blocks:?}"
     );
-    assert!(blocks[0].contains("ccsd-seal-service") && blocks[0].contains("ssh -N"));
-    let control = fill(blocks[0].clone()).replace("SERVING_HOST", "serving-host");
+    assert!(blocks[0].contains("deploy/cred-seal.yaml") && blocks[1].contains("ssh -N"));
+    let control = fill(blocks[..2].concat()).replace("SERVING_HOST", "serving-host");
     assert!(!control.contains("$HOME"), "{control}");
+    let control = format!("cd {}\n{control}", dir.display());
     let shell = Shell::start(&control, path, dir.join("control.log"));
     let forwarded = dir.join("seal.sock");
     wait_for(
         "ran the guide's seal service and forward",
         60,
         || shell.log(),
-        || shell.log().contains("listening on") && UnixStream::connect(&forwarded).is_ok(),
+        || UnixStream::connect(&forwarded).is_ok(),
     );
+    // The guide's `cat` prints the key alone on its line.
     let log = shell.log();
     let key = log
         .lines()
-        .find_map(|l| l.strip_prefix("ccsd-seal-service: public key "))
+        .find(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit()))
         .unwrap_or_else(|| panic!("no public key line: {log}"))
-        .trim()
         .to_string();
-    assert_eq!(key.len(), 64, "{key}");
     (shell, key)
 }
 
@@ -1400,9 +1513,9 @@ struct GuideRun<'a> {
     /// The four admin brokers of step 6 run too. Without them the host keeps the three sessions of steps 4 and 7,
     /// as one does once `melt init-host` is done.
     init_brokers: bool,
-    /// Step 1's `ccsd` pins the verifier's key. Off for the defeat run of the receipts.
+    /// Core pins the verifier's key. Off for the defeat run of the receipts.
     pin_issuer: bool,
-    /// Test-only flags put at the end of step 1's `ccsd` command.
+    /// Test-only flags put at the end of core's command.
     ccsd_extra: &'a str,
 }
 
@@ -1484,20 +1597,6 @@ fn audit_bins() -> &'static Path {
     })
 }
 
-/// `script` without the line that starts with `flag`, its last, and without the `\` before it.
-fn without_last_flag(script: &str, flag: &str) -> String {
-    let mut lines: Vec<&str> = script.lines().collect();
-    let at = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with(flag))
-        .unwrap_or_else(|| panic!("no {flag} in {script}"));
-    assert_eq!(at + 1, lines.len(), "{flag} is not the last line: {script}");
-    lines.remove(at);
-    let prev = lines.last_mut().unwrap();
-    *prev = prev.strip_suffix(" \\").expect("a continued line");
-    format!("{}\n", lines.join("\n"))
-}
-
 /// One compaction core logged: the journal's records and bytes before and after.
 #[derive(Debug, Clone, Copy)]
 struct Compaction {
@@ -1543,16 +1642,17 @@ fn info(e: &AuditEpochWire) -> (StreamId, EpochInfo) {
 
 /// A new host after the commands of steps 1 to 4, the broker loop of step 6, and step 7 of the guide, run as written.
 /// Placeholders are filled in as the guide says, the paths move under a temporary directory, and `127.0.0.1:5432` is
-/// the test Postgres. Two things stand in. `openssl` prints that server's password, so step 2 imports it. `melt
+/// the test Postgres. Three things stand in. `melt` is [`melt_stand_in`], and this struct starts the roles of the
+/// settings file. `openssl` prints that server's password, so step 2 imports it. `melt
 /// init-host`, which is not this crate's program, is replaced by the import of the one role password the server's
 /// broker reads, for the owner the guide gives it.
 struct GuideHost {
     path: String,
     brokers: &'static [(&'static str, &'static str, &'static str)],
     store_id: String,
-    /// Step 1's `ccsd` command, as run.
+    /// Core's command, as run.
     serving: String,
-    /// Step 1's audit block, as run.
+    /// The commands of the audit sink and verifier, as run.
     audit_script: String,
     ccsd: Option<Shell>,
     /// The log of each `ccsd` started, in order.
@@ -1584,9 +1684,14 @@ impl GuideHost {
             &bin.join("openssl"),
             &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", pg().password),
         );
-        if !run.renewal {
+        let ctl = if run.renewal {
+            PathBuf::from(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        } else {
             program(&bin.join("ccsd-ctl"), &ctl_without_renewal());
-        }
+            bin.join("ccsd-ctl")
+        };
+        let socket = dir.path().join("core.sock");
+        program(&bin.join("melt"), &melt_stand_in(&socket, &ctl));
         let shipped = Path::new(env!("CARGO_BIN_EXE_ccsd")).parent().unwrap();
         let path = format!(
             "{}:{}:{}:/usr/bin:/bin",
@@ -1606,15 +1711,20 @@ impl GuideHost {
                 .replace("sha256:SERVER_DIGEST", &digest)
         };
 
-        // Step 1 as written: the control host's seal service and forward, the audit sink and verifier, then ccsd
-        // pinned to the service's key and to the verifier's.
+        // Step 1 as written: the control host's seal service and forward, then the commands that fill the settings,
+        // pinned to the service's key and to the verifier's. The roles of those settings start in their order.
+        scaffold_settings(dir.path(), &fill);
         let (control, key) = guide_control_host(dir.path(), &bin, &path, &fill);
         let blocks = guide_section_step_blocks("The first deploy", 1);
-        let audit_script = fill(blocks[1].clone());
-        assert!(
-            audit_script.contains("ccsd-audit-sink ")
-                && audit_script.contains("ccsd-audit-verifier --serve "),
-            "{audit_script}"
+        let settings = fill(blocks[2..4].concat()).replace("SERVICE_KEY", &key);
+        let (filled, text) = sh(&format!("cd {root}\n{settings}"), &path);
+        assert!(filled, "the guide's settings: {text}");
+        assert!(blocks[4].ends_with("\nmelt init-host --cred-only\n"));
+        let settings = Settings::read(dir.path());
+        let audit_script = format!(
+            "ccsd-audit-sink {} &\nccsd-audit-verifier {} &\n",
+            settings.args("audit-sink").join(" "),
+            settings.args("audit-verifier").join(" ")
         );
         let audit = Shell::start(&audit_script, &path, dir.path().join("audit.log"));
         let sockets = [
@@ -1627,10 +1737,16 @@ impl GuideHost {
             || audit.log(),
             || sockets.iter().all(|s| UnixStream::connect(s).is_ok()),
         );
-        let mut serving = fill(blocks[2].clone()).replace("SERVICE_KEY", &key);
+        let mut args = settings.args("core");
         if !run.pin_issuer {
-            serving = without_last_flag(&serving, "--receipt-issuer-key");
+            let at = args.iter().position(|a| a == "--receipt-issuer-key");
+            let at = at.expect("the settings pin the issuer key");
+            args.drain(at..at + 2);
         }
+        // Melt names the shipper's program.
+        args.push("--audit-shipper-bin".into());
+        args.push(audit_bins.join("ccsd-audit-shipper").display().to_string());
+        let mut serving = settings.core(&args);
         if !run.ccsd_extra.is_empty() {
             serving = format!("{} {}\n", serving.trim_end(), run.ccsd_extra);
         }
@@ -1656,7 +1772,7 @@ impl GuideHost {
         let (_, owner) = init_host.split_once("--owner-uid ").expect("an owner");
         let owner = owner.split(" --").next().unwrap();
         let stand_in = format!(
-            "printf '%s\\n' '{password}' | ccsd-ctl --socket \"$sock\" vault import --path /melt/db/app_rw \
+            "printf '%s\\n' '{password}' | melt cred ctl vault import --path /melt/db/app_rw \
              --owner-uid {owner} --tier 1 --provider melt-pg\n"
         );
         let mut parts = vec![
@@ -1787,7 +1903,7 @@ impl GuideHost {
         assert!(!logs.contains("JournalFault"), "{logs}");
     }
 
-    /// Stops `ccsd` as a supervisor would and starts it again as step 1 says for a later start: with `--store-id` in
+    /// Stops `ccsd` as a supervisor would and starts it again as Melt does for a later start: with `--store-id` in
     /// place of `--create-store`, with the same seal and audit flags.
     fn restart_ccsd(&mut self) {
         self.ccsd.take().expect("ccsd runs").stop();
@@ -1835,8 +1951,7 @@ impl GuideHost {
         wait_for("the verifier ended", 30, String::new, || !running(pid));
     }
 
-    /// Starts the verifier again with the lines of step 1's audit block: all but the sink's. The key line skips a
-    /// seed that exists.
+    /// Starts the verifier again with its line of the audit script.
     fn start_verifier(&mut self) {
         let script: String = self
             .audit_script
@@ -2083,7 +2198,7 @@ fn following_the_guides_audit_steps_the_journal_compacts_each_time_it_passes_hal
     host.no_journal_fault();
 }
 
-/// Defeat run of the receipts: the same steps with `--receipt-issuer-key` taken out of step 1's `ccsd`, so core runs
+/// Defeat run of the receipts: the same steps with `--receipt-issuer-key` taken out of core's arguments, so core runs
 /// on the development trust. The journal passes half its bound and stays past it: core never compacts.
 #[test]
 fn defeat_run_following_the_guide_without_the_pinned_issuer_key_the_journal_never_compacts() {
@@ -2133,7 +2248,7 @@ fn defeat_run_with_the_renewal_fold_turned_off_a_compaction_leaves_the_journal_o
 }
 
 /// Criterion 5: in the guide's layout, a killed verifier makes core refuse a new grant with code 22 once 60 seconds
-/// pass with no receipt, and the verifier started again with the guide's lines lifts it. No audit record is lost:
+/// pass with no receipt, and the verifier started again with the settings' arguments lifts it. No audit record is lost:
 /// the sink holds every one and it verifies.
 #[test]
 fn following_the_guide_a_killed_verifier_stops_new_grants_after_60_seconds_and_its_restart_lifts_that(
@@ -2250,6 +2365,10 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
         store.display().to_string(),
         cd.display().to_string(),
     );
+    program(
+        &bin.join("melt"),
+        &melt_stand_in(&host.socket(), Path::new(env!("CARGO_BIN_EXE_ccsd-ctl"))),
+    );
     let fill = |text: String| {
         text.replace("__HOST_DIR__/ccsd/core.sock", &socket)
             .replace("__HOST_DIR__/ccsd/store", &store_s)
@@ -2257,7 +2376,13 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
             .replace("$HOME", &format!("{root}/control"))
             .replace("__NAME__", "guide")
     };
+    // Step 1: the control host, then the settings. The audit roles are not started here.
+    scaffold_settings(cd, &fill);
     let (control, key) = guide_control_host(cd, &bin, &path, &fill);
+    let blocks = guide_section_step_blocks("The first deploy", 1);
+    let settings = fill(blocks[2..4].concat()).replace("SERVICE_KEY", &key);
+    let (filled, text) = sh(&format!("cd {root}\n{settings}"), &path);
+    assert!(filled, "the guide's settings: {text}");
     let service_kek = kek_bytes(&cd.join("control/ccsd-seal/guide/key/software.kek"));
 
     // Step 2, with the old ccsd running.
@@ -2265,15 +2390,19 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
     assert!(migrated, "seal migrate: {text}");
     assert!(text.contains("migrated entries"), "{text}");
 
-    // Step 3: stop the old ccsd and start it as the guide writes.
+    // Step 3: stop the old ccsd and start core from the settings, without the audit flags.
     host.stop_ccsd();
     let _ = std::fs::remove_file(host.socket());
-    let restart = fill(guide_move_step(3))
-        .replace("STORE_ID", &hex(&host.store_id))
-        .replace("SERVICE_KEY", &key);
-    for placeholder in ["__", "STORE_ID", "SERVICE_KEY"] {
-        assert!(!restart.contains(placeholder), "{placeholder}: {restart}");
-    }
+    let store_id = hex(&host.store_id);
+    let third = fill(guide_move_step(3)).replace("STORE_ID", &store_id);
+    let fills = third
+        .strip_suffix("melt init-host --cred-only\n")
+        .expect("step 3 ends with the start");
+    let (filled, text) = sh(&format!("cd {root}\n{fills}"), &path);
+    assert!(filled, "move step 3: {text}");
+    let settings = Settings::read(cd);
+    assert_eq!(settings.value("store_id"), Some(store_id.as_str()));
+    let restart = settings.core(&["--responder".into(), me().to_string()]);
     let ccsd = Shell::start(&restart, &path, cd.join("ccsd.log"));
     wait_for(
         "restarted ccsd on the seal service",

@@ -1,0 +1,9 @@
+# The CCSD settings of the control host, which holds the key that seals the serving host's vault.
+# `melt init-host --cred-only --settings deploy/cred-seal.yaml` reads this file. docs/deploy.md says how to replace the
+# FILL-IN- value, the home directory there. The file holds no secret. Only you may be able to write it.
+seal:
+  dir: FILL-IN-HOME/ccsd-seal/__NAME__/key
+  socket: FILL-IN-HOME/ccsd-seal/__NAME__/seal.sock
+state: FILL-IN-HOME/ccsd-seal/__NAME__/state
+start:
+  - role: seal-service

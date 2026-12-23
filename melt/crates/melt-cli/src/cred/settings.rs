@@ -103,7 +103,7 @@ fn check_file(file: &File) -> Result<(), String> {
 }
 
 /// Parses `text`. `name` is the file, for the refusals.
-fn parse(name: &str, text: &str) -> Result<Settings, String> {
+pub(crate) fn parse(name: &str, text: &str) -> Result<Settings, String> {
     let doc: Value = serde_saphyr::from_str(text).map_err(|e| format!("{name}: {e}"))?;
     let mut top = Fields::new(name, &doc)?;
     let mut s = Settings {
@@ -145,7 +145,7 @@ fn parse(name: &str, text: &str) -> Result<Settings, String> {
     for v in list(&mut top, "start")? {
         let mut entry = Fields::new(&format!("{name}: start"), v)?;
         let role = entry.required("role")?;
-        if !super::ROLES.iter().any(|r| r.name == role) {
+        if !super::is_role(&role) {
             return Err(format!("{name}: start: {role:?} is no role of melt cred"));
         }
         // The records of a role are files named after it.
@@ -180,8 +180,16 @@ fn absolute(f: &mut Fields, key: &'static str) -> Result<Option<String>, String>
 
 /// Hex digits, which YAML reads as a number when all of them are decimal.
 fn hex(f: &mut Fields, key: &'static str) -> Result<Option<String>, String> {
-    f.string(key)
-        .map_err(|e| format!("{e}: put the hex digits in quotes"))
+    let text = f
+        .string(key)
+        .map_err(|e| format!("{e}: put the hex digits in quotes"))?;
+    match text {
+        Some(v) if !v.bytes().all(|b| b.is_ascii_hexdigit()) => Err(format!(
+            "{}: {key} must be hex digits, and is {v:?}",
+            f.what
+        )),
+        text => Ok(text),
+    }
 }
 
 fn as_uid(what: &str, key: &str, v: &Value) -> Result<u32, String> {
@@ -291,6 +299,14 @@ start:
             (
                 "store_id: 11223344556677889900112233445566",
                 "F: store_id must be text: put the hex digits in quotes",
+            ),
+            (
+                "store_id: FILL-IN-ID",
+                "F: store_id must be hex digits, and is",
+            ),
+            (
+                "seal: {key: FILL-IN-SEAL-KEY}",
+                "F: seal: key must be hex digits, and is",
             ),
             ("state: st", "F: state must be an absolute path"),
             ("start: core", "F: start must be a list"),
