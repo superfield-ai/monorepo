@@ -413,7 +413,11 @@ impl Drop for Upstream {
     }
 }
 
+/// Every test here that uses TLS starts its upstream first, so this installs the
+/// process's rustls provider for the upstream and for [`try_request`]. A test must not
+/// lean on a sibling for it: each one can run alone in its own process.
 async fn start_upstream(ca: &PerRunCa) -> Upstream {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let (cert, key) = ca.issue_server_cert("api.example.test").unwrap();
     let mut sc = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -547,7 +551,6 @@ fn files_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_daemon_starts_the_proxy_of_a_bound_workload_restarts_it_and_replaces_it_on_a_new_bind()
 {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let ca = PerRunCa::generate().unwrap();
     let upstream = start_upstream(&ca).await;
     let d = deploy(upstream.addr, &ca, true, false);
@@ -750,7 +753,6 @@ fn a_proxy_under_another_uid_without_the_capabilities_refuses_to_start_by_name()
 /// upstream with the credential in the declared header and nowhere else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_http_adapter_the_real_daemon_and_proxy_reach_the_upstream_with_the_credential() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let ca = PerRunCa::generate().unwrap();
     let upstream = start_upstream(&ca).await;
     let d = deploy(upstream.addr, &ca, true, true);
@@ -877,7 +879,6 @@ fn bind_session(rt: &Runtime, n: u8) -> ([u8; 16], [u8; 16]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_through_the_supervised_proxy_reaches_the_upstream_with_the_released_credential()
 {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let ca = PerRunCa::generate().unwrap();
     let upstream = start_upstream(&ca).await;
     let dir = private_dir();
