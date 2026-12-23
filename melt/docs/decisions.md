@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-22: IMAP is downstream of melt, so the adapter, async-imap and testmail are deleted
+
+Status: owner decision of 17 December 2026, for feature `melt-etl-delete-imap`. It changes direction. The owner's words: "imap is a concern downstream of melt". It supersedes the 2026-10-09 entry "melt-etl buys async-imap for its IMAP client" and the 2026-11-13 entry "the IMAP source moves behind an `imap` feature, and async-imap stays imported".
+Choice:
+- `melt-etl` has no IMAP adapter and no `imap` feature. Its features are `default` and `store`. A product that ingests mail implements the `Source` trait itself.
+- `melt_runtime::testmail` and its Greenmail pin are deleted. No gate, seed run or scaffolded app asks for the image.
+- The RUSTSEC-2026-0441 ignore entry is deleted, because pin-utils left the lockfile with async-imap.
+- The IMAP conformance rules the adapter met are `n/a`.
+Alternatives: keeping the `imap` feature off by default, an example crate, or a deprecation period (not taken: IMAP is not Melt's concern, and the adapter had no caller in the repository).
+
 ## 2026-12-22: a melt-flow batch reply names stop reasons, and a refused submission is typed text with no provider message
 
 Status: engineering choice inside the strategy, for feature `melt-flow-reply-names-stop-reason-and-batch-refusal`. It changes no direction. Source: a carbonext report of 16 December 2026. The rules are in [design/flow.md](design/flow.md).
@@ -1043,7 +1053,9 @@ Alternatives: `ureq`, which `melt-runtime` and `anomaly` already use. reqwest. A
 Reason: melt-http's server already runs `hyper` on `tokio`, so its own client is the same library on the same runtime, with HTTP/2 over ALPN. `ureq` blocks a thread per call, has no HTTP/2, and would need a blocking bridge inside every async handler. It stays the right client for blocking callers such as `melt-runtime`. reqwest is dropped by `docs/plan.md`: it is a large client framework with its own redirect, cookie, proxy, and root store policy, and it adds nothing melt-http needs above `hyper-util`. `hyper-rustls` is the rustls project's connector for `hyper-util`, so writing one would copy it. Its root store features stay off.
 Tests: `crates/melt-http/tests/client.rs` runs the client against melt-http's own server over plain HTTP and TLS with a test authority. It checks trace and request id propagation through two servers, a bearer token, HTTP/2 over TLS, refusal by another authority, the deadline on the head and on the body, and the body cap. Defeat run: with the `traceparent` header removed, the trace test and the TLS test fail.
 
-## 2026-10-09: melt-etl buys async-imap for its IMAP client
+## 2026-10-09: melt-etl buys async-imap for its IMAP client (SUPERSEDED, see 2026-12-22 IMAP is downstream of melt)
+
+Superseded: the adapter, async-imap and testmail are deleted (the 2026-12-22 entry, owner decision of 17 December 2026).
 
 Choice: `melt-etl::imap` uses `async-imap` 0.11.3 (the `runtime-tokio` feature, default features off) with `imap-proto` for framing and parsing. The hand-written client is removed: the line reader, the literal reader, the quoting, and the response parsers. TLS is implicit TLS through `tokio-rustls` with the `ring` provider. Trust is the authority the caller passes as PEM to `ImapTls::from_ca_pem`, with no system roots and no switch that turns verification off. There is no STARTTLS, so nothing can strip TLS and fall back to plain text. `ImapSource::new` and `ImapConfig` are unchanged: a plain connection still refuses any host, or any resolved address, that is not loopback. `ImapSource::with_tls` is the new constructor, and it accepts any host because the handshake finishes before the password is sent. This is the same split `melt-pg` made between `connect` and `connect_tls`. The `Source` trait, the stream key, the UID cursor, and the UIDVALIDITY epoch are unchanged. This is not a new owner decision and changes no direction. It follows the 1 October 2026 rule, from the owner's ruling of 30 September 2026, that melt buys mature protocol libraries and owns the products, not the protocol plumbing (the 2026-10-01 entry, melt buys hyper, quinn, rustls, and tokio) and the owner decision of 9 October 2026 that melt buys well-known utilities (the 2026-10-09 entry above). The 2026-10-09 PostgreSQL entry names only the Postgres client as a protocol client melt writes.
 Alternatives: the `imap` crate, whose last stable release is 2.4.1 from January 2021, with 3.0 still in alpha. `async-imap` 0.12.0, released 30 September 2026, which needs Rust 1.88 against the workspace's declared 1.82, and adds `nom` 8 and `base64` 0.23 where 0.11.3 reuses `nom` 7 and `base64` 0.22 already in the lockfile. `imap-next` and `imap-client`, which are younger and much less used. Keeping the written client.
@@ -1589,7 +1601,9 @@ Consequence: built and tested over the double and the stub in `crates/melt-cli/s
 
 Amended 2026-11-14 by feature `melt-replica-process-binding-from-fastenv-root-pid`: the fastenv provider now supplies the binding from `ServiceView.root_pid` (`ProviderProcessBinding`), so `with_secrets` no longer refuses it and the queue-worker certificate is served only to the replica's process tree. A provider that does not declare `incarnation-root-pid` still gets no binding and the refusal stands.
 
-## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported
+## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported (SUPERSEDED, see 2026-12-22 IMAP is downstream of melt)
+
+Superseded: the adapter, async-imap and testmail are deleted (the 2026-12-22 entry, owner decision of 17 December 2026).
 
 Status: engineering choice for feature `melt-etl-pin-utils-rustsec-2026-0441`, decided from canon with no owner question. Source: upstream findings from a Melt product, batches 6 and 7.
 
