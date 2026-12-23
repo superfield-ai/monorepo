@@ -688,7 +688,9 @@ impl Runtime {
                 .service(&old.spec.name)
                 .digest(&old.spec.image)
                 .container(old.container.id());
-            let exit = old.container.stop(old.spec.stop_grace);
+            let exit = old
+                .container
+                .stop_with(self.stop_signal(&old.spec.image), old.spec.stop_grace);
             let usage = old.container.final_usage();
             stop.set_usage(usage.clone());
             op.set_usage(usage);
@@ -798,7 +800,9 @@ impl Runtime {
         op.set_digest(&running.spec.image);
         // Sampling ends before the container does.
         drop(running.sampler);
-        let exit = running.container.stop(running.spec.stop_grace);
+        let exit = running
+            .container
+            .stop_with(self.stop_signal(&running.spec.image), running.spec.stop_grace);
         op.set_usage(running.container.final_usage());
         let exit = exit?;
         let mut state = self.read_state(name)?;
@@ -818,6 +822,41 @@ impl Runtime {
             drop(r.sampler);
             r.container.detach();
         }
+    }
+
+    /// The signal that asks a container of `image` to stop: the image's own `StopSignal`, as `docker stop` reads it,
+    /// or `SIGTERM` when the image names none, names one this launcher does not know, or cannot be read.
+    fn stop_signal(&self, image: &Digest) -> i32 {
+        self.store
+            .resolve(image)
+            .ok()
+            .and_then(|i| i.process().and_then(|p| p.stop_signal().clone()))
+            .and_then(|s| parse_stop_signal(&s))
+            .unwrap_or(libc::SIGTERM)
+    }
+
+    /// [`Runtime::status`] for a decision that ends a container. One failed probe of a live process does not make
+    /// it unhealthy: on a loaded host a probe can run past its limit while the service is fine. The probe is tried
+    /// again, at the health check's interval, for as long as a new container of the service gets to become healthy
+    /// (the check's deadline). A service whose process is gone reads `Stopped` at once.
+    pub fn settled_status(&self, name: &str) -> Result<ServiceStatus> {
+        let mut status = self.status(name)?;
+        if status.health != Health::Unhealthy {
+            return Ok(status);
+        }
+        let check = {
+            let services = self.services.lock().unwrap_or_else(|p| p.into_inner());
+            match services.get(name) {
+                Some(r) => r.spec.health.clone(),
+                None => return Ok(status),
+            }
+        };
+        let deadline = Instant::now() + check.deadline;
+        while status.health == Health::Unhealthy && Instant::now() < deadline {
+            sleep(check.interval);
+            status = self.status(name)?;
+        }
+        Ok(status)
     }
 
     pub fn status(&self, name: &str) -> Result<ServiceStatus> {
@@ -907,9 +946,30 @@ impl Drop for Runtime {
         }
         let services = std::mem::take(self.services.get_mut().unwrap_or_else(|p| p.into_inner()));
         for (_, r) in services {
-            let _ = r.container.stop(r.spec.stop_grace);
+            let signal = self.stop_signal(&r.spec.image);
+            let _ = r.container.stop_with(signal, r.spec.stop_grace);
         }
     }
+}
+
+/// An image's `StopSignal` as a signal number: a name with or without `SIG`, or a number. `None` for anything else.
+fn parse_stop_signal(s: &str) -> Option<i32> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<i32>() {
+        return (1..=64).contains(&n).then_some(n);
+    }
+    let upper = s.to_ascii_uppercase();
+    Some(match upper.strip_prefix("SIG").unwrap_or(&upper) {
+        "TERM" => libc::SIGTERM,
+        "INT" => libc::SIGINT,
+        "QUIT" => libc::SIGQUIT,
+        "HUP" => libc::SIGHUP,
+        "USR1" => libc::SIGUSR1,
+        "USR2" => libc::SIGUSR2,
+        "WINCH" => libc::SIGWINCH,
+        "KILL" => libc::SIGKILL,
+        _ => return None,
+    })
 }
 
 fn wait_healthy(c: &Container, check: &HealthCheck) -> std::result::Result<(), String> {
