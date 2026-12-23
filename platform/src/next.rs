@@ -414,6 +414,8 @@ pub const ADVICE: &[Advice] = &[
       &[h("queue.candidate", "read the candidate's runs"), h("ci.submit", "run the landing workflow on the candidate's commit")], None),
     a("candidate_name_taken", "Another candidate holds this name.", &[h("queue.read", "the line as it is now")], None),
     a("dependency_not_ahead", "The ticket depends on one that is not ahead of it in the line.", &[h("queue.read", "the line and what each ticket waits for")], None),
+    a("invalid_call", "The plan service does not take the call as sent. The detail names the field and the rule. The usual one: a ticket's risk is a number from 1 to 10, sent as text.",
+      &[h("tickets.open", "send it again with the field as the detail asks"), h("guide.read", "the section of the service has each field's rule")], None),
     a("composition_failed", "The queue could not compose a candidate. The detail is the composer's own reason. With sandbox_unavailable, Sharp's compile gate has no sandbox on this server, and nothing merged in its place: only whoever runs this server can change that. Any other detail is about the branches.",
       &[h("queue.questions", "a conflict to answer, if the ticket left the line"), h("queue.leave", "or leave, merge main into the branch, push and enter again")], None),
     a("question_open", "The ticket is out of the line with an open question: the queue could not merge its branch onto main.",

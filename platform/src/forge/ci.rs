@@ -120,6 +120,10 @@ pub struct RunRow {
     /// The registered workflow the run was filed for. `None` when the caller named a manifest digest instead.
     pub workflow: Option<WorkflowDigest>,
     pub view: RunView,
+    /// The agent the run names and its usage row records. For a queue's run it is the agent that entered the ticket.
+    pub requested_by: Option<String>,
+    /// The run's `operation` label. The queue's own runs say `queue-candidate`.
+    pub operation: Option<String>,
 }
 
 // Plan: platform-forge-serial-queue (forge plan §4.9 step 8; decision 2; PRD P5); it waits on

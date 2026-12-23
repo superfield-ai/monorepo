@@ -466,6 +466,10 @@ fn run_json(run: &RunRow) -> Value {
         "workflow_digest": run.manifest.as_ref().map(ManifestDigest::as_str),
         "workflow_version": run.workflow.as_ref().map(WorkflowDigest::as_str),
         "result": run.view.as_str(),
+        // Who the run names: the agent that filed it, or for the queue's own run (operation queue-candidate) the
+        // agent that entered the ticket. The organization is billed, and the usage row names this agent.
+        "requested_by": run.requested_by,
+        "operation": run.operation,
     });
     match &run.view {
         RunView::Failed { summary } => doc["summary"] = summary.as_str().into(),
@@ -935,7 +939,20 @@ impl Forge {
                     .map_err(refusal)?;
                 // ctl's verdict is what ctl recorded. It is not a green: only a protected receipt makes one.
                 match found {
-                    None => json!({ "candidate": null }),
+                    // No candidate is not a refusal. The agent is told why, and what makes one.
+                    None => {
+                        let line = self.plan(project).and_then(|plan| plan.line(project)).map_err(refusal)?;
+                        let at = line.iter().position(|e| e.ticket == ticket);
+                        let why = match at {
+                            Some(0) => "The ticket is at the head of the line. The queue composes its candidate within about 30 seconds, then runs the landing workflow on it. Read this again.".to_string(),
+                            Some(n) => format!(
+                                "The ticket is at position {} in the line, behind {}. The queue composes a candidate only for the ticket at the head, so this one gets its candidate when the tickets ahead have landed or left. Nothing is asked of you until then.",
+                                n + 1, line[n - 1].ticket
+                            ),
+                            None => "The ticket is not in the line. If it was, read queue.question: a conflict or a failed run took it out. Otherwise enter it with queue.enter.".to_string(),
+                        };
+                        json!({ "candidate": null, "position": at.map(|n| n + 1), "waiting": why })
+                    }
                     Some(c) => {
                         let runs = self.candidate_runs(project, &c.candidate_oid)?;
                         let stored = runs
@@ -1257,7 +1274,8 @@ impl Forge {
             .connection()?
             .query(
                 "select r.request_id::text, r.repository, r.commit_sha, r.params->>'workflow_digest', r.status,
-                        c.receipt_digest, s.summary, r.params->>'workflow_version', c.reused_execution_id
+                        c.receipt_digest, s.summary, r.params->>'workflow_version', c.reused_execution_id,
+                        r.agent_id::text, r.params->>'operation'
                  from service_requests r
                  left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
                      and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
@@ -1334,6 +1352,8 @@ impl Forge {
                 manifest: row[3].as_deref().and_then(ManifestDigest::parse),
                 workflow: row[7].as_deref().and_then(WorkflowDigest::parse),
                 view,
+                requested_by: row[9].clone(),
+                operation: row[10].clone(),
             });
         }
         let next = out
