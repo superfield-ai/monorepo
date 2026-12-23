@@ -744,9 +744,19 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 
 ### Build output folders and their logs
 
-A host build folder under `$HOME/tmp/monorepo-ci-user` is registered with `build-output register <id> <dir>` and freed by a batch landing, by the `complete-checklist-item` that completes a recorded pending merge, or by `build-output release`, only for a merged or wontfix feature, only when no process has a file open under it, and never by age. The path guards and the ledger are `crates/core/src/build_output.rs`.
+A host build folder under `$HOME/tmp/monorepo-ci-user` is registered with `build-output register <id> <dir>` and freed by a landing (`merge-feature`, single or `--batch`), by the `complete-checklist-item` that completes a recorded pending merge, or by `build-output release`, only for a merged or wontfix feature, only when no process uses it, and never by age. A folder with no record is reported as unowned and kept. The path guards and the ledger are `crates/core/src/build_output.rs`.
 
 A batch's folder, built for several features in one gate job, is registered with `build-output register --batch <name> --feature <id>... <dir>` (`forgectl-build-output-owns-batch-dirs`). Each member must be in the plan, and the name must not be a plan feature id. The record keeps the name in `feature` and the ids in `members`. It is freed only once every member is merged or wontfix: any active member keeps it, and so does a member missing from the plan. Its logs move to `logs/adopted/<name>/`. A ledger line with no `members` is a one-feature record, and one is written without it, so the old format reads and writes unchanged.
+
+**A worktree owns the folder it builds in** (`build-output-owned-by-worktree`). `build-output register --worktree <path> <dir>` records the plan feature whose branch the worktree has checked out, and plan state then decides as above. When no feature has the branch, the record's `worktree` field names the worktree, and its `feature` is `worktree-<name>`, which must not be a plan feature id. The path must be the top of a checkout of this repo. A folder that has a record keeps it unchanged.
+
+- A worktree-owned folder is freed only when the worktree's path does not exist and no `<common>/worktrees/*/gitdir` entry names it. Entries are matched by directory name, because a folder is named after its worktree wherever that lies: a live worktree of the same name in another place keeps it. Anything that cannot be read, other than by not existing, counts as live.
+- A landing releases the landed features' folders, then considers every worktree-owned folder. It prints one line with a reason for each. A release problem never changes the landing's exit code.
+- A ledger line with no `worktree` field reads and writes unchanged. A forgectl older than the field keeps a worktree-owned folder as "not in the plan". It also drops the field when it rewrites the ledger, and then the folder is kept until it is registered by hand again.
+
+**In use** means that a process has a file, `cwd`, `root` or mapping under the folder, or has the folder or one below it mounted at any path. A container shows its open files under the mount point, such as `/target`, so `/proc/<pid>/mountinfo` is matched by device number and by path inside the filesystem. A folder with something mounted inside it is in use too. No docker command is called. A container that mounts only a parent of the folder is not seen.
+
+**A folder that cannot be removed whole** loses everything that can go. The release prints the bytes freed and the paths left with their errors, keeps the record, goes on with the next folder and exits 0. The next release tries again.
 
 **A completing feature's release keeps the logs** (`adopt-merged-keeps-build-logs`, `crates/core/src/build_logs.rs`). Right before it deletes a folder, it moves the folder's logs to `<state_dir>/<repo>/logs/adopted/<feature>/<folder name>/`, keeping each relative path. `<state_dir>` is the `state_dir` key, by default `$XDG_STATE_HOME/forgectl`.
 
