@@ -524,6 +524,7 @@ control_plane:
 #   program: /path/to/fastenv        # built with its command-line verbs: fork, exec, discard
 #   root: /path/to/fastenv-data      # the fastenv data root that holds the bases
 #   step_seconds: 900                # the runner stops a step after this long
+#   read_records: false              # true: each step leaves the record of the files it read in its checkout
 ```
 
 ## The prototype step runtime over FastEnv
@@ -545,6 +546,12 @@ section 12). It ran once on the forge demo on 23 December 2026 and has no test.
   such a step. The runner stops it after `step_seconds`. The v1 `run_step` path still runs Docker, and flowd still
   refuses to start when `docker version` does not answer.
 - It is not the native backend of `ci-sandbox-backends.md`. That backend stays the way to parity.
+- `read_records: true` adds `--read-record <run_root>/step-reads/<execution>.json` to each `fastenv exec`. The
+  file is FastEnv's step read record (`crates/fastenv/src/forge_ci/step_reads.rs`): the files the step opened
+  and the folders it listed in its checkout, taken by inotify. It does not hold a stat, an existence test or a
+  failed lookup, a file of the image, the clock or a random number. `outside` is a digest of the base layer, the
+  command, the limits and the binds. flowd's shadow predictions read it (`check_reuse`, below). Off by default.
+  It ran on the forge demo on 23 December 2026 and has no test.
 
 ## Unavailable execution profiles
 
@@ -709,6 +716,34 @@ with `reuse_decided_in`, only when it holds the source run's own receipt, and
 never to land.
 Open flake audits are unknown to flowd unless `flake_audits` names a file that
 lists them, no older than one hour. Nothing writes that file today.
+
+`registered_workflows: true` on a shadow entry also predicts for runs of a
+registered workflow version (`crates/flowd/src/check_reuse_inputs.rs`). `steps`
+may then be empty. Such a prediction is by declared inputs and is shadow only:
+
+- A step of a flow file may declare `inputs:`, a list of paths of the checkout.
+  A folder ends in a slash, `./` is the whole checkout, and no wildcard, absolute
+  path or `..` is taken. At most 64. Registration refuses a bad declaration.
+  A step that declares nothing is never predicted.
+- Before a step runs, flowd digests the declared paths of the commit (path, mode
+  and blob). It predicts a reuse when an earlier run of the same workflow version
+  in the same environment passed the step on the same digest, and that run's
+  step read record is usable: no open outside the declaration, no open of a file
+  the commit does not hold, and no gap other than the ambient one and flowd's own
+  read-only clone mount.
+- The step always runs. After it, flowd records the read record, the time and
+  the outcome: `hit`, `miss` or `ran`. A miss is written under `reuse-misses`
+  with what flowd can say of its cause, and stops predictions for that step.
+- It never sets `would_reuse`, so `mode: enforce` cannot read such a prediction,
+  and `owner_approval` cannot name one. Canon lets only the operator's pinned
+  gate be reused. `ReadReusePredictions` reports both samples under `approval`,
+  with what the approval rule still misses.
+
+`hosted_projects.check_reuse: {max_age_hours: N}` gives every hosted project
+that shadow entry. It has no mode. `ReadReusePredictions` also answers a session
+with `operation.read` that may read the project's attempts, such as a project's
+plan service. Before, it asked for `run.submit` and refused that session. All
+of this ran on the forge demo on 23 December 2026 and has no test.
 
 **`attempt_readers`** lets a named session read a project's attempts without
 having begun them (`crates/flowd/src/attempt_readers.rs`). Absent, only the
