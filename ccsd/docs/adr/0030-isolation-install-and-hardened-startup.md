@@ -56,7 +56,7 @@ Feature `ccsd-hardened-start-passes-every-control`. Evidence tier: advisory, a h
 
 The container's root ran the lines of `install plan`. They made the two users and both directories and gave `/usr/local/bin/melt` to root. `install check` as the core user then printed ten `met` lines. `melt cred core --profile hardened --create-store` started as that user with no capability. It took one `vault import`, published a checkpoint and got a receipt of the pinned key for the import's record. With a `melt` that core owns, and with a store on a mount without `noexec`, the check and the start each named only that control, and the start made nothing.
 
-The seal service, the checkpoint store, the audit sink and the audit verifier ran as the one service user. The set-up needs these steps, which the plan does not print:
+The seal service, the checkpoint store, the audit sink and the audit verifier ran as the one service user. The set-up needs these steps. In this first run the test made them itself. The plan prints them since the change below:
 
 1. The services get a socket directory of their own. The service user owns it and core's group may enter it. Core's socket directory lets only core make a file.
 2. The service user's processes have core's group as a supplementary group, for `--socket-gid` and for core's socket.
@@ -65,6 +65,20 @@ The seal service, the checkpoint store, the audit sink and the audit verifier ra
 5. Core gets `--audit-shipper-arg --sink-uid --audit-shipper-arg UID` with the service user's UID. Without it the shipper refuses the sink. Core then starts and serves, and denies only after the audit deadline.
 
 This does not show that CCSD is hardened. The store was on a tmpfs, core and the services shared a kernel, and the seal was local.
+
+## The set-up the services need, 23 December 2026
+
+Feature `ccsd-install-plan-prints-every-service-step`. `install plan` also takes `--seal-socket PATH`, `--audit-sink-socket PATH`, `--audit-verifier-socket PATH`, `--checkpoint-socket PATH` and `--audit-shipper-arg ARG` (repeats, the words that start the shipper in its program). For the sockets it is given, it prints the five steps above:
+
+- The commands that make the services' socket directory and put the service user in core's group.
+- The commands that open the checkpoint store's socket and core's socket. These are comments, because they work only after each bind. The operator runs them as root each time.
+- The words `--allow-uid`, `--audit-shipper-bin` and `--audit-shipper-arg` in core's start line, and the `verifier_uid` of the shipper file.
+
+A service that is not named adds nothing. With none of these flags the plan is unchanged. Status 2 refuses a flag the plan does not know, a socket path that is not absolute or is in the directory of core's socket, and `--audit-shipper-arg` without `--audit-sink-socket`. The start line is still not complete: the operator adds the other flags of core, and the start line of each service.
+
+The printed `usermod` is lasting. Every process of the service user is then in core's group, so no file of core's may be readable by that group.
+
+The hand run above ran again with the printed lines and words in place of its own set-up. Evidence tier: advisory, one disposable container. Log: [cred-hardened-install-plan-2026-12-23.log](../hand-runs/cred-hardened-install-plan-2026-12-23.log).
 
 ## Consequences and alternatives
 
