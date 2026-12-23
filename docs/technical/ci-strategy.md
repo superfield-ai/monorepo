@@ -66,9 +66,29 @@ gate-lane <pass|fail> lane=<docs|code> sha=<sha> tree=<tree> time=<time>
 
 A `lane=code` pass satisfies any change. A `lane=docs` pass satisfies only a change the lane picker calls docs.
 
+forgectl decides the needed lane itself. It takes every path that differs between the trunk commit the batch was composed on and the batch tip. The change needs `docs` only when both of these hold:
+
+- Every path matches the globs of the profile named `docs` in trunk's `.forgectl.yaml`.
+- Trunk's `scripts/ci-scope.sh` exits 0 and prints `lane=docs` first.
+
+Anything else needs `code`. forgectl writes trunk's copy of the picker to a scratch file outside the repository. It runs `bash <copy> --changed FILE` in the checkout at the batch tip, with `CI_TRUNK` set to that trunk commit. So the picker must find the repository from its working directory, not from its own path. It must need no other file beside it.
+
+These lines are refused, and nothing is recorded:
+
+| Refusal               | Cause                                                                        |
+| --------------------- | ---------------------------------------------------------------------------- |
+| `batch-lane-mismatch` | A `lane=docs` pass on a change that needs `code`. It names up to five paths. |
+| `batch-lane-no-scope` | A `lane=docs` pass on a trunk with no `scripts/ci-scope.sh`.                 |
+| `batch-lane-unknown`  | A lane other than `docs` or `code`.                                          |
+| `sha mismatch`        | The line names another commit than the batch tip.                            |
+| `tree mismatch`       | The line names another tree than the batch tip's.                            |
+| `malformed`           | A key is missing, repeated or unknown, or the verdict is another word.       |
+
+A `gate-lane fail` line for the tip is recorded, and the batch reads red.
+
 `bash scripts/integration-batch.sh accepts-lane` is the landing probe. It exits 0 when the forgectl on `PATH` accepts a `gate-lane` line, and 2 with a named message when it does not.
 
-The landing on a lane proof is decided and not yet in force. It takes force on a host whose forgectl accepts a `gate-lane` line. `forgectl-landing-accepts-lane-proof` builds it. The forgectl on `PATH` today (0.25.0) accepts only a `gate-packages` line. So a code change keeps today's landing: one package job on the batch tip, then `bash scripts/integration-batch.sh land --evidence <file>`.
+The landing on a lane proof is built (`forgectl-landing-accepts-lane-proof`). It takes force on a host once a ctl build that carries it is on `PATH`. The command that writes the line is not built yet: `ci-docs-lane-without-cargo-and-docs-only-refusals` builds it. The forgectl on `PATH` today (0.25.0) accepts only a `gate-packages` line. So a code change keeps today's landing: one package job on the batch tip, then `bash scripts/integration-batch.sh land --evidence <file>`.
 
 ### Landing a docs-only change today
 
@@ -90,7 +110,7 @@ A state is `planned` or `in force`. A feature that lands a rule changes its row 
 
 | Rule                                                           | Feature                                                   | Script or tool                                       | Rollback switches                                                                                                                                  | State    |
 | -------------------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| A code change lands on a lane proof                            | `forgectl-landing-accepts-lane-proof`                     | forgectl, `scripts/integration-batch.sh`             | none                                                                                                                                               | planned  |
+| A code change lands on a lane proof (with a ctl that has it)   | `forgectl-landing-accepts-lane-proof`                     | forgectl, `scripts/integration-batch.sh`             | none                                                                                                                                               | in force |
 | Lane picker, docs lane with no cargo, refusals on docs changes | `ci-docs-lane-without-cargo-and-docs-only-refusals`       | `scripts/ci-scope.sh`, `scripts/check-doc-facts.sh`  | `CI_LANES` in `scripts/ci-scope.sh`, `CI_DOCS_READER_TESTS` in `scripts/ci-gates.sh`, `CI_DOCS_GUARD` in `scripts/gate-packages.sh`                | planned  |
 | Tree proofs, failed-only reruns, closure selection             | `ci-tree-proofs-failed-only-reruns-and-closure-selection` | `scripts/gate-packages.sh`, `scripts/gate-proofs.py` | `CI_HOST_PROOFS` in `scripts/ci-gates.sh`, `CI_RERUN_FAILED_ONLY` in `scripts/gate-packages.sh`, `CI_CLOSURE_SELECT` in `scripts/gate-packages.sh` | planned  |
 | Run ledger and waste report                                    | `ci-run-ledger-and-waste-report`                          | `scripts/ci-waste.sh`                                | `CI_LEDGER` in `scripts/ci-gates.sh`                                                                                                               | planned  |
