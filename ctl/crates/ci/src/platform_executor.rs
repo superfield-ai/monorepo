@@ -53,6 +53,8 @@ const MAX_BODY: usize = 1024 * 1024;
 const BUSY_RETRY: Duration = Duration::from_secs(2);
 /// How long a cancel waits for flowd to report the attempt ended.
 const CANCEL_SETTLE: Duration = Duration::from_secs(120);
+/// How long the adapter waits before it asks flowd again to end the attempts its finished operations left.
+const LEFT_RETRY: Duration = Duration::from_secs(30);
 
 /// Refuse a listener that is not loopback: Platform's executor client sends no credential.
 pub fn require_loopback(addr: &SocketAddr) -> Result<(), String> {
@@ -107,6 +109,9 @@ struct Entry {
     logs: String,
     cancel_requested: bool,
     done: Option<Final>,
+    /// Why the operation has no attempt yet, in flowd's words: another attempt holds the project's one slot.
+    #[serde(default)]
+    waiting: Option<String>,
 }
 
 type Shared = Arc<Mutex<Entry>>;
@@ -264,6 +269,7 @@ impl Adapter {
                 logs: String::new(),
                 cancel_requested: false,
                 done: None,
+                waiting: None,
             };
             // The record is on disk before the answer: a restart after a `202` still holds the operation.
             self.persist(&entry);
@@ -287,14 +293,34 @@ impl Adapter {
         let Some(shared) = self.get(id) else {
             return false;
         };
-        let (exec, project) = {
+        // `Err` is a finished operation: the attempt flowd may still hold for it, if any.
+        let asked: Result<(Option<String>, String), (Option<String>, String)> = {
             let mut e = shared.lock().unwrap();
-            if e.done.is_some() {
+            let project = e.pin.project_id.clone();
+            match &e.done {
+                Some(done) => {
+                    let left = (!done.flowd_terminal)
+                        .then(|| e.execution_id.clone())
+                        .flatten();
+                    Err((left, project))
+                }
+                None => {
+                    e.cancel_requested = true;
+                    self.persist(&e);
+                    Ok((e.execution_id.clone(), project))
+                }
+            }
+        };
+        let (exec, project) = match asked {
+            Ok(live) => live,
+            Err((left, project)) => {
+                // The operation has its result, and the cancel does not change it. flowd may still hold its attempt
+                // as `unknown`, with the project's slot. The cancel asks flowd to end that attempt.
+                if let Some(exec) = left.and_then(|x| x.parse::<OperationId>().ok()) {
+                    self.end_left_attempt(&shared, &project, exec).await;
+                }
                 return true;
             }
-            e.cancel_requested = true;
-            self.persist(&e);
-            (e.execution_id.clone(), e.pin.project_id.clone())
         };
         if let Some(exec) = exec.and_then(|x| x.parse::<OperationId>().ok()) {
             // Stops a step already running. The driver settles the operation from flowd's own state.
@@ -322,6 +348,7 @@ impl Adapter {
         }
 
         // Begin. The key is the operation ID, so a repeat after a restart returns the same attempt.
+        let mut asked_left: Option<tokio::time::Instant> = None;
         let (execution_id, manifest_digest, steps) = loop {
             if shared.lock().unwrap().cancel_requested {
                 self.finish(&shared, "canceled", None, None, None, None, true);
@@ -336,8 +363,20 @@ impl Adapter {
             });
             match begun.await {
                 Ok((exec, _prep, digest, steps)) => break (exec, digest, steps),
-                Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
-                    // flowd runs one attempt per project at a time. The operation stays queued.
+                Err(ClientError::Protocol(ProtocolError::ResourceExhausted(why))) => {
+                    // flowd runs one attempt per project at a time. The operation stays queued, and its report
+                    // says what it waits for.
+                    let why = format!("waiting for flowd's slot of the project: {why}");
+                    if shared.lock().unwrap().waiting.as_deref() != Some(&why) {
+                        self.update(&shared, |e| e.waiting = Some(why));
+                    }
+                    // The slot may be held by an attempt that a finished operation of this adapter left, with an
+                    // outcome flowd calls unknown. Nothing collects that attempt any more, so this operation
+                    // supersedes it: flowd is asked to end it, and ends it only once its runtime is confirmed gone.
+                    if asked_left.is_none_or(|at| at.elapsed() >= LEFT_RETRY) {
+                        asked_left = Some(tokio::time::Instant::now());
+                        self.end_left_attempts(&pin.project_id).await;
+                    }
                     tokio::time::sleep(self.busy_retry).await;
                 }
                 Err(e) => {
@@ -373,6 +412,7 @@ impl Adapter {
             return;
         }
         self.update(&shared, |e| {
+            e.waiting = None;
             e.execution_id = Some(execution_id.to_string());
             e.logs.push_str(&format!(
                 "flowd attempt {execution_id}: manifest {manifest_digest}, steps [{}]\n",
@@ -444,6 +484,49 @@ impl Adapter {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Ask flowd to end the attempt a finished operation left, and record it once flowd reports the attempt ended.
+    /// The operation's result does not change.
+    async fn end_left_attempt(&self, shared: &Shared, project: &str, execution: OperationId) {
+        let _ = self.cancel_attempt(project, execution).await;
+        if let Ok(state) = self.attempt(project, execution).await {
+            if is_terminal(&state.status) {
+                let attempt = serde_json::to_value(&state).ok();
+                self.update(shared, |e| {
+                    if let Some(done) = &mut e.done {
+                        done.flowd_terminal = true;
+                        done.attempt = attempt.or(done.attempt.take());
+                    }
+                    e.logs.push_str(&format!(
+                        "flowd attempt {execution} ended as {} after the operation's result\n",
+                        state.status
+                    ));
+                });
+            }
+        }
+    }
+
+    /// [`Adapter::end_left_attempt`] for every finished operation of `project` whose attempt flowd has not
+    /// reported ended.
+    async fn end_left_attempts(&self, project: &str) {
+        let left: Vec<(Shared, OperationId)> = {
+            let ops = self.ops.lock().unwrap();
+            ops.values()
+                .filter_map(|shared| {
+                    let e = shared.lock().unwrap();
+                    let done = e.done.as_ref()?;
+                    if done.flowd_terminal || e.pin.project_id != project {
+                        return None;
+                    }
+                    let exec = e.execution_id.as_ref()?.parse::<OperationId>().ok()?;
+                    Some((shared.clone(), exec))
+                })
+                .collect()
+        };
+        for (shared, exec) in left {
+            self.end_left_attempt(&shared, project, exec).await;
         }
     }
 
@@ -732,6 +815,9 @@ fn report_of(e: &Entry) -> Value {
         } else {
             "queued".into()
         };
+        if let Some(why) = &e.waiting {
+            r["summary"] = why.clone().into();
+        }
         return r;
     };
     r["status"] = done.status.clone().into();
