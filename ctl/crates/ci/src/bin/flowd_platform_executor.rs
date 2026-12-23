@@ -11,6 +11,9 @@ use std::sync::Arc;
 use forge_ci::platform_executor::{parse_listen, serve, Adapter};
 use forge_flowd_client::GrpcFlowdClient;
 
+/// The longest one call to flowd may take. It only has to be longer than any attempt flowd admits.
+const STEP_CALL_CEILING: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("flowd_platform_executor: {e}");
@@ -36,7 +39,11 @@ fn run() -> Result<(), String> {
     if !forge_ci::v2_attempt::v2_listener_configured(&config) {
         return Err("the node config names no flowd v2 endpoint (flowd.endpoint)".into());
     }
-    let client_config = forge_ci::v2_attempt::client_config(&config);
+    let mut client_config = forge_ci::v2_attempt::client_config(&config);
+    // A step is one long call, and flowd bounds it by the attempt's deadline. The client's default ceiling of 30
+    // seconds would report every longer step as `step_lost` while flowd still runs it. Seen on the forge demo on
+    // 23 December 2026. Control calls keep their own tighter deadline per call. Ran once there, no test.
+    client_config.request_timeout = STEP_CALL_CEILING;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
