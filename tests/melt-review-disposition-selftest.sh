@@ -12,7 +12,8 @@
 #   defeat-remove-owner    — removing owner/evidence for a surviving finding fails and names unowned claim;
 #   defeat-missing-finding — dropping a finding row fails and names the missing finding;
 #   defeat-invalid-status  — setting an unrecognized status fails loudly;
-#   defeat-altered-pending — altering conformance pending count fails loudly.
+#   defeat-altered-pending — altering conformance pending count fails loudly;
+#   defeat-imap-framework  — marking one IMAP rule `framework` again fails and names the rule.
 
 set -euo pipefail
 
@@ -110,6 +111,14 @@ body = open(conf, encoding="utf-8").read()
 body = body.replace("status: pending", "status: framework", 1)
 open(conf, "w", encoding="utf-8").write(body)
 ' "conformance ledger has 851 pending rules; expected 852"
+
+# --- 6. Defeat run: an IMAP rule claimed again ------------------------------
+run_case defeat-imap-framework fail '
+body = open(conf, encoding="utf-8").read()
+body, n = re.subn(r"(id: IMAP-C-001, kind: checklist, status: )n/a", r"\1framework", body)
+assert n == 1
+open(conf, "w", encoding="utf-8").write(body)
+' "IMAP rule IMAP-C-001 claims melt implements it"
 
 echo
 echo "melt-review-disposition selftest passed."

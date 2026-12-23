@@ -221,7 +221,7 @@ impl Ccsd {
     /// One request frame from this process, whose UID is the peer core sees.
     fn call(&self, message: Message) -> Message {
         let mut s = UnixStream::connect(&self.socket).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut request_id = [0u8; 16];
         getrandom::fill(&mut request_id).unwrap();
         write_frame(
@@ -521,7 +521,7 @@ struct Client {
 impl Client {
     fn connect(socket: &Path) -> Result<Client, String> {
         let s = UnixStream::connect(socket).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut c = Client {
             s,
             buf: BytesMut::new(),

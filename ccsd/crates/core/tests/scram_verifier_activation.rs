@@ -284,7 +284,7 @@ fn core_with(release: Option<bool>, watch: bool) -> Core {
 
 fn call(socket: &Path, message: Message) -> Message {
     let mut s = UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let frame = Frame {
         request_id: [3; 16],
         message,

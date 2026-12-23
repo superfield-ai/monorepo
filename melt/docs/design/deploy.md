@@ -345,7 +345,7 @@ In the one-account model `--uid` is the operator's own UID, the owner who renews
 | Defeat runs: a second workload naming the same endpoint; a missing listener on the second endpoint | Refused by name before any change | `defeat_run_a_second_workload_naming_the_same_endpoint_is_refused_by_name`, `defeat_run_a_missing_listener_on_the_second_endpoint_is_refused_before_any_change` (`tests/deploy_db_broker.rs` and `deploy.rs`), `defeat_run_a_second_workload_naming_another_workloads_second_endpoint_is_refused_by_name` (`deploy.rs`) |
 | The scaffold names no password file | Built | `the_deploy_spec_gives_each_database_workload_its_own_broker_endpoint_and_no_password_file` (`new.rs`) |
 | A job that connects through a hand-started broker 90 seconds after the bind succeeds under `ccsd-ctl session keep`, and every renewal is audited; with `session bind` it is refused as expired | Built, advisory: real `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and Postgres, one UID | `a_job_that_connects_90_seconds_after_the_bind_succeeds_and_every_renewal_is_audited`, `defeat_run_a_session_nothing_renews_refuses_the_job_that_connects_90_seconds_after_the_bind` (`ccsd/crates/core/tests/session_keep_process.rs`) |
-| The commands of steps 1 to 4, the broker loop of step 6 and step 7 of the scaffold's guide, run as written: 90 seconds after the bind the `seed` job's login, the server's and all five other admin logins succeed, and every renewal is audited; with the renewal taken out of `session keep` all seven are refused as expired | Built, advisory: real `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and Postgres, one UID. The test stands in for `openssl` and for `melt init-host`, and plays each job's login. No `melt deploy` of the scaffold's spec runs in it | `following_the_scaffold_guide_the_seed_job_connects_90_seconds_after_the_bind`, `defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refused` (`session_keep_process.rs`) |
+| The commands of steps 1 to 4, the broker loop of step 6 and step 7 of the scaffold's guide, run as written: 90 seconds after the bind the `schema` job's login, the server's and all five other admin logins succeed, and every renewal is audited; with the renewal taken out of `session keep` all seven are refused as expired | Built, advisory: real `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and Postgres, one UID. The test stands in for `openssl` and for `melt init-host`, and plays each job's login. No `melt deploy` of the scaffold's spec runs in it | `following_the_scaffold_guide_the_seed_job_connects_90_seconds_after_the_bind`, `defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refused` (`session_keep_process.rs`) |
 | The audit steps of step 1 of the scaffold's guide, run as written: the three kept sessions of steps 4 and 7 drive core's journal past half its bound again and again, each compaction leaves it under half and every login after it succeeds, across a restart of core; the sink holds every audit record of both epochs and it verifies as one chain. A killed verifier makes core refuse a login with code 22 after 60 seconds, and the verifier started again lifts it with no record lost. Defeat runs: without the pinned issuer key the journal never compacts; with the renewal fold off a compaction leaves it over half | Built, advisory: real `ccsd`, `ccsd-audit-shipper`, `ccsd-audit-sink`, `ccsd-audit-verifier`, `ccsd-ctl session keep`, `ccsd-pg-broker` and Postgres, one host and one UID, a journal bound of 48 records (ccsd test feature `test-journal-bounds`) | `following_the_guides_audit_steps_the_journal_compacts_each_time_it_passes_half_its_bound`, `following_the_guide_a_killed_verifier_stops_new_grants_after_60_seconds_and_its_restart_lifts_that`, `defeat_run_following_the_guide_without_the_pinned_issuer_key_the_journal_never_compacts`, `defeat_run_with_the_renewal_fold_turned_off_a_compaction_leaves_the_journal_over_half_its_bound` (`session_keep_process.rs`) |
 | As an ordinary user a workload's files can be given only to that user: another `user` stops the deploy, and the deployer's own `uid:gid` runs the job, which connects through its broker | Built, advisory, unprivileged tier, one UID | `an_ordinary_deployer_can_give_a_workloads_files_only_to_its_own_user` (`tests/deploy_db_broker.rs`) |
 | A kept session survives a broker death, a clean core restart and a crash with a confirmed reconcile; a denied one is never rebound | Built, advisory: the crash is a SIGKILL, one UID | `a_kept_session_survives_a_broker_death_a_clean_restart_and_a_crash_with_a_confirmed_reconcile`, `a_denied_kept_session_stops_the_broker_and_nothing_is_bound_again`, `a_core_away_past_the_session_window_stops_the_broker_and_the_command_binds_again_on_its_return` (`session_keep_process.rs`) |
@@ -500,7 +500,7 @@ A running stop never overlaps a `melt deploy`, `restore`, `resume` or `backup` o
 
 A command refused before it acts leaves no lock file and no runtime root behind. A hold that created `deploy.lock` removes it, and the directories it created for it, when the root holds nothing else by then. A command that waited on the removed file takes the lock again on the new one. A root that already holds something keeps it. A spec whose workload sets `user` with an image the node registry does not hold has that image fetched into the root before the native checks, so such a root stays. On the legacy launcher, the bridge, database broker, unreadable service secret and telemetry token refusals come before the runtime is opened. An image that cannot be fetched is found after it is opened, so that root stays.
 
-What stop guarantees. Exit 0 means that each name stop's job token sees holds no process, that no scheduler or backup worker runs on the root, and that the scheduler's record holds no replica stop cannot prove stopped. Stop does not promise that every replica stops after the drain time. After `drain_grace` the scheduler asks the provider to stop every replica that has a process. A replica the provider refuses to stop, or does not stop, stays held, with its capacity and certificate. The scheduler then exits 1 at its bound and names each held replica and the provider's answer. A scheduler whose job token the provider refuses as expired or revoked can end nothing, so it exits 1 within one renewal interval ("Worker scaling"). A scheduler that exits with any replica still held records each one, its incarnation and the reason it printed in `<root>/native/<deployment>.scheduler/scheduler.left`, and one that exits holding none removes the file (scheduler.md, "What the scheduler leaves"). Stop names every replica it cannot prove stopped and exits 1. Its `could not stop:` line for a held replica says why the scheduler left it, from that record, or `the scheduler recorded no reason`. It names two ways to end the replica: run `fastenv stop-incarnation <incarnation>` on the operator socket, then `melt deploy stop` again, which then releases it as `already gone`; or run `melt deploy scheduler`, which adopts the replica, then `melt deploy stop` again, which ends and releases it. Feature `melt-deploy-stop-names-why-a-live-replica-stayed`.
+What stop guarantees. Exit 0 means that each name stop's job token sees holds no process, that no scheduler or backup worker runs on the root, and that the scheduler's record holds no replica stop cannot prove stopped. Stop does not promise that every replica stops after the drain time. After `drain_grace` the scheduler asks the provider to stop every replica that has a process. A replica the provider refuses to stop, or does not stop, stays held, with its capacity and certificate. The scheduler then exits 1 at its bound and names each held replica and the provider's answer. A scheduler whose job token the provider refuses as expired or revoked can end nothing, so it exits 1 within one renewal interval ("Worker scaling"). Stop ends nothing while the scheduler still runs. When the scheduler has not exited at the end of stop's wait, stop ends no job, service or tool job, and no `pg_rotation` supervisor or broker, because the scheduler drains through them. It exits 1, and its `could not stop:` line names `melt deploy scheduler` and the wait in seconds, and says that the rest of the deployment was left running. The stop request stays written, so the scheduler goes on ending its replicas. Run `melt deploy stop` again once it has exited. A scheduler that exits with any replica still held records each one, its incarnation and the reason it printed in `<root>/native/<deployment>.scheduler/scheduler.left`, and one that exits holding none removes the file (scheduler.md, "What the scheduler leaves"). Stop names every replica it cannot prove stopped and exits 1. Its `could not stop:` line for a held replica says why the scheduler left it, from that record, or `the scheduler recorded no reason`. It names two ways to end the replica: run `fastenv stop-incarnation <incarnation>` on the operator socket, then `melt deploy stop` again, which then releases it as `already gone`; or run `melt deploy scheduler`, which adopts the replica, then `melt deploy stop` again, which ends and releases it. Feature `melt-deploy-stop-names-why-a-live-replica-stayed`.
 
 The limit of that guarantee: the provider shows a job only to the principal that started it, and stop reaches no other principal. A backup worker runs under a principal of its own, so stop cannot see its tool jobs. For a spec with a `snapshot:` section, stop prints `not checked: melt deploy backup-worker:` with the tool job's name, and says `no process that this stop could check runs` in place of `no process of the spec runs`. That check changes no exit code. A tool job a killed backup worker left runs until a backup worker starts under the same principal and ends it, or until its time limit.
 
@@ -511,13 +511,13 @@ On the legacy launcher it stops every service of the spec, last listed first. Th
 On the native provider (`provider: fastenv`) it works in this order:
 
 1. It writes the stop request, `<root>/native/<deployment>.scheduler/stop`, which the scheduler process and the backup worker read.
-2. It waits for each `melt deploy scheduler` process to exit. The scheduler ends its own replicas first, while the API service they drain through still runs: each replica's drain begins at once, a drain with a live claim waits up to `drain_grace` and is then forced, and each replica is stopped by its exact incarnation, has its certificate revoked, and releases its reservation. It starts none. A replica the queue holds no running worker for, such as one that has not registered, is stopped at once. Past `drain_grace` a stop is asked for every replica with a process, whatever the queue API answers ("What stop guarantees"). A reservation with no incarnation, for which the provider cannot say whether a start happened, stays held, and the scheduler names it. The wait is bounded by `drain_grace`, the ready budget, one stop grace for each of `max` replicas and one more, and 90 seconds. Each scheduler holds `<root>/native/<deployment>.scheduler/scheduler.lock` while it runs, and the stop holds it afterwards until it returns, so none starts replicas in between.
+2. It waits for each `melt deploy scheduler` process to exit. The scheduler ends its own replicas first, while the API service they drain through still runs: each replica's drain begins at once, a drain with a live claim waits up to `drain_grace` and is then forced, and each replica is stopped by its exact incarnation, has its certificate revoked, and releases its reservation. It starts none. A replica the queue holds no running worker for, such as one that has not registered, is stopped at once. Past `drain_grace` a stop is asked for every replica with a process, whatever the queue API answers ("What stop guarantees"). A reservation with no incarnation, for which the provider cannot say whether a start happened, stays held, and the scheduler names it. The scheduler's stop bound is `drain_grace`, the ready budget, one stop grace for each of `max` replicas and one more, and 60 seconds. It counts from the time the scheduler saw the stop request, so a reconcile pass in progress uses up part of it. The scheduler runs at least one retiring pass, even when the bound has already passed. Stop waits from the request for the longest such bound and 30 seconds more. When that wait runs out, stop ends nothing and exits 1 ("What stop guarantees"), and the steps below do not run. Each scheduler holds `<root>/native/<deployment>.scheduler/scheduler.lock` while it runs, and the stop holds it afterwards until it returns, so none starts replicas in between.
 3. With no scheduler running, it reads the scheduler's record for replicas still held, such as after a scheduler that was killed. It stops each one the job token sees, by exact incarnation. The next `melt deploy scheduler` run revokes its certificate and releases it. A replica belongs to the principal the scheduler runs as, so a held replica the token does not see is not proven stopped, and is reported, unless the host shows its process is gone. Stop reads every process's cgroup under `/proc`, since fastenv puts each incarnation in a cgroup named `inc-<incarnation id>`. When none is a member (and the provider does not report it live, and `/proc` does not hide other users' processes), stop prints `already gone`, releases the replica's reservation under a lease of its own, and exits 0 for it. A replica whose process still runs, or whose state the host cannot show, is still reported as not proven stopped. Its line carries the reason recorded in `scheduler.left` and the two ways to end it ("What stop guarantees"). A replica stop releases leaves that record. Stop does not touch the replica's enrolled certificate. A `melt deploy scheduler` started while a stop request is pending releases the replicas whose incarnation the provider reports gone before it exits.
 4. It stops the snapshot's tool job, then every job still running and every service, in the reverse of the run order ("Ordering: `after`"). Each stop names the exact incarnation observed and waits for the provider to report it ended. Nothing is removed at the provider. The deployment record marks each one it stopped, and a job that ran to exit 0 keeps that note, so `run_once` still skips it.
 5. It waits up to 60 seconds for the backup worker to exit.
 6. It ends each `pg_rotation` entry's session supervisor and broker, with `SIGKILL` after 10 seconds, and removes their pid, session and status files. It does this whether or not the spec has a scaled service.
 
-It exits 0 when no process of the spec that its token sees runs ("What stop guarantees", which names what it cannot see). It exits 1 when a process could not be ended or could not be proven ended, such as a provider it cannot reach or a stop the provider does not carry out. It prints one `could not stop:` line naming each, and still ends everything else it can. After fixing the cause, run it again.
+It exits 0 when no process of the spec that its token sees runs ("What stop guarantees", which names what it cannot see). It exits 1 when a process could not be ended or could not be proven ended, such as a provider it cannot reach or a stop the provider does not carry out. It prints one `could not stop:` line naming each, and still ends everything else it can. The one exception is a scheduler that has not exited, when it ends nothing ("What stop guarantees"). After fixing the cause, run it again.
 
 | Request | Outcome | Evidence (advisory) |
 | --- | --- | --- |
@@ -533,6 +533,8 @@ It exits 0 when no process of the spec that its token sees runs ("What stop guar
 | A starting backup worker ends the tool job an earlier, killed one left, one that starts before its token is written included | Built, fixture provider, which has one principal. Not run on a real server | `a_starting_backup_worker_ends_the_tool_job_an_earlier_killed_one_left` (`native_deploy.rs`) |
 | A refused replica stop makes the scheduler exit 1 naming the replica and the answer | Built, double and stub queue API | `a_refused_replica_stop_makes_the_scheduler_exit_1_naming_it` (`scheduler_wiring.rs`) |
 | A scheduler whose token expired, was revoked, or lost its enrollment exits 1 within one renewal interval, while it runs and while it drains | Built, the real socket grant gate over the double | `a_scheduler_whose_renewal_is_refused_for_an_expired_token_exits_within_one_renewal_interval`, `a_scheduler_with_a_revoked_token_exits_within_one_renewal_interval`, `a_scheduler_whose_enrollment_ended_exits_within_one_renewal_interval`, `a_stopping_scheduler_whose_token_expires_exits_within_one_renewal_interval`, `a_stopping_scheduler_whose_token_is_revoked_exits_within_one_renewal_interval`, `a_scheduler_in_a_pass_that_does_not_answer_still_exits_within_one_renewal_interval` (`scheduler_wiring.rs`) |
+| A scheduler that still runs at the end of the wait leaves every job, service, tool job and broker running, and the next stop ends them | Built, fixture provider, a held scheduler lock and a process under the broker's name | `a_stop_whose_scheduler_still_runs_ends_nothing_and_a_later_stop_ends_it_all` (`native_deploy.rs`) |
+| The scheduler's stop bound counts from the request, and one retiring pass runs after it passed | Built, double and stub queue API | `a_pass_in_progress_at_the_stop_request_uses_up_part_of_the_retire_bound`, `a_retire_whose_bound_has_passed_still_runs_one_retiring_pass` (`scheduler_wiring.rs`) |
 | A process left over is named and the exit is 1 | Built, fixture provider | `a_stop_the_provider_ignores_exits_1_naming_the_process_left`, `a_stop_that_cannot_reach_the_provider_exits_1_and_says_so` |
 | The scheduler ends and releases every replica on the request | Built, double and stub queue API. Defeat run: a scheduler that keeps its replicas makes the stop name each and exit 1 | `melt_deploy_stop_ends_the_replicas_through_the_scheduler_and_leaves_none_held`, `defeat_a_scheduler_that_keeps_its_replicas_makes_the_stop_name_each_and_exit_1` (`scheduler_wiring.rs`) |
 | A retiring pass waits `drain_grace` under a claim and starts nothing. An unregistered replica, an unanswered drain and a queue API that never answers each end with no replica held | Built, double with the registry's drain rules | `a_retiring_pass_waits_the_drain_grace_for_a_live_claim_then_stops_every_replica_and_starts_none`, `a_retiring_pass_stops_a_replica_that_never_registered`, `a_retiring_pass_asks_again_after_the_queue_did_not_answer_a_drain`, `a_retiring_pass_stops_every_replica_after_the_grace_when_the_queue_never_answers` (`melt-runtime/tests/scheduler_controller.rs`) |
@@ -637,7 +639,7 @@ This order is for a host that serves a release. It runs the one-account model, t
 
 Binaries and images are built on a development or control host, never on a staging or production host. They reach the serving host by digest, and a step there only installs, verifies and runs them. `melt image verify` checks a copied layout against the digest in `TARGET_DIGEST`, which is the one the spec pins ("Building an image: `melt image build`"). The SHA-256 of each installed program is checked against the build host's.
 
-The scaffold's specs and guide use directories under `/var/lib`, `/etc` and `/srv`. An administrator makes them once, owned by the operator ("Before the first deploy" of the guide). Superfield's tools need no root.
+Every host path of the scaffold's specs and guide is under one directory the operator owns: `--host-dir` of `melt new`, or `$HOME/.local/state/melt/<app>` (`docs/design/new.md`, "The host dir"). The guide's first step makes it. No step needs an administrator for a directory, and Superfield's tools need no root.
 
 **CCSD starts on the remote operator seal** (feature `melt-host-guide-uses-remote-operator-seal`, 12 December 2026; ccsd ADR 0022, profile `operator-seal-remote-ssh`, qualified by `ccsd-operator-seal-remote-over-ssh`). Step 1 keeps CCSD's KEK off the serving host. The operator starts `ccsd-seal-service --dir DIR --socket B_SOCK --allow-uid UID` on the control host, and a supervised `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -R A_SOCK:B_SOCK` from there to the serving host. The serving host's sshd sets `StreamLocalBindUnlink yes`, `StreamLocalBindMask 0177`, `AllowStreamLocalForwarding remote` and `AllowTcpForwarding remote`. `ccsd` starts with `--seal-service A_SOCK --seal-service-uid <the operator's UID on the serving host> --seal-service-key <the service's public key>`. No `ccsd` command of the guide lacks `--seal-service`, and a melt-cli test of `melt new` holds the emitted guide to that. A dropped forward makes CCSD refuse calls that need the key with `Unavailable`, and the same process serves again once ssh reconnects. A host that ran the software seal moves with the guide's "Moving a host to the remote seal": `ccsd-ctl seal migrate A_SOCK`, a restart with the seal flags, then `ccsd-ctl seal erase-retired`, or in team mode `seal request migrate|erase-retired --out-dir DIR`, the approvers' bundle, and the step with `--bundle FILE` (ccsd ADR 0029). The guide's commands run in `ccsd/crates/core/tests/session_keep_process.rs` on one host, with a stand-in for ssh. `melt init-host` and `melt deploy`'s `pg_rotation` call `VaultInit` on whatever seal `ccsd` runs, so they need no change. `tests/init_host_remote_seal.rs` runs `melt init-host` against a `ccsd` on the seal service.
 
@@ -1215,7 +1217,7 @@ Feature `melt-runtime-native-default`. Code: `melt/crates/melt-runtime/src/nativ
 
 The gate is the check in front of the production default switch. It is not the switch. It changes no default, selects no provider and starts nothing. The legacy launcher stays the default. Whether the default ever moves to the native provider is an open owner decision, and the gate reports it as a refusal until canon records it.
 
-**The matrix.** One row per existing Melt consumer: `testpg`, `testpg-pgvector`, `testmail`, `melt-deploy-apps`, `compose-ramp`, `scheduler-agent-flow`, `platform-task-executor`, `platform-deploy-executor`, `examples` and `melt-typical-app-profile`. Each row holds the real user, image, mount, network and credential profile, the native capabilities that profile needs and the provider lacks (a gap), and the proofs that exist. A row cannot be dropped: a matrix without a required consumer is refused. `compose-ramp` and `examples` carry a stated reason why they never run on the native provider, so they need no native proof. The `testrt` helper is the backend selection of the `testpg` and `testmail` rows, not a consumer with a profile of its own. The helper rows take their gaps from `testrt::native_refusals`, so they move when the recorded observation moves.
+**The matrix.** One row per existing Melt consumer: `testpg`, `testpg-pgvector`, `melt-deploy-apps`, `compose-ramp`, `scheduler-agent-flow`, `platform-task-executor`, `platform-deploy-executor`, `examples` and `melt-typical-app-profile`. Each row holds the real user, image, mount, network and credential profile, the native capabilities that profile needs and the provider lacks (a gap), and the proofs that exist. A row cannot be dropped: a matrix without a required consumer is refused. `compose-ramp` and `examples` carry a stated reason why they never run on the native provider, so they need no native proof. The `testrt` helper is the backend selection of the `testpg` rows, not a consumer with a profile of its own. The helper rows take their gaps from `testrt::native_refusals`, so they move when the recorded observation moves.
 
 **What the gate requires.** For each native consumer: no gap, and for each required kind (useful work, failure, rollback where the consumer rolls back, and the applicable native assurance) a proof on the native provider at the minimum tier (`RealAdvisory`: a real process on the real provider, advisory, per the owner decision of 31 October 2026 that protected proof is not required) on the cutover base. A proof on a test double or fixture is `Fixture` and a refusal judgement is `Unit`. Both are below the minimum. A proof of the legacy launcher is the comparison baseline and never counts. A proof on another commit than the cutover base is stale. The gate returns every reason, not the first.
 
@@ -1395,6 +1397,124 @@ Upstream images (feature `melt-deploy-imports-upstream-images-into-node-registry
 | `user: postgres` on the pinned upstream Postgres image, on the shipped `fastenv serve` | See "The image user" | `grant_host_initdb_runs_as_the_postgres_user_of_the_upstream_image`, defeat run `grant_host_defeat_without_user_the_upstream_initdb_finds_no_passwd_entry` (`tests/native_image_user_real.rs`) |
 
 Grant-tier run, 7 November 2026 (feature `melt-native-snapshot-grant-tier-run`). Advisory developer-host evidence, never protected-runner proof. `tests/native_snapshot_real.rs`, run by `melt/scripts/native-real-env.sh snapshot`, deploys a database service and a migration on the throwaway server with the installed `fastenv-ns`. The snapshot before the migration, `melt deploy restore` and `melt deploy backup` with its check into `melt_verify` all passed, each tool a job from the database's image with the snapshot volume and the broker volume mounted, reaching testpg only through real CCSD brokers. The tool jobs wrote the 0700 label directories on a registered volume. Core allowed every broker connection, 8 in all, because the job's host UID read through `SO_PEERCRED` across fastenv-ns was the session's principal. The defeat run gives the brokers' sessions to another UID, and the dump is refused before the migration runs. The database service there runs the image's `melt-pg-anchor`, a Postgres that answers the health check and holds no data. The data the snapshot takes is testpg's. The run found that the server keeps a scope after its incarnation is removed, so each tool job after the first is now a `replace` of the one before (`melt-runtime` `NativeJobs::start`, defeat run `JobDefeat::CreateOverEndedJob`). Not run: a native Postgres holding the data the snapshot takes, and a protected runner. That run predates the real server's node registry pull (feature `fastenv-serve-pulls-layout-from-node-registry`), so it pulled no layout.
+
+## The `melt cred` command
+
+Features `melt-cred-command-passes-through-to-ccsd` and `melt-cred-fills-project-settings`. Code: `crates/melt-cli/src/cred.rs`. Owner decision of 21 December 2026 in `docs/decisions.md`, "`melt-cred` is a pass-through of CCSD, and Melt ships CCSD".
+
+`melt cred ROLE [ARGS...]` runs CCSD's program of that role inside the `melt` program. There is no CCSD program to build or install apart from `melt`, and one Melt version is one CCSD version.
+
+| Role | CCSD program |
+| --- | --- |
+| `core` | `ccsd` |
+| `ctl` | `ccsd-ctl` |
+| `approver` | `ccsd-approver` |
+| `seal-service` | `ccsd-seal-service` |
+| `pg-broker` | `ccsd-pg-broker` |
+| `provider-broker` | `ccsd-provider-broker` |
+| `proxy` | `ccsd-proxy` |
+| `monitor` | `ccsd-monitor` |
+| `mcp` | `ccsd-mcp` |
+| `audit-shipper` | `ccsd-audit-shipper` |
+| `audit-sink` | `ccsd-audit-sink` |
+| `audit-verifier` | `ccsd-audit-verifier` |
+| `checkpoint-store` | `ccsd-checkpoint-store` |
+
+- **Melt keeps no second spelling of a CCSD command.** `melt cred ctl policy check FILE` is `ccsd-ctl policy check FILE`. Every argument after the role reaches the CCSD program in the same order and with the same bytes. Before them Melt puts only the flags of "Project settings for `melt cred`" below, so a command CCSD adds later works with no change in Melt. Read CCSD's own documents for what each program takes.
+- The program runs in the `melt` process itself, not in a child. Standard input, standard output, standard error, the environment, the working directory, the user and the signals are its own. Its exit status is `melt`'s, and its messages keep its name, such as `ccsd-ctl:`.
+- Before the call Melt reads the settings file and nothing else. It reads no standard input and prints nothing. A secret typed or piped to `melt cred ctl` reaches only CCSD's code.
+- `melt cred --help` prints the role table and exits 0. `melt cred` with no role, or with a word that is no role, prints it on standard error and exits 2. `--help` after a role is an argument like any other: CCSD's program answers it, today with its usage error.
+- The process and user boundary is unchanged. `melt cred core` is CCSD core in a process of its own, and a workload never runs it. Only the `melt` program links `ccsd-core` and `ccsd-audit`. No library of Melt and no application links them (`tests/cred_link_boundary.rs`).
+
+Not built yet: `melt dev`, `melt deploy` and `melt init-host` start the CCSD programs they started before.
+
+Tests: `tests/cred_pass_through.rs` runs each role beside CCSD's own program, and a real core and seal service under `melt cred`. `tests/cred_settings.rs` covers the next section.
+
+## Project settings for `melt cred`
+
+Feature `melt-cred-fills-project-settings`. Code: `crates/melt-cli/src/cred/settings.rs` (the file) and `crates/melt-cli/src/cred/fill.rs` (the fill list).
+
+`melt cred` reads the project's CCSD settings from one file and adds the flags the user left out. It then calls CCSD's code. An argument the user gave is never changed, moved or removed, and CCSD decides every refusal as before.
+
+`melt cred [--settings FILE | --no-settings] [--show] ROLE [ARGS...]`
+
+- With no option the file is `deploy/cred.yaml` under the current directory. No parent directory is searched and no environment variable names it. Without that file nothing is filled from settings.
+- `--settings FILE` names another file, which must exist. `--no-settings` reads none.
+- `--show` prints the argument list the CCSD program would get, one argument per line, and exits 0. No CCSD code runs.
+
+These words are Melt's own. They stand before ROLE and never reach CCSD.
+
+### The file
+
+YAML. Every key is optional.
+
+| Key | Value |
+| --- | --- |
+| `socket` | core's socket, an absolute path |
+| `store` | core's store directory, an absolute path |
+| `store_id` | the store's id, 32 hex digits in quotes |
+| `profile` | `development` or `hardened` |
+| `users.core` | the UID core runs as |
+| `users.service` | the UID of CCSD's service user |
+| `users.allow` | a list of UIDs |
+| `users.admin` | a list of UIDs |
+| `users.pg_brokers` | a list of `uid` and `provider` pairs |
+| `seal.socket` | the seal service's socket, an absolute path |
+| `seal.uid` | the UID core accepts behind that socket |
+| `seal.key` | the seal service's public key, 64 hex digits in quotes |
+| `seal.dir` | the seal service's key directory, an absolute path. Only the host that runs the seal service sets it |
+
+```yaml
+socket: /run/ccsd/core.sock
+store: /var/lib/ccsd/store
+store_id: "000102030405060708090a0b0c0d0e0f"
+users:
+  core: 991
+  allow: [1000, 992]
+  admin: [1000]
+  pg_brokers:
+    - { uid: 992, provider: melt-pg }
+```
+
+The file holds no secret and has no key for one. It must be a regular file, not a link. Its owner must be the calling user or root, and group and other must not be able to write it, because another user could otherwise point a command at a false core.
+
+Melt refuses a named file that does not exist, a file that does not parse, an unknown key, a path that is not absolute, a UID that is not a number, a profile word CCSD does not have, and a wrong owner or mode. It exits 2 before any CCSD code runs, with a line that starts `melt cred:` and names the file and the key. This holds for every role, those that get nothing filled among them. Melt checks nothing else about a value.
+
+### What is filled
+
+| Role | Flags, in this order |
+| --- | --- |
+| `core` | `--socket` from `socket`, `--store` from `store`, `--store-id` from `store_id`, `--profile` from `profile`, `--service-uid` from `users.service`, one `--allow-uid` per entry of `users.allow`, one `--admin` per entry of `users.admin`, one `--pg-broker UID=PROVIDER` per entry of `users.pg_brokers`, `--seal-service` from `seal.socket`, `--seal-service-uid` from `seal.uid`, `--seal-service-key` from `seal.key`, then the child roles below |
+| `ctl` | `--socket` from `socket` |
+| `seal-service` | `--dir` from `seal.dir`, `--socket` from `seal.socket`, `--allow-uid` from `users.core` |
+| `pg-broker`, `provider-broker`, `proxy`, `monitor`, `mcp`, `audit-shipper` | `--core-socket` from `socket` |
+| `approver`, `audit-sink`, `audit-verifier`, `checkpoint-store` | nothing |
+
+The filled flags come first. The user's arguments follow as one unbroken run. A key that is absent fills nothing, and CCSD's own answer stands.
+
+### Precedence
+
+- An argument the user gives wins. A flag is filled only when that word stands nowhere in the user's arguments.
+- A flag that repeats is filled as a whole or not at all. With one `--admin` in the arguments, no `--admin` comes from the file.
+- For `ctl` only the first argument counts, because `ccsd-ctl` takes `--socket` only there.
+- `--store-id` is not filled beside `--create-store`, and `--seal-service` is not filled beside `--migrate-from-software-kek`, because `ccsd` refuses each pair. `--create-store` is never filled.
+
+### Child roles of core
+
+`ccsd` starts a child from the path of its `-bin` flag, or from a program beside its own file. Beside `melt` there is none, so Melt fills the command of each child role the user's arguments configure. No setting configures one. This holds with and without a settings file.
+
+| Role | Configured by | Filled |
+| --- | --- | --- |
+| `pg-broker` | `--pg-workload` | `--pg-broker-bin`, `--pg-broker-arg` |
+| `proxy` | `--proxy-workload` | `--proxy-bin`, `--proxy-arg` |
+| `monitor` | `--monitor` | `--monitor-bin`, `--monitor-arg` |
+| `audit-shipper` | `--audit-shipper` | `--audit-shipper-bin`, `--audit-shipper-arg` |
+
+- The `-bin` flag gets the path of the running `melt` program. The `-arg` flag is given three times, for `cred`, `--no-settings` and the role. So core starts `melt cred --no-settings pg-broker` and the broker's own arguments.
+- With the role's `-bin` flag or any of its `-arg` flags in the user's arguments, nothing is filled for that role.
+- A role that is not configured gets nothing, because `ccsd` refuses a program for it.
+
+Not built yet: `melt init-host`, `melt dev`, `melt deploy` and `melt web-bundle sign` do not read this file, and `melt new` writes none.
 
 ## Node registry
 

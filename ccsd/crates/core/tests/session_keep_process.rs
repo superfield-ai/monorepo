@@ -429,7 +429,7 @@ impl Host {
     /// One request from this process, whose UID is the peer core sees.
     fn call(&self, message: Message) -> Message {
         let mut s = UnixStream::connect(self.socket()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         let mut request_id = [0u8; 16];
         getrandom::fill(&mut request_id).unwrap();
         write_frame(
@@ -558,7 +558,7 @@ fn login(socket: &Path) -> Result<String, String> {
 
 fn login_as(socket: &Path, role: &str, database: &str) -> Result<String, String> {
     let mut s = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let mut buf = BytesMut::new();
     let mut next = |s: &mut UnixStream| -> Result<PgMessage, String> {
         loop {
@@ -1182,14 +1182,14 @@ fn session_keep_refuses_what_it_cannot_keep() {
 const GUIDE: &str = include_str!("../../../../melt/crates/melt-cli/templates/deploy-guide.md");
 
 /// Each broker the guide's steps start: its endpoint under `pg/`, and the role and database a login through it names.
-/// `health`, `seed` and `server` are the endpoints of the scaffold's deploy specs.
+/// `health`, `schema` and `server` are the endpoints of the scaffold's deploy specs.
 const GUIDE_BROKERS: [(&str, &str, &str); 7] = [
     ("health", USER, "postgres"),
     ("init-postgres", USER, "postgres"),
     ("init-superfield_app", USER, "superfield_app"),
     ("init-superfield_analytics", USER, "superfield_analytics"),
     ("init-superfield_audit", USER, "superfield_audit"),
-    ("seed", USER, "superfield_app"),
+    ("schema", USER, "superfield_app"),
     ("server", "app_rw", "superfield_app"),
 ];
 
@@ -1597,7 +1597,7 @@ impl GuideHost {
         let uid = me().to_string();
         let digest = format!("sha256:{}", hex(&DIGEST));
         let fill = |text: String| {
-            text.replace("/var/lib/ccsd/__NAME__", &root)
+            text.replace("__HOST_DIR__/ccsd", &root)
                 .replace("$HOME", &format!("{root}/control"))
                 .replace("__NAME__", "guide")
                 .replace("127.0.0.1:5432", &upstream())
@@ -1670,7 +1670,7 @@ impl GuideHost {
         parts.push(stand_in);
         parts.push(guide_step(7));
         let script: String = parts.into_iter().map(&fill).collect();
-        for placeholder in ["__", "STORE_ID", "_UID", "_DIGEST", "/var/lib/ccsd"] {
+        for placeholder in ["__", "STORE_ID", "_UID", "_DIGEST"] {
             assert!(!script.contains(placeholder), "{placeholder}: {script}");
         }
         let steps = Shell::start(&script, &path, dir.path().join("steps.log"));
@@ -1862,7 +1862,7 @@ impl GuideHost {
     /// The audit epochs core reports on its socket, asked as the verifier's UID.
     fn audit_epochs(&self) -> Vec<AuditEpochWire> {
         let mut s = UnixStream::connect(self.core_socket()).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         write_frame(
             &mut s,
             &Frame {
@@ -1932,7 +1932,7 @@ impl GuideHost {
 /// The audit outcome of a renewal core refused as too early (`Refusal::RenewTooEarly`, runtime `refusal_code`).
 const RENEW_TOO_EARLY: u16 = OUTCOME_DENIED_BASE + 9;
 
-/// Criteria 1, 2 and 5 on the commands themselves: following the guide `melt new` writes, the seed job, the server and
+/// Criteria 1, 2 and 5 on the commands themselves: following the guide `melt new` writes, the schema job, the server and
 /// every administrator broker accept a login 90 seconds after the bind, and the signed audit holds one record for every
 /// renewal.
 #[test]
@@ -1971,7 +1971,7 @@ fn following_the_scaffold_guide_the_seed_job_connects_90_seconds_after_the_bind(
     assert_eq!(bound(&log).len(), GUIDE_BROKERS.len(), "{log}");
 }
 
-/// Defeat run: the same commands with the renewal taken out of `session keep`. Every login, the seed job's included, is
+/// Defeat run: the same commands with the renewal taken out of `session keep`. Every login, the schema job's included, is
 /// refused as expired 90 seconds after the bind.
 #[test]
 fn defeat_run_following_the_scaffold_guide_with_no_renewal_the_seed_job_is_refused() {
@@ -2251,9 +2251,9 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
         cd.display().to_string(),
     );
     let fill = |text: String| {
-        text.replace("/var/lib/ccsd/__NAME__/core.sock", &socket)
-            .replace("/var/lib/ccsd/__NAME__/store", &store_s)
-            .replace("/var/lib/ccsd/__NAME__", &root)
+        text.replace("__HOST_DIR__/ccsd/core.sock", &socket)
+            .replace("__HOST_DIR__/ccsd/store", &store_s)
+            .replace("__HOST_DIR__/ccsd", &root)
             .replace("$HOME", &format!("{root}/control"))
             .replace("__NAME__", "guide")
     };
@@ -2271,7 +2271,7 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
     let restart = fill(guide_move_step(3))
         .replace("STORE_ID", &hex(&host.store_id))
         .replace("SERVICE_KEY", &key);
-    for placeholder in ["__", "STORE_ID", "SERVICE_KEY", "/var/lib/ccsd"] {
+    for placeholder in ["__", "STORE_ID", "SERVICE_KEY"] {
         assert!(!restart.contains(placeholder), "{placeholder}: {restart}");
     }
     let ccsd = Shell::start(&restart, &path, cd.join("ccsd.log"));

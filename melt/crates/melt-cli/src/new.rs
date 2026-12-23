@@ -85,7 +85,7 @@ const CONSUMER_CI_DOC: &str = include_str!("../../../docs/design/consumer-ci.md"
 /// The markers around the image table in `CONSUMER_CI_DOC`. `ci/publish-consumer-image.sh` writes rows between them.
 const IMAGES_BEGIN: &str = "<!-- consumer-ci-images:begin -->";
 const IMAGES_END: &str = "<!-- consumer-ci-images:end -->";
-/// The full deploy spec: initdb, postgres, seed, server and worker, ordered by `after`. `__NAME__` is the app name.
+/// The full deploy spec: initdb, postgres, schema, server and worker, ordered by `after`. `__NAME__` is the app name.
 const DEPLOY_SPEC: &str = include_str!("../templates/deploy.yaml");
 /// Step 1 of the first deploy: the database alone, with the same initdb and postgres entries as `DEPLOY_SPEC`.
 const DEPLOY_DATABASE: &str = include_str!("../templates/deploy-database.yaml");
@@ -204,13 +204,12 @@ pub fn consumer_ci_image(melt: &MeltSource) -> Option<String> {
     consumer_ci_image_in(CONSUMER_CI_DOC, melt)
 }
 
-/// The images melt's test helpers pull: testpg's Postgres and pgvector pins, and testmail's GreenMail pin. A CI job
+/// The images melt's test helpers pull: testpg's Postgres and pgvector pins. A CI job
 /// has no egress, so these come from the node registry, which only a `docker_api` run reaches
-/// (`docs/design/consumer-ci.md`, "Database and mail tests"). The constants are the pins; nothing here copies them.
+/// (`docs/design/consumer-ci.md`, "Database tests"). The constants are the pins; nothing here copies them.
 pub const TEST_SERVICE_IMAGES: &[&str] = &[
     melt_runtime::testpg::IMAGE,
     melt_runtime::testpg::PGVECTOR_IMAGE,
-    melt_runtime::testmail::IMAGE,
 ];
 
 /// The node registry's name for a digest-pinned reference: the repository and tag a person reads, with the registry
@@ -228,12 +227,12 @@ pub fn node_registry_name(image: &str) -> String {
     name.strip_prefix("library/").unwrap_or(name).to_string()
 }
 
-/// The `ci:` lines that let testpg and testmail run in forgectl CI: the `docker_api` capability, so flowd starts the
+/// The `ci:` lines that let testpg run in forgectl CI: the `docker_api` capability, so flowd starts the
 /// run's registry and sets `FORGE_OCI_REGISTRY`, and `oci_registry.images`, so a node that lacks a pin refuses the run
 /// by name before it starts.
 fn test_service_registry_config(images: &[&str]) -> String {
     let mut out = String::from(
-        "  # testpg and testmail pull their pinned images from the node registry, which flowd starts only for a\n  # docker_api run. The node owner also grants it: capability_grants: [{capability: docker_api, step: ci,\n  # project: <this app>}] in flowd's config. See melt/docs/design/consumer-ci.md.\n  capabilities: ['docker_api']\n  oci_registry:\n    images:\n",
+        "  # testpg pulls its pinned images from the node registry, which flowd starts only for a\n  # docker_api run. The node owner also grants it: capability_grants: [{capability: docker_api, step: ci,\n  # project: <this app>}] in flowd's config. See melt/docs/design/consumer-ci.md.\n  capabilities: ['docker_api']\n  oci_registry:\n    images:\n",
     );
     for image in images {
         out.push_str(&format!("      - '{}'\n", node_registry_name(image)));
@@ -330,6 +329,55 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// The longest socket path the scaffold puts under the host dir, read from the guide: the longest
+/// `--admin-broker <database>=<endpoint>:<socket>` of `melt init-host` (`docs/deploy.md`, step 6).
+fn longest_socket() -> String {
+    include_str!("../templates/deploy-guide.md")
+        .lines()
+        .filter_map(|line| line.split_once("=__HOST_DIR__/"))
+        .filter_map(|(_, rest)| {
+            let (endpoint, socket) = rest.split_whitespace().next()?.split_once(':')?;
+            Some(format!("{endpoint}/.s.PGSQL.{socket}"))
+        })
+        .max_by_key(String::len)
+        .expect("the guide names an admin broker")
+}
+
+/// The directory every host path of the scaffold starts with (`docs/design/new.md`, "The host dir"): `--host-dir`, or
+/// `$HOME/.local/state/melt/<name>`. It is refused when it is `/`, when it holds a character the specs or the guide's
+/// shell commands would read as syntax, or when a generated socket path would not fit a Unix socket address.
+pub fn host_dir(flag: Option<&str>, home: Option<&str>, name: &str) -> Result<String, String> {
+    let dir = match (flag, home) {
+        (Some(dir), _) if dir.starts_with('/') => dir.trim_end_matches('/').to_string(),
+        (Some(_), _) => return Err("--host-dir must be an absolute path".into()),
+        (None, Some(home)) if home.starts_with('/') => {
+            format!("{}/.local/state/melt/{name}", home.trim_end_matches('/'))
+        }
+        (None, _) => return Err("HOME must be an absolute path; pass --host-dir".into()),
+    };
+    // The dir goes unquoted into YAML and into shell commands, and `--admin-broker` splits its value at `:`.
+    if dir.is_empty() {
+        return Err("--host-dir must name a directory below /".into());
+    }
+    if !dir
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/._-+@".contains(c))
+    {
+        return Err(format!(
+            "the host dir {dir:?} may hold only letters, digits and / . _ - + @; pass another --host-dir"
+        ));
+    }
+    let socket = format!("{dir}/{}", longest_socket());
+    if socket.len() > crate::deploy::MAX_SOCKET_PATH {
+        return Err(format!(
+            "the socket path {socket} is {} bytes, and a Unix socket path holds at most {}; pass a shorter --host-dir",
+            socket.len(),
+            crate::deploy::MAX_SOCKET_PATH
+        ));
+    }
+    Ok(dir)
+}
+
 /// The dependency document names every melt crate the scaffold writes, once, with the crate that uses it. The
 /// architecture lint reads it, so a missing line fails the generated app's own checks.
 fn dependency_doc() -> String {
@@ -372,6 +420,7 @@ fn files(
     melt: &MeltSource,
     backend_only: bool,
     ci: CiMode,
+    host_dir: &str,
 ) -> io::Result<Vec<(String, String)>> {
     let crates = crates(backend_only);
     let mut out: Vec<(String, String)> = Vec::new();
@@ -465,26 +514,20 @@ fn files(
             add("scripts/ci-gates.sh".into(), CI_GATES.into());
         }
     }
-    add(
-        "deploy/database.yaml".into(),
-        DEPLOY_DATABASE.replace("__NAME__", name),
-    );
-    add(
-        "deploy/deploy.yaml".into(),
-        DEPLOY_SPEC.replace("__NAME__", name),
-    );
-    add(
-        "deploy/dev.yaml".into(),
-        DEPLOY_DEV.replace("__NAME__", name),
-    );
+    // The name first, so the text of the host dir is never rewritten.
+    let fill = |template: &str| {
+        template
+            .replace("__NAME__", name)
+            .replace("__HOST_DIR__", host_dir)
+    };
+    add("deploy/database.yaml".into(), fill(DEPLOY_DATABASE));
+    add("deploy/deploy.yaml".into(), fill(DEPLOY_SPEC));
+    add("deploy/dev.yaml".into(), fill(DEPLOY_DEV));
     add("deploy/dev.relay.json".into(), DEPLOY_DEV_RELAY.into());
-    add(
-        "docs/deploy.md".into(),
-        DEPLOY_GUIDE.replace("__NAME__", name),
-    );
+    add("docs/deploy.md".into(), fill(DEPLOY_GUIDE));
     let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
     add("runbooks/upgrade.yaml".into(), starter);
-    let dev = crate::runbook::emit_deployment_dev(name).map_err(io::Error::other)?;
+    let dev = crate::runbook::emit_deployment_dev(name, host_dir).map_err(io::Error::other)?;
     add("runbooks/deployment-dev.yaml".into(), dev);
     Ok(out)
 }
@@ -492,13 +535,21 @@ fn files(
 /// Every path the scaffold writes, sorted. `tests/golden/scaffold-paths.txt` holds the default list. Only the tests
 /// read it, so the binary leaves it out.
 #[cfg(test)]
+pub const TEST_HOST_DIR: &str = "/home/op/.local/state/melt/demo";
+
+#[cfg(test)]
 pub fn scaffold_paths(backend_only: bool) -> Vec<String> {
-    let mut paths: Vec<String> =
-        files("demo", &MeltSource::default(), backend_only, CiMode::Github)
-            .expect("the starter runbook always renders")
-            .into_iter()
-            .map(|(rel, _)| rel)
-            .collect();
+    let mut paths: Vec<String> = files(
+        "demo",
+        &MeltSource::default(),
+        backend_only,
+        CiMode::Github,
+        TEST_HOST_DIR,
+    )
+    .expect("the starter runbook always renders")
+    .into_iter()
+    .map(|(rel, _)| rel)
+    .collect();
     paths.sort();
     paths
 }
@@ -534,16 +585,17 @@ fn make_executable(_: &Path) -> io::Result<()> {
 /// The default scaffold, which the tests call. The binary calls `generate_with`.
 #[cfg(test)]
 pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
-    generate_with(root, name, melt, false, CiMode::Github)
+    generate_with(root, name, melt, false, CiMode::Github, TEST_HOST_DIR)
 }
 
-/// `melt new <name> [--backend-only] [--ci github|forgectl]`.
+/// `melt new <name> [--backend-only] [--ci github|forgectl] [--host-dir <dir>]`. `host_dir` is from [`host_dir`].
 pub fn generate_with(
     root: &Path,
     name: &str,
     melt: &MeltSource,
     backend_only: bool,
     ci: CiMode,
+    host_dir: &str,
 ) -> io::Result<()> {
     if root.exists() {
         return Err(io::Error::new(
@@ -551,7 +603,7 @@ pub fn generate_with(
             format!("{} already exists", root.display()),
         ));
     }
-    for (rel, body) in files(name, melt, backend_only, ci)? {
+    for (rel, body) in files(name, melt, backend_only, ci, host_dir)? {
         write_missing(root, &rel, &body)?;
     }
     Ok(())
@@ -565,6 +617,7 @@ pub fn adopt(
     melt: &MeltSource,
     backend_only: bool,
     ci: CiMode,
+    host_dir: &str,
 ) -> io::Result<Vec<String>> {
     if !root.is_dir() {
         return Err(io::Error::new(
@@ -573,7 +626,7 @@ pub fn adopt(
         ));
     }
     let mut skipped = Vec::new();
-    for (rel, body) in files(name, melt, backend_only, ci)? {
+    for (rel, body) in files(name, melt, backend_only, ci, host_dir)? {
         if !write_missing(root, &rel, &body)? {
             skipped.push(rel);
         }
@@ -693,10 +746,10 @@ mod tests {
         )
         .unwrap();
         let text = fs::read_to_string(root.join("deploy/dev.yaml")).unwrap();
-        let named = "/var/tmp/melt-dev/demo/layouts/server";
-        assert!(text.contains(named), "{text}");
+        let named = format!("{TEST_HOST_DIR}/dev/layouts/server");
+        assert!(text.contains(&named), "{text}");
         let text = text
-            .replace(named, &layout.display().to_string())
+            .replace(&named, &layout.display().to_string())
             .replace(&"0".repeat(64), built.digest.hex())
             .replace("@ROOT@", "/srv/run")
             .replace(
@@ -994,7 +1047,15 @@ mod tests {
         expected.retain(|p| p != "crates/web/Cargo.toml" && p != "crates/web/src/lib.rs");
         assert_eq!(scaffold_paths(true), expected);
         let root = scratch("paths-backend").join("demo");
-        generate_with(&root, "demo", &MeltSource::default(), true, CiMode::Github).unwrap();
+        generate_with(
+            &root,
+            "demo",
+            &MeltSource::default(),
+            true,
+            CiMode::Github,
+            TEST_HOST_DIR,
+        )
+        .unwrap();
         assert_eq!(walk(&root), scaffold_paths(true));
         let ws = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(!ws.contains("crates/web"), "{ws}");
@@ -1020,7 +1081,15 @@ mod tests {
             fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
             fs::write(root.join(rel), body).unwrap();
         }
-        let skipped = adopt(&root, "acme", &MeltSource::default(), false, CiMode::Github).unwrap();
+        let skipped = adopt(
+            &root,
+            "acme",
+            &MeltSource::default(),
+            false,
+            CiMode::Github,
+            TEST_HOST_DIR,
+        )
+        .unwrap();
         assert_eq!(
             skipped,
             [
@@ -1044,7 +1113,15 @@ mod tests {
         }
         assert_eq!(walk(&root), scaffold_paths(false));
         assert!(!root.join("Cargo.lock").exists());
-        let again = adopt(&root, "acme", &MeltSource::default(), false, CiMode::Github).unwrap();
+        let again = adopt(
+            &root,
+            "acme",
+            &MeltSource::default(),
+            false,
+            CiMode::Github,
+            TEST_HOST_DIR,
+        )
+        .unwrap();
         let mut again_sorted = again.clone();
         again_sorted.sort();
         assert_eq!(again_sorted, scaffold_paths(false));
@@ -1059,7 +1136,8 @@ mod tests {
             "acme",
             &MeltSource::default(),
             false,
-            CiMode::Github
+            CiMode::Github,
+            TEST_HOST_DIR
         )
         .is_err());
         fs::create_dir_all(&base).unwrap();
@@ -1069,7 +1147,8 @@ mod tests {
             "acme",
             &MeltSource::default(),
             false,
-            CiMode::Github
+            CiMode::Github,
+            TEST_HOST_DIR
         )
         .is_err());
         assert!(!base.join("missing").exists());
@@ -1086,6 +1165,7 @@ mod tests {
             &MeltSource::default(),
             false,
             CiMode::Forgectl,
+            TEST_HOST_DIR,
         )
         .unwrap();
         for p in [
@@ -1219,7 +1299,7 @@ mod tests {
     fn forgectl_mode_scaffolds_the_recorded_image_of_its_pin() {
         let root = scratch("forgectl-image").join("demo");
         let melt = MeltSource::default();
-        generate_with(&root, "demo", &melt, true, CiMode::Forgectl).unwrap();
+        generate_with(&root, "demo", &melt, true, CiMode::Forgectl, TEST_HOST_DIR).unwrap();
         let config = fs::read_to_string(root.join(".forgectl.yaml")).unwrap();
         let dockerfile = fs::read_to_string(root.join("ci/Dockerfile")).unwrap();
         assert!(dockerfile.contains("cargo fetch --locked"), "{dockerfile}");
@@ -1255,7 +1335,7 @@ mod tests {
     }
 
     /// `consumer-ci-db-tests-need-docker-api`: `melt new --ci forgectl` asks for `docker_api` and lists, under
-    /// `ci.oci_registry.images`, the node names of exactly the images testpg and testmail pin.
+    /// `ci.oci_registry.images`, the node names of exactly the images testpg pins.
     #[test]
     fn forgectl_mode_scaffolds_docker_api_and_the_test_service_images() {
         let root = scratch("forgectl-docker-api").join("demo");
@@ -1265,6 +1345,7 @@ mod tests {
             &MeltSource::default(),
             false,
             CiMode::Forgectl,
+            TEST_HOST_DIR,
         )
         .unwrap();
         let config = fs::read_to_string(root.join(".forgectl.yaml")).unwrap();
@@ -1283,7 +1364,6 @@ mod tests {
         let pinned: Vec<String> = [
             melt_runtime::testpg::IMAGE,
             melt_runtime::testpg::PGVECTOR_IMAGE,
-            melt_runtime::testmail::IMAGE,
         ]
         .iter()
         .map(|i| node_registry_name(i))
@@ -1310,9 +1390,9 @@ mod tests {
         );
         assert_eq!(
             node_registry_name(&format!(
-                "registry-1.docker.io/greenmail/standalone:2.1.3@sha256:{hex}"
+                "registry-1.docker.io/example/server:2.1.3@sha256:{hex}"
             )),
-            "greenmail/standalone:2.1.3"
+            "example/server:2.1.3"
         );
         assert_eq!(
             node_registry_name("pgvector/pgvector:pg16"),
@@ -1388,9 +1468,9 @@ mod tests {
     /// What the scaffold promises about order, as (runs first, runs later). Each pair must hold in the order
     /// `melt deploy` derives, and must be fixed by `after` edges rather than by where a workload is listed.
     const PROMISED_ORDER: [(&str, &str); 4] = [
-        ("initdb", "seed"),
-        ("postgres", "seed"),
-        ("seed", "server"),
+        ("initdb", "schema"),
+        ("postgres", "schema"),
+        ("schema", "server"),
         ("server", "worker"),
     ];
 
@@ -1462,7 +1542,7 @@ mod tests {
         assert_eq!(spec.release, "demo-1");
         let mut names: Vec<&str> = workloads(&spec).map(|w| w.name.as_str()).collect();
         names.sort();
-        assert_eq!(names, ["initdb", "postgres", "seed", "server", "worker"]);
+        assert_eq!(names, ["initdb", "postgres", "schema", "server", "worker"]);
         // The app name replaces every placeholder.
         let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
         assert!(!text.contains("__NAME__"));
@@ -1482,7 +1562,7 @@ mod tests {
     }
 
     #[test]
-    fn the_deploy_spec_runs_the_database_then_seed_then_server_then_worker() {
+    fn the_deploy_spec_runs_the_database_then_schema_then_server_then_worker() {
         let (root, spec) = generated_spec("deploy-order");
         assert_eq!(order_violations(&spec), Vec::<String>::new());
         let order: Vec<&str> = spec
@@ -1491,7 +1571,7 @@ mod tests {
             .into_iter()
             .map(|s| step_name(&spec, s))
             .collect();
-        assert_eq!(order, ["initdb", "postgres", "seed", "server", "worker"]);
+        assert_eq!(order, ["initdb", "postgres", "schema", "server", "worker"]);
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -1499,7 +1579,9 @@ mod tests {
     /// the edges and not by where the workloads happen to be listed.
     #[test]
     fn removing_any_after_edge_fails_the_order_check() {
-        let text = DEPLOY_SPEC.replace("__NAME__", "demo");
+        let text = DEPLOY_SPEC
+            .replace("__NAME__", "demo")
+            .replace("__HOST_DIR__", TEST_HOST_DIR);
         let edges: Vec<&str> = text
             .lines()
             .filter(|l| l.trim_start().starts_with("after:"))
@@ -1620,7 +1702,7 @@ mod tests {
             assert_eq!(v.path, "/melt/db/postgres");
             assert_eq!(
                 v.ccsd_socket,
-                std::path::Path::new("/var/lib/ccsd/demo/core.sock")
+                Path::new(TEST_HOST_DIR).join("ccsd/core.sock")
             );
             // The verifier's session names the server the guide's brokers reach, which the guide's policy limits both
             // of its session rules to.
@@ -1630,12 +1712,12 @@ mod tests {
             let probe = format!("{:?}", postgres.health.as_ref().unwrap().probe);
             assert!(
                 probe.starts_with("PostgresBroker")
-                    && probe.contains("/var/lib/ccsd/demo/pg/health"),
+                    && probe.contains(&format!("{TEST_HOST_DIR}/ccsd/pg/health")),
                 "{probe}"
             );
             assert!(postgres.secrets.is_empty(), "{:?}", postgres.secrets);
         }
-        assert_eq!(with_db, [("seed", "postgres"), ("server", "app_rw")]);
+        assert_eq!(with_db, [("schema", "postgres"), ("server", "app_rw")]);
         let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
         assert!(!text.contains("MELT_DB_PASSWORD_FILE"), "{text}");
         let guide = fs::read_to_string(root.join("docs/deploy.md")).unwrap();
@@ -1717,11 +1799,17 @@ mod tests {
     #[test]
     fn every_mode_writes_the_deploy_files() {
         for (backend_only, ci) in [(true, CiMode::Github), (false, CiMode::Forgectl)] {
-            let paths: Vec<String> = files("demo", &MeltSource::default(), backend_only, ci)
-                .unwrap()
-                .into_iter()
-                .map(|(p, _)| p)
-                .collect();
+            let paths: Vec<String> = files(
+                "demo",
+                &MeltSource::default(),
+                backend_only,
+                ci,
+                TEST_HOST_DIR,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
             for p in [
                 "deploy/database.yaml",
                 "deploy/deploy.yaml",
@@ -1739,12 +1827,18 @@ mod tests {
     /// and ADR 0035 state: the daemon's `--pg-workload` restarts a broker, and `pg_rotation` renews its session.
     #[test]
     fn the_deploy_guide_names_who_supervises_and_renews_each_broker() {
-        let guide = files("demo", &MeltSource::default(), false, CiMode::Forgectl)
-            .unwrap()
-            .into_iter()
-            .find(|(p, _)| p == "docs/deploy.md")
-            .map(|(_, text)| text)
-            .expect("docs/deploy.md is written");
+        let guide = files(
+            "demo",
+            &MeltSource::default(),
+            false,
+            CiMode::Forgectl,
+            TEST_HOST_DIR,
+        )
+        .unwrap()
+        .into_iter()
+        .find(|(p, _)| p == "docs/deploy.md")
+        .map(|(_, text)| text)
+        .expect("docs/deploy.md is written");
         assert!(
             !guide.contains("nothing renews it until CCSD's lifecycle watcher does"),
             "{guide}"
@@ -1820,12 +1914,18 @@ mod tests {
     /// the vault on the serving host.
     #[test]
     fn the_deploy_guide_starts_ccsd_only_on_the_remote_operator_seal() {
-        let guide = files("demo", &MeltSource::default(), false, CiMode::Forgectl)
-            .unwrap()
-            .into_iter()
-            .find(|(p, _)| p == "docs/deploy.md")
-            .map(|(_, text)| text)
-            .expect("docs/deploy.md is written");
+        let guide = files(
+            "demo",
+            &MeltSource::default(),
+            false,
+            CiMode::Forgectl,
+            TEST_HOST_DIR,
+        )
+        .unwrap()
+        .into_iter()
+        .find(|(p, _)| p == "docs/deploy.md")
+        .map(|(_, text)| text)
+        .expect("docs/deploy.md is written");
         assert_eq!(remote_seal_problems(&guide), Vec::<String>::new());
         // The first start and the restart of the move both count.
         let starts = guide_commands(&guide)
@@ -1845,8 +1945,10 @@ mod tests {
     /// Defeat run: the guide with `--seal-service SOCKET` taken out of its ccsd command fails the check above.
     #[test]
     fn defeat_run_a_guide_ccsd_without_seal_service_fails_the_remote_seal_check() {
-        let guide = DEPLOY_GUIDE.replace("__NAME__", "demo");
-        let cut = guide.replacen(" --seal-service /var/lib/ccsd/demo/seal.sock", "", 1);
+        let guide = DEPLOY_GUIDE
+            .replace("__NAME__", "demo")
+            .replace("__HOST_DIR__", "/h");
+        let cut = guide.replacen(" --seal-service /h/ccsd/seal.sock", "", 1);
         assert_ne!(cut, guide, "the guide names --seal-service");
         let problems = remote_seal_problems(&cut);
         assert!(
@@ -1928,12 +2030,18 @@ mod tests {
     /// verifies CCSD's audit records, so that its journal compacts.
     #[test]
     fn the_deploy_guide_ships_and_verifies_ccsds_audit_so_its_journal_compacts() {
-        let guide = files("demo", &MeltSource::default(), false, CiMode::Forgectl)
-            .unwrap()
-            .into_iter()
-            .find(|(p, _)| p == "docs/deploy.md")
-            .map(|(_, text)| text)
-            .expect("docs/deploy.md is written");
+        let guide = files(
+            "demo",
+            &MeltSource::default(),
+            false,
+            CiMode::Forgectl,
+            TEST_HOST_DIR,
+        )
+        .unwrap()
+        .into_iter()
+        .find(|(p, _)| p == "docs/deploy.md")
+        .map(|(_, text)| text)
+        .expect("docs/deploy.md is written");
         assert_eq!(audit_shipping_problems(&guide), Vec::<String>::new());
     }
 
@@ -1941,9 +2049,11 @@ mod tests {
     /// back, fails the check above.
     #[test]
     fn defeat_run_a_guide_without_the_pinned_issuer_key_fails_the_audit_shipping_check() {
-        let guide = DEPLOY_GUIDE.replace("__NAME__", "demo");
+        let guide = DEPLOY_GUIDE
+            .replace("__NAME__", "demo")
+            .replace("__HOST_DIR__", "/h");
         let cut = guide.replacen(
-            " \\\n     --receipt-issuer-key \"$(cat /var/lib/ccsd/demo/audit/issuer.key)\"",
+            " \\\n     --receipt-issuer-key \"$(cat /h/ccsd/audit/issuer.key)\"",
             "",
             1,
         );
@@ -1977,5 +2087,188 @@ mod tests {
             .expect("the by-hand paragraph");
         assert!(by_hand.contains("--pg-workload"), "{by_hand}");
         assert!(by_hand.contains("ADR 0013"), "{by_hand}");
+    }
+
+    /// A scratch dir with a name short enough that a host dir under it fits the socket limit.
+    fn short_scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("mn-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn words(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Every host path of the generated specs starts with `--host-dir` (`docs/design/new.md`, "The host dir"), and the
+    /// guide and the dev runbook name no root directory. Defeat run: restore the old `templates/deploy.yaml`.
+    #[test]
+    fn every_generated_host_path_is_under_the_host_dir() {
+        let scratch = short_scratch("hp");
+        let app = scratch.join("demo");
+        fs::create_dir(&app).unwrap();
+        let host = scratch.join("h").display().to_string();
+        let args = words(&[
+            "--adopt",
+            app.to_str().unwrap(),
+            "--name",
+            "demo",
+            "--host-dir",
+            &host,
+        ]);
+        let code = crate::run_new(&args);
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        let read = |rel: &str| fs::read_to_string(app.join(rel)).unwrap();
+        let under = |what: &str, path: &Path, prefix: &str| {
+            assert!(
+                path.to_str().unwrap().starts_with(prefix),
+                "{what}: {} is not under {prefix}",
+                path.display()
+            );
+        };
+        let prefix = format!("{host}/");
+        for rel in ["deploy/deploy.yaml", "deploy/database.yaml"] {
+            let spec = Spec::parse(&read(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            under(&format!("{rel} runtime.root"), &spec.root, &prefix);
+            let mut seen = std::collections::BTreeSet::new();
+            for w in workloads(&spec) {
+                let at = |key: &str| format!("{rel} {} {key}", w.name);
+                if let Some(layout) = &w.layout {
+                    under(&at("layout"), layout, &prefix);
+                    seen.insert("layout");
+                }
+                for (name, source) in &w.secrets {
+                    let file = source.host_file().expect("a host file");
+                    under(&at(&format!("secrets.{name}")), file, &prefix);
+                    seen.insert("secrets");
+                }
+                for db in &w.databases {
+                    match &db.credentials {
+                        crate::deploy::DbCredentials::Broker { endpoint, .. } => {
+                            under(&at("database endpoint"), endpoint, &prefix);
+                            seen.insert("database");
+                        }
+                        other => panic!("{}: {other:?}", at("database")),
+                    }
+                }
+                if let Some(melt_runtime::Probe::PostgresBroker { endpoint, .. }) =
+                    w.health.as_ref().map(|h| &h.probe)
+                {
+                    under(&at("health broker"), endpoint, &prefix);
+                    seen.insert("health");
+                }
+                if let Some(v) = &w.scram_verifier {
+                    under(&at("ccsd_socket"), &v.ccsd_socket, &prefix);
+                    seen.insert("ccsd_socket");
+                }
+            }
+            // Each kind of path was there to check.
+            let want: &[&str] = if rel == "deploy/deploy.yaml" {
+                &["ccsd_socket", "database", "health", "layout", "secrets"]
+            } else {
+                &["ccsd_socket", "health"]
+            };
+            assert_eq!(seen.into_iter().collect::<Vec<_>>(), want, "{rel}");
+        }
+        // The dev spec as `melt dev` reads it, with the values it fills in.
+        let dev = read("deploy/dev.yaml")
+            .replace("@ROOT@", "/srv/run")
+            .replace(
+                "deployment: \"demo\"}",
+                "deployment: \"demo\", registry: \"http://127.0.0.1:1\"}",
+            )
+            .replace(&"0".repeat(64), &"1".repeat(64));
+        let dev = Spec::parse(&dev).unwrap_or_else(|e| panic!("deploy/dev.yaml: {e}"));
+        assert_eq!(dev.services.len(), 1);
+        under(
+            "deploy/dev.yaml server layout",
+            dev.services[0].layout.as_deref().expect("a layout"),
+            &format!("{host}/dev/"),
+        );
+        for rel in ["docs/deploy.md", "runbooks/deployment-dev.yaml"] {
+            let text = read(rel);
+            for root in [
+                "/etc/demo",
+                "/srv/",
+                "/var/lib/melt",
+                "/var/lib/ccsd",
+                "/var/tmp/",
+            ] {
+                assert!(!text.contains(root), "{rel} names {root}");
+            }
+            assert!(text.contains(&format!("{host}/dev")), "{rel}");
+        }
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn host_dir_refusals_name_the_reason() {
+        let scratch = short_scratch("hr");
+        let app = scratch.join("demo");
+        fs::create_dir(&app).unwrap();
+        let long = format!("/{}", "d".repeat(89));
+        let socket = format!("{long}/ccsd/pg/init-superfield_analytics/.s.PGSQL.");
+        let relative = host_dir(Some("rel/dir"), Some("/home/op"), "demo").unwrap_err();
+        assert_eq!(relative, "--host-dir must be an absolute path");
+        let too_long = host_dir(Some(&long), Some("/home/op"), "demo").unwrap_err();
+        assert!(
+            too_long.contains(&socket)
+                && too_long.contains(&format!("is {} bytes", long.len() + 48))
+                && too_long.contains("107"),
+            "{too_long}"
+        );
+        for root in ["/", "//"] {
+            assert_eq!(
+                host_dir(Some(root), None, "demo").unwrap_err(),
+                "--host-dir must name a directory below /"
+            );
+        }
+        for bad in [
+            " ", ":", "#", "'", "\"", "$", "`", ";", "&", "|", "*", "{", "}", ",", "\n", "\\",
+        ] {
+            let dir = format!("/h/a{bad}b");
+            let error = host_dir(Some(&dir), None, "demo").unwrap_err();
+            assert!(error.contains("may hold only"), "{dir:?}: {error}");
+        }
+        assert!(host_dir(None, Some("/home/a b"), "demo").is_err());
+        for dir in ["rel/dir", long.as_str(), "/", "/h/a b"] {
+            let fresh = format!("demo-refused-{}", std::process::id());
+            for args in [
+                words(&["--adopt", app.to_str().unwrap(), "--host-dir", dir]),
+                words(&[&fresh, "--host-dir", dir]),
+            ] {
+                let code = crate::run_new(&args);
+                assert_eq!(
+                    format!("{code:?}"),
+                    format!("{:?}", std::process::ExitCode::from(2)),
+                    "{args:?}"
+                );
+            }
+            assert_eq!(
+                fs::read_dir(&app).unwrap().count(),
+                0,
+                "{dir}: wrote a file"
+            );
+            assert!(!Path::new(&fresh).exists(), "{dir}: made {fresh}");
+        }
+        // The longest socket path is exactly 107 bytes with a host dir of 59 bytes, and no longer.
+        let fits = format!("/{}", "d".repeat(58));
+        assert_eq!(host_dir(Some(&fits), None, "demo"), Ok(fits.clone()));
+        assert!(host_dir(Some(&format!("{fits}d")), None, "demo").is_err());
+        assert_eq!(
+            host_dir(None, Some("/home/op/"), "demo"),
+            Ok("/home/op/.local/state/melt/demo".into())
+        );
+        for home in [None, Some("op"), Some("")] {
+            assert_eq!(
+                host_dir(None, home, "demo").unwrap_err(),
+                "HOME must be an absolute path; pass --host-dir"
+            );
+        }
+        let _ = fs::remove_dir_all(&scratch);
     }
 }

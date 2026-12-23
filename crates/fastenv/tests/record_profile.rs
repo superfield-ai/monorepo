@@ -14,6 +14,9 @@
 //! their failure names the io pressure. Every run is made and printed before any is judged. It writes about 16 GiB at a time under
 //! `$HOME/tmp` and removes it.
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,7 +61,7 @@ fn record_profile_refuses_an_unusable_launcher_by_name() {
         (Path::new("/bin/true"), "launcher-lacks-features"),
     ] {
         let o = record(
-            Path::new(env!("CARGO_BIN_EXE_fastenv")),
+            Path::new(fastenv_bin::path()),
             dir.path(),
             &["--launcher", launcher.to_str().unwrap()],
         );
@@ -90,6 +93,8 @@ fn grant_host_prerequisites() -> Result<(), String> {
 
 #[test]
 fn grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serve_accepts() {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let name =
         "grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serve_accepts";
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
@@ -116,7 +121,7 @@ fn grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serv
         dir.path().display()
     );
     let copy = dir.path().join("fastenv");
-    std::fs::copy(env!("CARGO_BIN_EXE_fastenv"), &copy).unwrap();
+    std::fs::copy(fastenv_bin::path(), &copy).unwrap();
     let o = record(&copy, dir.path(), &[]);
     let (out, err) = (
         String::from_utf8_lossy(&o.stdout),
@@ -200,6 +205,8 @@ fn judged(run: &NativeRun, id: &str) -> (String, bool) {
 #[test]
 fn grant_host_record_profile_under_io_load_passes_the_limits_and_inventory_cases_or_names_the_io_pressure(
 ) {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let name =
         "grant_host_record_profile_under_io_load_passes_the_limits_and_inventory_cases_or_names_the_io_pressure";
     let set = |k: &str| std::env::var(k).as_deref() == Ok("1");
@@ -244,7 +251,7 @@ fn grant_host_record_profile_under_io_load_passes_the_limits_and_inventory_cases
                 }
                 seen
             });
-            let o = record(Path::new(env!("CARGO_BIN_EXE_fastenv")), dir.path(), &[]);
+            let o = record(Path::new(fastenv_bin::path()), dir.path(), &[]);
             done.store(true, Ordering::SeqCst);
             (o, sampler.join().unwrap())
         });

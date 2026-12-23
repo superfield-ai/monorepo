@@ -1,0 +1,5 @@
+status 2
+stdout 0
+stderr 153
+ccsd-mcp: the MCP interface is off: pass --enable-mcp to turn it on
+usage: ccsd-mcp --enable-mcp --core-socket PATH --mcp-uid UID [--core-timeout-ms MS]

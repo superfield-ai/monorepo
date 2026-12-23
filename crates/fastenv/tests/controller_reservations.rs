@@ -1270,6 +1270,11 @@ fn controller_reservations_daemon_helper() {
         .expect("open the version 1 server");
     eprintln!("daemon {generation}: recovery {:?}", server.recovery());
 
+    // Bound before any token is published: a client connects as soon as it
+    // reads one. A successor also finds the killed daemon's stale socket file,
+    // which refuses every connection until this bind replaces it.
+    let listener = fastenv::service::bind(&sock).expect("bind the socket");
+
     // The operator enrols one pinned host process per principal and issues it
     // one job-scoped token. Authority never comes from a request field.
     let pid_a: u32 = std::env::var("FASTENV_CR_PID_A").unwrap().parse().unwrap();
@@ -1289,7 +1294,6 @@ fn controller_reservations_daemon_helper() {
         std::thread::sleep(Duration::from_millis(20));
     });
 
-    let listener = fastenv::service::bind(&sock).expect("bind the socket");
     server.serve(listener).expect("serve");
 }
 

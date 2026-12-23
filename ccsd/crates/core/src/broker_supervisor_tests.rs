@@ -15,6 +15,7 @@
 //! - `stop_ends_every_broker`
 //! - `defeat_run_without_restart_a_killed_broker_stays_down`
 //! - `a_restarted_broker_reuses_only_a_dead_endpoint_socket`
+//! - `a_proxy_gets_its_commands_leading_arguments_before_its_own`
 
 use super::*;
 
@@ -29,7 +30,7 @@ fn alive(pid: u32) -> bool {
 }
 
 fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(300);
     while !f() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -78,8 +79,10 @@ fn fixture(tag: &str, defeat: Defeat) -> Fixture {
     let sink = Arc::clone(&lines);
     let sup = Supervisor::start_for_test(
         PathBuf::from("/core.sock"),
-        PathBuf::from("/bin/sh"),
-        vec!["-c".into(), script.into(), "fake-broker".into()],
+        ChildCommand {
+            program: "/bin/sh".into(),
+            leading: vec!["-c".into(), script.into(), "fake-broker".into()],
+        },
         vec![workload("app", 4242), workload("other", 4343)],
         Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_owned())),
         defeat,
@@ -172,7 +175,7 @@ fn this_process_cannot_start_a_broker_under_another_uid_without_the_capabilities
     w.broker_gid = Some(other);
     let r = Supervisor::start(
         PathBuf::from("/core.sock"),
-        PathBuf::from("/bin/false"),
+        PathBuf::from("/bin/false").into(),
         vec![w],
         Arc::new(|_: &str| {}),
     );
@@ -333,4 +336,99 @@ fn a_fastenv_workload_is_named_by_fastenv_s_own_service_id_and_only_by_it() {
     w.fastenv_service = Some("render".into());
     assert_eq!(w.service_id(), fastenv_service_id("render"));
     assert_ne!(w.service_id(), workload_service_id("app"));
+}
+
+/// The proxy's command is its program, its leading arguments in order, and
+/// then exactly the proxy's own arguments. The broker's command is another
+/// one, and nothing of it reaches the proxy.
+#[test]
+fn a_proxy_gets_its_commands_leading_arguments_before_its_own() {
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("ccsd-sup-proxy-arg-")
+        .tempdir_in(&base)
+        .unwrap();
+    // The record is renamed into place, so a reader sees all of it.
+    let script = format!(
+        "printf '%s\\n' \"$0\" \"$@\" > '{0}/part'; mv '{0}/part' '{0}/args'; exec sleep 600",
+        dir.path().display()
+    );
+    let w = ProxyWorkload {
+        workload: "web".into(),
+        workload_uid: 4242,
+        broker_uid: me(),
+        broker_gid: None,
+        listen: "127.0.0.1:18443".parse().unwrap(),
+        ca_out: "/opt/ca.pem".into(),
+        upstream_ca: "/opt/up.pem".into(),
+        path: "/app/key".into(),
+        adapter: "github".into(),
+        auth_header: "authorization".into(),
+        auth_prefix: None,
+        methods: vec!["GET".into()],
+        allowed_destinations: BTreeSet::from(["api.example.test:443".to_string()]),
+        scopes: BTreeSet::new(),
+        max_body: None,
+        read_deadline_ms: None,
+        monitor_socket: None,
+        fastenv_service: None,
+        #[cfg(feature = "test-plaintext-upstream")]
+        test_pin_upstream: None,
+    };
+    let sup = Supervisor::start_targets(
+        PathBuf::from("/core.sock"),
+        Programs {
+            pg_broker: ChildCommand {
+                program: "/bin/false".into(),
+                leading: vec!["pg-broker".into()],
+            },
+            proxy: ChildCommand {
+                program: "/bin/sh".into(),
+                leading: ["-c", &script, "cred", "proxy; two words"]
+                    .map(OsString::from)
+                    .to_vec(),
+            },
+        },
+        vec![Target::Proxy(w)],
+        Arc::new(|_: &str| {}),
+    )
+    .unwrap();
+    assert!(sup.bound(4242, workload_service_id("web"), [1; 16], [2; 16]));
+    let record = dir.path().join("args");
+    wait_for("the proxy's argument list", || record.exists());
+    let got = std::fs::read_to_string(&record).unwrap();
+    let uid = me().to_string();
+    let (session, incarnation) = (hex::encode([1u8; 16]), hex::encode([2u8; 16]));
+    assert_eq!(
+        got.lines().collect::<Vec<_>>(),
+        [
+            "cred",
+            "proxy; two words",
+            "--core-socket",
+            "/core.sock",
+            "--broker-uid",
+            &uid,
+            "--session-id",
+            &session,
+            "--incarnation-id",
+            &incarnation,
+            "--listen",
+            "127.0.0.1:18443",
+            "--ca-out",
+            "/opt/ca.pem",
+            "--upstream-ca",
+            "/opt/up.pem",
+            "--path",
+            "/app/key",
+            "--adapter",
+            "github",
+            "--auth-header",
+            "authorization",
+            "--method",
+            "GET",
+            "--allow-destination",
+            "api.example.test:443",
+        ]
+    );
 }

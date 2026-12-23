@@ -40,6 +40,9 @@
 // grant host are recorded in crates/fastenv/docs/service-seam.md, "Datagram ingress: QUIC into a
 // job" (feature `fastenv-relay-quic-grant-host-proof`).
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -1341,12 +1344,15 @@ fn a_flow_past_max_flows_waits_for_an_ended_flow() {
         std::thread::sleep(Duration::from_millis(50));
         r.ended(relay::FLOW_IDLE) == 1
     });
-    // The agent's answer to the end gives the pair back.
-    std::thread::sleep(Duration::from_millis(100));
-    exchange(&c, r.to, b"c-carried");
+    // `b`'s packets were never counted busy, only `c`'s refused one.
+    assert_eq!(r.dropped(relay::FLOWS_BUSY), 1);
+    send_to_a_new_flow(&r, &server, &c, b"c-carried");
+    assert_eq!(
+        client_recv(&c, Duration::from_secs(5)),
+        Some((b"c-carried".to_vec(), r.to))
+    );
     exchange(&b, r.to, b"b-after");
     assert_eq!(r.ended(relay::FLOW_IDLE), 1);
-    assert_eq!(r.dropped(relay::FLOWS_BUSY), 1);
     assert!(!server.packets().iter().any(|p| p == b"c-refused"));
     assert_eq!(
         distinct(&server.senders()).len(),
@@ -1380,8 +1386,7 @@ fn a_spent_flow_gives_its_pair_to_the_next_flow_and_nothing_of_it_crosses() {
     let old = server.senders()[0];
     server.sock.send_to(b"late-for-a", old).unwrap();
     std::thread::sleep(Duration::from_millis(100));
-    b.send_to(b"b-1", r.to).unwrap();
-    assert!(server.wait_for(3, Duration::from_secs(5)));
+    send_to_a_new_flow(&r, &server, &b, b"b-1");
     assert_eq!(server.packets()[2], b"b-1".to_vec());
     let new = server.senders()[2];
     assert_ne!(old, new, "the next flow has its own socket");
@@ -1472,13 +1477,17 @@ fn an_expired_flow_is_ended_and_the_next_packet_follows_the_rule() {
         client_recv(&client, Duration::from_secs(5)),
         Some((b"in-lease-reply".to_vec(), r.to))
     );
+    let mut sent = 1; // `in-lease`
     wait_until("the lease to end the flow", || {
         client.send_to(b"still-sending", r.to).unwrap();
+        sent += 1;
         std::thread::sleep(Duration::from_millis(50));
         r.ended(relay::FLOW_EXPIRED) == 1
     });
-    // Let the packets sent around the expiry be handled before counting the next ones.
-    std::thread::sleep(Duration::from_millis(200));
+    // Every packet sent so far is carried or counted before the next ones are counted.
+    wait_until("the packets sent around the expiry to be handled", || {
+        r.stats().packets_to_job + r.dropped(relay::FLOW_EXPIRED) == sent
+    });
     let dropped = r.dropped(relay::FLOW_EXPIRED);
     // The old client, and one that never had a flow although a pair is free.
     let newcomer = host_client();
@@ -2132,6 +2141,8 @@ impl Drop for Serve {
 /// endpoint aimed at the ingress host port.
 #[test]
 fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_another_job() {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     use fastenv::backend::{
         Backend, DeploymentId, Envelope, Generation, IncarnationId, Mutation, OperationState,
         RequestId, Scope, ServiceId, SessionId, UnixTransport, WireBackend,
@@ -2200,7 +2211,7 @@ fn grant_host_a_quic_server_in_a_job_answers_a_host_client_and_a_client_in_anoth
     write_pki(&workspace);
 
     let v1 = dir.join("v1.sock");
-    let child = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    let child = Command::new(fastenv_bin::path())
         .arg("serve")
         .arg("--wire-config")
         .arg(&config_path)

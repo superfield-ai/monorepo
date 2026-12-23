@@ -131,6 +131,27 @@ fn justification_context(
     )
 }
 
+/// The one direct insert. Its parameters are in [`log_params`] order.
+const INSERT_LOG: &str = "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)";
+
+fn log_params<'a>(
+    e: &'a AuditEntry,
+    sealed: Option<&'a str>,
+    detail: Option<&'a str>,
+) -> [Option<&'a str>; 9] {
+    [
+        Some(&e.action),
+        Some(&e.actor_id),
+        Some(e.actor_kind.as_str()),
+        Some(&e.resource_type),
+        Some(&e.resource_id),
+        Some(e.result.as_str()),
+        sealed,
+        e.on_behalf_of.as_deref(),
+        detail,
+    ]
+}
+
 /// The one outbox insert. `sealed` is the justification already sealed with the audit key, or `None`.
 fn insert_outbox<X: Exec + ?Sized>(
     x: &mut X,
@@ -205,9 +226,29 @@ impl AuditLog {
         let detail = detail.map(serde_json::Value::to_string);
         let mut c = self.pool.get(self.wait)?;
         c.query(
-            "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
-            &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref(), e.on_behalf_of.as_deref(), detail.as_deref()],
+            INSERT_LOG,
+            &log_params(e, justification.as_deref(), detail.as_deref()),
         )?;
+        Ok(())
+    }
+
+    /// Write several entries in one round trip, each in its own transaction (DATA-D-010). Returns `Ok` only when every
+    /// entry has committed. Every justification is sealed before anything is sent, so a sealing failure stores
+    /// nothing. A refused insert does not undo the others.
+    pub(crate) fn record_many(&self, entries: &[AuditEntry]) -> Result<(), AuditError> {
+        let sealed = entries
+            .iter()
+            .map(|e| self.seal_justification(e))
+            .collect::<Result<Vec<_>, _>>()?;
+        let params: Vec<_> = entries
+            .iter()
+            .zip(&sealed)
+            .map(|(e, sealed)| log_params(e, sealed.as_deref(), None))
+            .collect();
+        let mut c = self.pool.get(self.wait)?;
+        for result in c.query_pipelined(INSERT_LOG, &params)? {
+            result?;
+        }
         Ok(())
     }
 

@@ -141,13 +141,13 @@ pub const PASSKEY_DDL: &[&str] = &[
         kind        TEXT NOT NULL CHECK (kind IN ('register', 'assert')),
         subject     TEXT NOT NULL,
         state       TEXT NOT NULL,
-        expires_at  BIGINT NOT NULL
+        expires_at  BIGINT NOT NULL,
+        step_up_at  BIGINT,
+        session     TEXT
     )",
+    // `step_up_at`: when the password step-up that started an own registration was checked. `session`: the session
+    // (`jti`) a passkey step-up assertion was begun in. Both are null for every other ceremony.
     "CREATE INDEX IF NOT EXISTS passkey_ceremonies_expires ON passkey_ceremonies (expires_at)",
-    // When the password step-up that started an own registration was checked. Null for a ceremony with none.
-    "ALTER TABLE passkey_ceremonies ADD COLUMN IF NOT EXISTS step_up_at BIGINT",
-    // The session (`jti`) a passkey step-up assertion was begun in. Null for every other ceremony.
-    "ALTER TABLE passkey_ceremonies ADD COLUMN IF NOT EXISTS session TEXT",
     // First-enrollment grants. `verifier` is the SHA-256 of the secret, in hex. The secret itself is never stored.
     "CREATE TABLE IF NOT EXISTS passkey_enrollment_grants (
         grant_id        TEXT PRIMARY KEY,

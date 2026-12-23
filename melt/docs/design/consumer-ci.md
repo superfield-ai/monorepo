@@ -64,14 +64,14 @@ The app's `.forgectl.yaml` names it as `ci.image: 'dockerfile:ci/Dockerfile:.'`.
 
 An app that moves its melt tag moves the `FROM` digest in the same commit. forgectl's `ci.prefetch` is not this route: it needs a declared `ci.sandbox` and a `CARGO_HOME` that also holds the private Melt git source.
 
-## Database and mail tests
+## Database tests
 
-Feature `consumer-ci-db-tests-need-docker-api`. A CI job has no egress. So `melt_runtime::testpg` and `melt_runtime::testmail` cannot pull their pinned images from the image's own registry. They pull from the node registry instead, and only when `FORGE_OCI_REGISTRY` is set (`runtime.md`, "Test helpers"). flowd starts that registry and sets the variable only for a `docker_api` run. See [ci-node-oci-registry.md](../../../ctl/docs/technical/ci-node-oci-registry.md), "How a job with no egress reaches it". Without it a test fails with `launcher unavailable: pull ...: Dns Failed`.
+Feature `consumer-ci-db-tests-need-docker-api`. A CI job has no egress. So `melt_runtime::testpg` cannot pull its pinned images from the image's own registry. They pull from the node registry instead, and only when `FORGE_OCI_REGISTRY` is set (`runtime.md`, "Test helpers"). flowd starts that registry and sets the variable only for a `docker_api` run. See [ci-node-oci-registry.md](../../../ctl/docs/technical/ci-node-oci-registry.md), "How a job with no egress reaches it". Without it a test fails with `launcher unavailable: pull ...: Dns Failed`.
 
-An app whose tests use testpg or testmail needs three things.
+An app whose tests use testpg needs three things.
 
 1. `ci.capabilities: ['docker_api']` in its `.forgectl.yaml`.
-2. `ci.oci_registry.images` in the same file, naming each image those helpers pin by the node registry's name for it: `postgres:16` and `pgvector/pgvector:pg16` for testpg, `greenmail/standalone:2.1.3` for testmail. A node that lacks one refuses the run by name before it starts.
+2. `ci.oci_registry.images` in the same file, naming each image testpg pins by the node registry's name for it: `postgres:16` and `pgvector/pgvector:pg16`. A node that lacks one refuses the run by name before it starts.
 3. A grant from the node's owner in flowd's config:
 
 ```yaml
@@ -83,7 +83,7 @@ capability_grants:
 
 forgectl runs CI with the trunk's `.forgectl.yaml`. So the first two must be on trunk before any feature's CI can pass. A feature branch that adds them still runs without them. The grant is a node edit, and no project file can set it.
 
-`melt new --ci forgectl` writes the first two. It reads the names from `melt_runtime::testpg::IMAGE`, `testpg::PGVECTOR_IMAGE` and `testmail::IMAGE`, so a moved pin moves the scaffold with it. The node owner still adds the grant, and stocks each pin under `oci_registry.images` in flowd's config.
+`melt new --ci forgectl` writes the first two. It reads the names from `melt_runtime::testpg::IMAGE` and `testpg::PGVECTOR_IMAGE`, so a moved pin moves the scaffold with it. The node owner still adds the grant, and stocks each pin under `oci_registry.images` in flowd's config.
 
 ## Evidence
 
@@ -91,4 +91,4 @@ forgectl runs CI with the trunk's `.forgectl.yaml`. So the first two must be on 
 - `melt-cli` unit tests (`new::tests`) check that the forgectl config names the recorded image for its tag, that the table holds only digest-pinned images of melt tags, and that `melt --version` names the tag.
 - `new::tests::the_ci_dockerfile_is_from_the_recorded_image_and_fetches_the_lock` and `forgectl_mode_scaffolds_the_recorded_image_of_its_pin` check that `ci/Dockerfile` is FROM the recorded image by digest and runs `cargo fetch --locked`, and that `.forgectl.yaml` names it.
 - `consumer-image-test.sh <image> app-crates` scaffolds an app in the image, adds tokio's `signal` feature, builds the app's `ci/Dockerfile` and runs `cargo build --locked --offline` in it with `--network none`. Its defeat run drops the fetch step and must fail on `signal-hook-registry`.
-- `new::tests::forgectl_mode_scaffolds_docker_api_and_the_test_service_images` checks that the scaffold asks for `docker_api` and lists the node names of the testpg and testmail pins.
+- `new::tests::forgectl_mode_scaffolds_docker_api_and_the_test_service_images` checks that the scaffold asks for `docker_api` and lists the node names of the testpg pins.

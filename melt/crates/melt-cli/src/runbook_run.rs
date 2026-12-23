@@ -275,6 +275,28 @@ fn label(o: &Outcome) -> &'static str {
     }
 }
 
+/// Skips the operator proof in `attest`, for the defeat tests of a test build only.
+const INSECURE_AUTH: &str = "MELT_RUNBOOK_DEFEAT_INSECURE_AUTH";
+
+/// What `attest` does about [`INSECURE_AUTH`]. `None`: it is not set to `1`, so the proof path runs. `Some(Ok)`: a
+/// test build off prod skips the proof. `Some(Err)`: the reason to refuse, naming the variable.
+fn insecure_auth(test_build: bool, env: Env, value: Option<&str>) -> Option<Result<(), String>> {
+    if value != Some("1") {
+        return None;
+    }
+    Some(if env == Env::Prod {
+        Err(format!(
+            "{INSECURE_AUTH} is set, and prod always refuses it: unset it"
+        ))
+    } else if !test_build {
+        Err(format!(
+            "{INSECURE_AUTH} is set, and it works in test builds only: unset it"
+        ))
+    } else {
+        Ok(())
+    })
+}
+
 /// Run one subcommand. Returns the process exit code.
 pub fn execute(
     args: &[String],
@@ -298,15 +320,24 @@ pub fn execute(
                 .position(|a| a == "--note")
                 .and_then(|i| args.get(i + 1))
                 .ok_or("attest needs --note <what you decided and why>")?;
-            if get("MELT_RUNBOOK_DEFEAT_INSECURE_AUTH").as_deref() == Some("1") {
-                let by = Attestor {
-                    id: operator.id.clone(),
-                    human: operator.human,
-                    scopes: operator.scopes.clone(),
-                };
-                return Ok(report(
-                    &engine(&settings, &flow, kms, &operator.id, get)?.attest(id, &by, note),
-                ));
+            match insecure_auth(cfg!(test), settings.env, get(INSECURE_AUTH).as_deref()) {
+                Some(Ok(())) => {
+                    let by = Attestor {
+                        id: operator.id.clone(),
+                        human: operator.human,
+                        scopes: operator.scopes.clone(),
+                    };
+                    return Ok(report(
+                        &engine(&settings, &flow, kms, &operator.id, get)?.attest(id, &by, note),
+                    ));
+                }
+                Some(Err(why)) => {
+                    let outcome = Outcome::Refused(why);
+                    engine(&settings, &flow, kms, &operator.id, get)?
+                        .log_refusal("attest", id, &outcome);
+                    return Ok(report(&outcome));
+                }
+                None => {}
             }
 
             let proof_env = get("MELT_OPERATOR_PROOF");
@@ -1306,16 +1337,79 @@ mod tests {
         ] {
             execute(&a(&["step", id]), &defeat_prod_env, &person(true)).unwrap();
         }
-        // Under defeat mode, pseudo-terminal canary + env scopes bypasses the human gate!
+        // Prod refuses the variable even in a test build.
         assert_eq!(
             execute(
                 &a(&["attest", "prod:authorize-cutover", "--note", "bypass"]),
                 &defeat_prod_env,
                 &pty_canary
             ),
-            Ok(0),
-            "defeat run: pseudo-terminal canary + env scopes bypasses human gate"
+            Ok(3),
+            "prod refuses the bypass"
         );
+        assert_eq!(
+            execute(
+                &a(&["gate", "prod:authorize-cutover"]),
+                &defeat_rig.get("prod"),
+                &person(true)
+            ),
+            Ok(75),
+            "the prod gate stays parked"
+        );
+        let events = fs::read_to_string(defeat_rig.dir.join("state/events.jsonl")).unwrap();
+        assert!(
+            events.contains("MELT_RUNBOOK_DEFEAT_INSECURE_AUTH is set, and prod always refuses it"),
+            "the refusal names the variable"
+        );
+    }
+
+    #[test]
+    fn defeat_bypass_is_refused_by_name_for_prod_and_records_nothing() {
+        for (test_build, env, value, want) in [
+            (true, Env::Stage, Some("1"), Some(true)),
+            (true, Env::Prod, Some("1"), Some(false)),
+            (false, Env::Stage, Some("1"), Some(false)),
+            (false, Env::Prod, Some("1"), Some(false)),
+            (false, Env::Stage, Some("0"), None),
+            (false, Env::Stage, None, None),
+        ] {
+            let got = insecure_auth(test_build, env, value);
+            assert_eq!(
+                got.as_ref().map(Result::is_ok),
+                want,
+                "{test_build} {env:?} {value:?}"
+            );
+            if let Some(Err(why)) = got {
+                assert!(why.contains(INSECURE_AUTH), "{why}");
+            }
+        }
+
+        let rig = Rig::new("prodbypass");
+        let prod = |k: &str| match k {
+            INSECURE_AUTH => Some("1".into()),
+            _ => rig.get("prod")(k),
+        };
+        let operator = Operator {
+            id: "mallory".into(),
+            scopes: vec!["cutover".into()],
+            human: true,
+        };
+        assert_eq!(
+            execute(
+                &a(&["attest", "prod:authorize-cutover", "--note", "bypass"]),
+                &prod,
+                &operator
+            ),
+            Ok(3)
+        );
+        let events = fs::read_to_string(rig.dir.join("state/events.jsonl")).unwrap();
+        assert_eq!(events.lines().count(), 1, "one event: {events}");
+        assert!(events.contains("\"refused\""), "{events}");
+        assert!(events.contains(INSECURE_AUTH), "{events}");
+        let records = fs::read_dir(rig.dir.join("state/records"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(records, 0, "nothing is recorded");
     }
 
     /// Settings that point at a runbook database, over the file settings of `base`.
@@ -1427,7 +1521,7 @@ mod tests {
         let step = a(&["step", "ci:code-readiness"]);
         let e = execute(&step, &get, &person(true)).unwrap_err();
         assert!(
-            e.contains("run the seed"),
+            e.contains("run the schema migration"),
             "an unseeded database is refused: {e}"
         );
 

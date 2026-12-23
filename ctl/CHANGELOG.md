@@ -23,6 +23,14 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   `.forgectl.yaml` that sets the key, so install this release before a repo
   sets it.
 
+- `batch-record` accepts a `gate-lane` line as evidence for a batch tip
+  (`forgectl-landing-accepts-lane-proof`, owner decision of 21 December 2026).
+  A `lane=code` pass clears any change. A `lane=docs` pass clears only a change
+  that trunk's `docs` globs and trunk's `scripts/ci-scope.sh` both call docs;
+  otherwise it is refused as `batch-lane-mismatch`, or `batch-lane-no-scope`
+  when trunk has no picker. `show-batch` and `check-merge-ready --batch` print
+  the lane. A `gate-packages` line is handled as before.
+
 ## 0.25.0
 
 - `sync-branch` records a batch landing as merged. The merge marker now accepts

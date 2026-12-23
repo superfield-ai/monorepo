@@ -22,7 +22,7 @@ BINS = {
     "melt": ("melt/crates/melt-cli/Cargo.toml", ["melt/crates/melt-cli/src/main.rs"], {"deploy": ["melt/crates/melt-cli/src/deploy.rs", "melt/crates/melt-cli/src/native_deploy.rs"], "image": ["melt/crates/melt-cli/src/image.rs"]}),
     "superfield-platform": ("platform/Cargo.toml", ["platform/src/main.rs"], {}),
     "sf": ("platform/Cargo.toml", ["platform/src/bin/sf/main.rs"], {"recovery-key": ["platform/src/bin/sf/main.rs"], "agent": ["platform/src/bin/sf/main.rs"]}),
-    "ccsd-ctl": ("ccsd/crates/core/Cargo.toml", ["ccsd/crates/core/src/bin/ccsd-ctl.rs"], {"vault": ["ccsd/crates/core/src/bin/ccsd-ctl.rs"], "policy": ["ccsd/crates/core/src/bin/ccsd-ctl.rs"], "session": ["ccsd/crates/core/src/bin/ccsd-ctl.rs"]}),
+    "ccsd-ctl": ("ccsd/crates/core/Cargo.toml", ["ccsd/crates/core/src/programs/ccsd_ctl.rs"], {"vault": ["ccsd/crates/core/src/programs/ccsd_ctl.rs"], "policy": ["ccsd/crates/core/src/programs/ccsd_ctl.rs"], "session": ["ccsd/crates/core/src/programs/ccsd_ctl.rs"]}),
 }
 WORD = re.compile(r"^[a-z][a-z-]*$")
 

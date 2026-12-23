@@ -20,6 +20,9 @@
 // - `a_workload_of_the_job_cgroup_root_neither_asks_for_nor_receives_a_token`
 // - `the_fastenv_command_writes_the_token_private_and_refuses_a_wider_scope`
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -78,6 +81,8 @@ struct Rig {
 }
 
 fn rig(tag: &str, with_activation: bool, tweak: impl FnOnce(&mut wire_server::Config)) -> Rig {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let root = private_dir(tag);
     let signer = FixtureSigner::generate();
     let host = fixture::Host::new(&root.path().join("host")).unwrap();
@@ -465,7 +470,7 @@ fn operator_file(r: &Rig) -> PathBuf {
 }
 
 fn run_cli(cfg: &Path, out: &Path, ops: &[&str]) -> std::process::Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_fastenv"));
+    let mut c = Command::new(fastenv_bin::path());
     c.arg("issue-watcher-token")
         .arg("--wire-config")
         .arg(cfg)

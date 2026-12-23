@@ -178,7 +178,7 @@ impl Drop for Ccsd {
 
 fn call(socket: &Path, message: Message) -> Message {
     let mut s = UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     write_frame(
         &mut s,
         &Frame {

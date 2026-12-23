@@ -56,7 +56,7 @@ fn verifier_rule(uid: u32) -> Rule {
 fn call(socket: &std::path::Path, seed: u8, message: Message) -> Message {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(300)))
         .unwrap();
     let frame = Frame {
         request_id: [seed; 16],

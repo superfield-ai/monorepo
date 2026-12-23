@@ -88,10 +88,10 @@ pub fn ci_attempt_lines(db: &Database, feature_id: &str) -> Vec<String> {
         .collect()
 }
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-    fn new() -> Result<Scratch, String> {
+    pub(crate) fn new() -> Result<Scratch, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -112,7 +112,7 @@ impl Drop for Scratch {
     }
 }
 
-fn show(dir: &str, trunk: &str, path: &str) -> Result<String, String> {
+pub(crate) fn show(dir: &str, trunk: &str, path: &str) -> Result<String, String> {
     let out = forge_git::run_in("git", &["show", &format!("{trunk}:{path}")], Some(dir));
     if out.exit_ok {
         Ok(out.stdout)
@@ -121,7 +121,7 @@ fn show(dir: &str, trunk: &str, path: &str) -> Result<String, String> {
     }
 }
 
-fn put(dir: &Path, name: &str, text: &str) -> Result<String, String> {
+pub(crate) fn put(dir: &Path, name: &str, text: &str) -> Result<String, String> {
     let p = dir.join(name);
     std::fs::write(&p, text).map_err(|e| format!("could not write {}: {e}", p.display()))?;
     Ok(p.display().to_string())

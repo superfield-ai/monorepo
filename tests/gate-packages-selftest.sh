@@ -5,7 +5,11 @@
 # The real script runs in a temp repository with a fake scripts/ci-image-hand-run.sh, a fake ci/not-run-in-ci.sh and
 # a fake `cargo metadata`. The rules:
 #   order    — the fast gate runs first, then one `cargo test --no-fail-fast` over every non-ctl package, then one
-#              over the ctl packages, each with `-- --exact` and the skip args;
+#              over the ctl packages, each with `-- --test-threads=4 --exact` and the skip args;
+#   cap      — both package runs cap libtest at 4 test threads, GATE_PACKAGES_TEST_THREADS overrides it, and a
+#              value that is not a positive integer is refused (exit 2) before anything runs, with no evidence
+#              (gate-packages-caps-test-threads);
+#   cap defeat — a copy that passes no --test-threads fails the cap case;
 #   pass     — the evidence line says pass and names the sha and tree that ran, in the caller's file;
 #   fast     — a failed fast gate stops the job before any package test, and the evidence says fail;
 #   failure  — a failed package run still runs the ctl run, and the evidence says fail;
@@ -27,8 +31,23 @@
 #   empty    — a package run that exits 0 with no `test result:` line is refused with reason=empty;
 #   no pass  — no evidence file of a refused or empty job holds a pass line;
 #   refused defeat — a copy that reads hand-run exit 3 as a failure fails the refused ctl case;
-#   empty defeat — a copy without the `test result:` count fails the empty case.
-# Wired into scripts/ci-gates.sh fast. Needs git and python3; no network, no Docker.
+#   empty defeat — a copy without the `test result:` count fails the empty case;
+#   nextest  — `--runner nextest` runs `cargo nextest run --profile gate` with the thread cap and skip args, then
+#              `cargo test --doc` over the packages that have a doc-testable library, non-ctl then ctl
+#              (gate-packages-runs-nextest);
+#   flaky    — a test that passed on a retry leaves the job a pass and is named on stderr and in the evidence file,
+#              and the verdict line stays last;
+#   nextest failure, doc failure — a failed nextest run or a failed doc run makes the job fail, and the other runs
+#              still run;
+#   nextest empty — a nextest run that starts no test is refused with reason=empty;
+#   no nextest — a CI image without cargo-nextest refuses the job (exit 2) before the fast gate;
+#   runner   — an unknown --runner value is refused (exit 2) before anything runs;
+#   doc defeat, skip defeat, flaky defeat — a copy that runs no doc test and a copy with no skip filter fail the
+#              nextest case, and a copy that reads no FLAKY line fails the flaky case.
+#   docs     — a docs-only change is refused (exit 2) before anything runs, a change with a Rust file is not, and
+#              CI_DOCS_GUARD=off lets the docs-only one run (ci-docs-lane-without-cargo-and-docs-only-refusals);
+#   docs defeat — a copy without the refusal runs the job, and the docs case then fails.
+# Wired into scripts/ci-gates.sh fast. Needs git and python3 with PyYAML; no network, no Docker.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$HOME/tmp"
@@ -59,6 +78,17 @@ if [ "$1 $2 $3" = "bash scripts/ci-gates.sh fast" ]; then
   exit "${FAST_RC:-0}"
 fi
 if [ -n "${DURING:-}" ] && [ ! -e "$FAKE_LOG.during" ]; then : >"$FAKE_LOG.during"; eval "$DURING"; fi
+if [ "$1 $2 $3" = "cargo nextest --version" ]; then exit "${NO_NEXTEST:-0}"; fi
+if [ "$2" = nextest ]; then
+  for a in "$@"; do for f in ${FAIL_PKGS:-}; do [ "$a" = "$f" ] && echo "    Starting 1 test across 1 binary" && exit 100; done; done
+  for a in "$@"; do for f in ${EMPTY_PKGS:-}; do [ "$a" = "$f" ] && echo "    Starting 0 tests across 1 binary" && exit 0; done; done
+  echo "    Starting 2 tests across 1 binary (1 test skipped)"
+  [ -n "${FLAKY:-}" ] && echo "   FLAKY 2/3 [   0.004s] $FLAKY"
+  exit 0
+fi
+if [ "$3" = --doc ]; then
+  for a in "$@"; do for f in ${DOC_FAIL_PKGS:-}; do [ "$a" = "$f" ] && echo "test result: FAILED. 0 passed; 1 failed" && exit 101; done; done
+fi
 for a in "$@"; do for f in ${REFUSE_PKGS:-}; do [ "$a" = "$f" ] && refuse; done; done
 for a in "$@"; do for f in ${FAIL_PKGS:-}; do [ "$a" = "$f" ] && echo "test result: FAILED. 0 passed; 1 failed" && exit 101; done; done
 for a in "$@"; do for f in ${EMPTY_PKGS:-}; do [ "$a" = "$f" ] && echo "    Finished test profile" && exit 0; done; done
@@ -73,7 +103,7 @@ NR
 cat >"$T/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
 [ "$1" = metadata ] || exit 2
-echo '{"packages":[{"name":"alpha","manifest_path":"/r/alpha/Cargo.toml"},{"name":"beta","manifest_path":"/r/melt/beta/Cargo.toml"},{"name":"forgectl","manifest_path":"/r/ctl/Cargo.toml"},{"name":"a","manifest_path":"/r/a/Cargo.toml"},{"name":"ctl-b","manifest_path":"/r/ctl/b/Cargo.toml"}]}'
+echo '{"packages":[{"name":"alpha","manifest_path":"/r/alpha/Cargo.toml","targets":[{"kind":["lib"],"doctest":true}]},{"name":"beta","manifest_path":"/r/melt/beta/Cargo.toml"},{"name":"forgectl","manifest_path":"/r/ctl/Cargo.toml","targets":[{"kind":["bin"],"doctest":false}]},{"name":"a","manifest_path":"/r/a/Cargo.toml"},{"name":"ctl-b","manifest_path":"/r/ctl/b/Cargo.toml"}]}'
 CARGO
 # The CI image has no jq: a jq on this PATH answers "not found", so any use of it fails every case.
 printf '#!/bin/sh\necho "jq: command not found" >&2\nexit 127\n' >"$T/bin/jq"
@@ -104,14 +134,37 @@ GP="$ROOT/scripts/gate-packages.sh"
 gp "$GP" -- --evidence "$T/ev/pass.txt" alpha forgectl beta
 [ "$rc" = 0 ] || fail "pass: exit $rc: $(cat "$T/out" "$T/err")"
 want="bash scripts/ci-gates.sh fast
-cargo test --no-fail-fast -p alpha -p beta -- --exact --skip some::row
-cargo test --no-fail-fast -p forgectl -- --exact --skip some::row"
+cargo test --no-fail-fast -p alpha -p beta -- --test-threads=4 --exact --skip some::row
+cargo test --no-fail-fast -p forgectl -- --test-threads=4 --exact --skip some::row"
 [ "$(cat "$T/log")" = "$want" ] || fail "order: the hand runs were:
 $(cat "$T/log")"
 head=$(git -C "$W" rev-parse HEAD)
 tree=$(git -C "$W" rev-parse 'HEAD^{tree}')
 grep -qE "^gate-packages pass sha=$head tree=$tree packages=alpha,forgectl,beta time=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$" "$T/ev/pass.txt" ||
   fail "pass: evidence line: $(cat "$T/ev/pass.txt")"
+
+# cap: both package runs carry the thread cap, the default 4 or the variable's value.
+cap() {
+  local n value
+  for value in "" 2 12; do
+    n=${value:-4}
+    gp "$1" GATE_PACKAGES_TEST_THREADS="$value" -- alpha forgectl
+    [ "$rc" = 0 ] || return 1
+    [ "$(grep -c '^cargo test ' "$T/log")" = 2 ] || return 1
+    [ "$(grep -c "^cargo test .* -- --test-threads=$n --exact --skip some::row\$" "$T/log")" = 2 ] || return 1
+  done
+}
+cap "$GP" || fail "cap: exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+for bad in 0 -1 abc 4x 04; do
+  gp "$GP" GATE_PACKAGES_TEST_THREADS="$bad" -- --evidence "$T/ev/cap.txt" alpha
+  [ "$rc" = 2 ] && grep -q "GATE_PACKAGES_TEST_THREADS" "$T/err" && [ ! -s "$T/log" ] && [ ! -e "$T/ev/cap.txt" ] ||
+    fail "cap: value '$bad' gave exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+done
+
+# cap defeat: a copy that passes no --test-threads.
+sed 's/ --test-threads="$threads"//' "$GP" >"$T/defeat-cap.sh"
+cmp -s "$GP" "$T/defeat-cap.sh" && fail "cap defeat: the sed changed nothing"
+if cap "$T/defeat-cap.sh"; then fail "cap defeat: the cap case passed without --test-threads"; fi
 
 # fast
 gp "$GP" FAST_RC=1 -- --evidence "$T/ev/fast.txt" alpha
@@ -233,4 +286,80 @@ sed "s/elif \[ \"\$kind\" = packages \] && ! grep -q 'test result:' \"\$run_out\
 cmp -s "$GP" "$T/defeat-empty.sh" && fail "empty defeat: the sed changed nothing"
 rm -f "$T/ev/empty.txt"
 if empty_case "$T/defeat-empty.sh"; then fail "empty defeat: the empty case passed without the test result count"; fi
-echo "gate-packages-selftest: ok (order, pass, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
+# nextest: the commands. The -E filter is what skips: nextest ignores --skip beside --exact. alpha has a library with doc tests; beta and forgectl have none.
+nextest_case() {
+  gp "$1" -- --evidence "$T/ev/nextest.txt" --runner nextest alpha forgectl beta
+  [ "$rc" = 0 ] || return 1
+  local run="cargo nextest run --profile gate --no-fail-fast --no-tests=warn --color=never --test-threads=4 -E not (test(=some::row))"
+  [ "$(cat "$T/log")" = "cargo nextest --version
+bash scripts/ci-gates.sh fast
+$run -p alpha -p beta -- --exact --skip some::row
+cargo test --doc --no-fail-fast -p alpha -- --test-threads=4 --exact --skip some::row
+$run -p forgectl -- --exact --skip some::row" ] || return 1
+  grep -qE "^gate-packages pass sha=$head tree=$tree packages=alpha,forgectl,beta time=[0-9T:Z-]+$" "$T/ev/nextest.txt"
+}
+nextest_case "$GP" || fail "nextest: exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+
+flaky_case() {
+  rm -f "$T/ev/flaky.txt"
+  gp "$1" FLAKY="alpha::it timing::is_slow" -- --evidence "$T/ev/flaky.txt" --runner nextest alpha
+  [ "$rc" = 0 ] || return 1
+  grep -q "flaky (passed on a retry): alpha::it::timing::is_slow" "$T/err" || return 1
+  [ "$(head -n 1 "$T/ev/flaky.txt")" = "flaky sha=$head test=alpha::it::timing::is_slow" ] || return 1
+  tail -n 1 "$T/ev/flaky.txt" | grep -q "^gate-packages pass "
+}
+flaky_case "$GP" || fail "flaky: exit $rc, evidence: $(cat "$T/ev/flaky.txt"), output: $(cat "$T/out" "$T/err")"
+
+gp "$GP" FAIL_PKGS=alpha -- --runner nextest alpha forgectl
+[ "$rc" = 1 ] && grep -q -- "--doc" "$T/log" && grep -q "nextest run .* -p forgectl" "$T/log" ||
+  fail "nextest failure: exit $rc, ran: $(cat "$T/log")"
+gp "$GP" DOC_FAIL_PKGS=alpha -- --runner nextest alpha forgectl
+[ "$rc" = 1 ] && grep -q "nextest run .* -p forgectl" "$T/log" || fail "doc failure: exit $rc, ran: $(cat "$T/log")"
+
+rm -f "$T/ev/nx-empty.txt"
+gp "$GP" EMPTY_PKGS=alpha -- --evidence "$T/ev/nx-empty.txt" --runner nextest alpha forgectl
+[ "$rc" = 4 ] && not_run_line "$T/ev/nx-empty.txt" forgectl alpha empty ||
+  fail "nextest empty: exit $rc, evidence: $(cat "$T/ev/nx-empty.txt"), output: $(cat "$T/out" "$T/err")"
+
+gp "$GP" NO_NEXTEST=101 -- --evidence "$T/ev/nonx.txt" --runner nextest alpha
+[ "$rc" = 2 ] && [ "$(cat "$T/log")" = "cargo nextest --version" ] && [ ! -e "$T/ev/nonx.txt" ] ||
+  fail "no nextest: exit $rc, ran: $(cat "$T/log")"
+gp "$GP" -- --runner pytest alpha
+[ "$rc" = 2 ] && [ ! -s "$T/log" ] || fail "runner: exit $rc, ran: $(cat "$T/log")"
+
+sed 's/^  hand_run packages cargo test --doc .*/  ending=pass/' "$GP" >"$T/defeat-doc.sh"
+cmp -s "$GP" "$T/defeat-doc.sh" && fail "doc defeat: the sed changed nothing"
+if nextest_case "$T/defeat-doc.sh"; then fail "doc defeat: the nextest case passed with no doc test run"; fi
+sed 's/ -E "\${filter:-all()}"//' "$GP" >"$T/defeat-skip.sh"
+cmp -s "$GP" "$T/defeat-skip.sh" && fail "skip defeat: the sed changed nothing"
+if nextest_case "$T/defeat-skip.sh"; then fail "skip defeat: the nextest case passed with no skip filter"; fi
+sed 's/\*FLAKY +/*NOTFLAKY +/' "$GP" >"$T/defeat-flaky.sh"
+cmp -s "$GP" "$T/defeat-flaky.sh" && fail "flaky defeat: the sed changed nothing"
+if flaky_case "$T/defeat-flaky.sh"; then fail "flaky defeat: the flaky case passed without reading FLAKY lines"; fi
+
+# docs: trunk holds the real lane picker, and the branch changes one document.
+unset CI_DOCS_GUARD CI_LANES CI_TRUNK
+cp "$ROOT/scripts/ci-scope.sh" "$W/scripts/ci-scope.sh"
+printf "ci:\n  profiles:\n    - name: docs\n      when_only: ['**/*.md']\n" >"$W/.forgectl.yaml"
+git -C "$W" add -A
+git -C "$W" commit -q -m "lane picker"
+git -C "$W" checkout -q -b docs-only
+echo doc >"$W/a.md"
+git -C "$W" add -A
+git -C "$W" commit -q -m docs
+docs_case() {
+  gp "$1" -- --evidence "$T/ev/docs.txt" alpha
+  [ "$rc" = 2 ] && grep -q "^gate-packages: refused: docs-only change" "$T/err" && [ ! -s "$T/log" ] && [ ! -e "$T/ev/docs.txt" ]
+}
+docs_case "$GP" || fail "docs: exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+gp "$GP" CI_DOCS_GUARD=off -- alpha
+[ "$rc" = 0 ] && [ -s "$T/log" ] || fail "docs: CI_DOCS_GUARD=off gave exit $rc: $(cat "$T/out" "$T/err")"
+sed 's/^if \[ "${CI_DOCS_GUARD:-on}" != off \] && /if false \&\& /' "$GP" >"$T/defeat-docs.sh"
+cmp -s "$GP" "$T/defeat-docs.sh" && fail "docs defeat: the sed changed nothing"
+if docs_case "$T/defeat-docs.sh"; then fail "docs defeat: the docs case passed without the refusal"; fi
+echo 'fn main() {}' >"$W/main.rs"
+git -C "$W" add -A
+git -C "$W" commit -q -m code
+gp "$GP" -- alpha
+[ "$rc" = 0 ] && [ -s "$T/log" ] || fail "docs: a change with a Rust file gave exit $rc: $(cat "$T/out" "$T/err")"
+echo "gate-packages-selftest: ok (docs, docs defeat, nextest, flaky, nextest failure, doc failure, nextest empty, no nextest, runner, doc defeat, skip defeat, flaky defeat, order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"

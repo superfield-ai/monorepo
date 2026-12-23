@@ -6,7 +6,8 @@
 //! The order is the reverse of how the processes depend on each other. The scheduler goes first, while the API
 //! service its replicas drain through still runs. Then every job and service of the spec, in the reverse of the run
 //! order. Then the `pg_rotation` brokers those services dialed. Every stop names an exact incarnation, and the
-//! report says by name whatever could not be proven stopped.
+//! report says by name whatever could not be proven stopped. A scheduler that has not exited at the end of the wait
+//! still drains through those processes, so the stop then ends none of them.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -603,6 +604,13 @@ fn drain_pause() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The wait for the scheduler of a stop on this thread, in place of its real one, so a test can let it run out.
+    pub(super) static TEST_SCHEDULER_WAIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// `melt deploy stop` on a native spec. The code is 0 when nothing the spec started that this job token sees runs, and
 /// 1 when a process could not be proven stopped, with one `could not stop:` line for each. A `not checked:` line names
 /// what the token cannot see.
@@ -643,14 +651,21 @@ pub(crate) fn stop_with(spec: &Spec, probe: &dyn ProcessProbe) -> Result<Report,
     }
     #[cfg(test)]
     drain_pause();
-    // Held to the end, so no scheduler starts replicas while the rest of the spec stops.
-    let scheduler = wait_gone(spec, SCHEDULER_LOCK, bound + SCHEDULER_MARGIN)?;
-    if scheduler.is_none() {
-        out.left.push(format!(
-            "melt deploy scheduler: the process still runs {} s after the stop request, so it and its replicas are not proven stopped",
-            (bound + SCHEDULER_MARGIN).as_secs()
+    let wait = bound + SCHEDULER_MARGIN;
+    #[cfg(test)]
+    let wait = TEST_SCHEDULER_WAIT.with(|w| w.get()).unwrap_or(wait);
+    // Held to the end, so no scheduler starts replicas while the rest of the spec stops. One that still runs is
+    // still draining through the jobs, services and brokers below, so nothing is ended under it.
+    let Some(_scheduler) = wait_gone(spec, SCHEDULER_LOCK, wait)? else {
+        out.lines.push(format!(
+            "could not stop: melt deploy scheduler: the process still runs {} s after the stop request, so it and its replicas are not proven stopped. The rest of the deployment was left running, because the scheduler drains through it. Once the scheduler has exited, run melt deploy stop <spec.yaml> again",
+            wait.as_secs()
         ));
-    }
+        return Ok(Report {
+            code: 1,
+            lines: out.lines,
+        });
+    };
 
     let backend: Option<Arc<dyn Backend>> = match connect(spec) {
         Ok(b) => Some(Arc::new(b)),
@@ -664,9 +679,7 @@ pub(crate) fn stop_with(spec: &Spec, probe: &dyn ProcessProbe) -> Result<Report,
     // Every incarnation this stop saw end.
     let mut ended: Vec<String> = Vec::new();
     if let Some(backend) = &backend {
-        if scheduler.is_some() {
-            sweep_replicas(spec, backend, &record, &tier, probe, &mut out);
-        }
+        sweep_replicas(spec, backend, &record, &tier, probe, &mut out);
         for (name, grace) in &names {
             match stop_name(backend.as_ref(), &record, &deployment, &tier, name, *grace) {
                 Ok(stopped) if stopped.is_empty() => {}

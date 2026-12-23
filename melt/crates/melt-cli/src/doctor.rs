@@ -749,6 +749,7 @@ mod tests {
             &crate::new::MeltSource::default(),
             false,
             crate::new::CiMode::Forgectl,
+            crate::new::TEST_HOST_DIR,
         )
         .unwrap();
         fs::write(root.join("next-prompt.md"), "Do the next thing.\n").unwrap();

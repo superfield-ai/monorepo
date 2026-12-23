@@ -56,6 +56,18 @@ check() {
     section "$skill" '^## Merge' | sed "s|^|$skill:|"
   )
 
+  # A sentence that names a plain `git merge` must forbid it (ci-plan-documents-and-agent-instructions).
+  while IFS=$'\t' read -r n text; do
+    grep -Eq 'git merge([ `]|$)' <<<"$text" || continue
+    grep -Eq '(^|[^A-Za-z])(Never|never|Nobody|nobody|not|Not)([^A-Za-z]|$)' <<<"$text" && continue
+    fail "$n lands a change with git merge: ${text:0:120}"
+  done < <(
+    {
+      awk '{ print FILENAME ":" FNR "\t" $0 }' "$agents"
+      section "$skill" '^## Merge' | sed "s|^|$skill:|"
+    } | awk -F'\t' '{ n = split($2, part, /[.!?] +/); for (i = 1; i <= n; i++) print $1 "\t" part[i] }'
+  )
+
   # Rule 3: AGENTS.md names `scripts/integration-batch.sh land`; "Recording a merge" names `merge-feature --batch`,
   # `--no-push` and the decision of 12 December 2026.
   grep -q 'scripts/integration-batch.sh land' "$agents" ||
@@ -101,6 +113,13 @@ check() {
   elif ! grep -qF 'merge-feature --batch <name> --no-push' <<<"$paused"; then
     fail "$strategy:${paused%%$'\t'*} pauses every form of merge-feature: the --no-push allowance is not in the paragraph"
   fi
+
+  # Rule 6 (forgectl-landing-accepts-lane-proof): an AGENTS.md line that names the `gate-lane` landing names the probe
+  # `integration-batch.sh accepts-lane` before it, because an older forgectl on PATH accepts no such line.
+  while IFS=: read -r n text; do
+    [[ "${text%%gate-lane*}" == *'integration-batch.sh accepts-lane'* ]] ||
+      fail "$agents:$n lands on a gate-lane line without 'integration-batch.sh accepts-lane' first: ${text:0:120}"
+  done < <(grep -n 'gate-lane' "$agents" || true)
   return "$bad"
 }
 
@@ -150,6 +169,9 @@ selftest() {
   # git merge --no-ff in AGENTS.md.
   echo '- Land it: `git merge --no-ff feature/<id>` from the main checkout.' >>"$agents"
   expect_fail "git merge --no-ff in AGENTS" "$agents" "AGENTS.md:[0-9]+ lands"
+  # Defeat run: a code change landed with a plain git merge in the main checkout.
+  echo '- Land a code change with `git merge` in the main checkout.' >>"$agents"
+  expect_fail "plain git merge in AGENTS" "$agents" "AGENTS.md:[0-9]+ lands a change with git merge"
   # AGENTS.md without the land command.
   sed -i 's#scripts/integration-batch.sh land#scripts/integration-batch.sh finish#g' "$agents"
   expect_fail "no land in AGENTS" "$agents" "does not name 'scripts/integration-batch.sh land'"
@@ -175,6 +197,14 @@ selftest() {
   # The paused paragraph listing every form of merge-feature.
   sed -i '/^What is paused/ s/ `merge-feature --batch <name> --no-push` and `check-merge-ready --batch <name>` are allowed by the owner decision of 12 December 2026 below\.//' "$strategy"
   expect_fail "paused list without the --no-push allowance" "$strategy" "engineering-strategy.md:[0-9]+ pauses every form"
+  # Defeat run: the lane line of AGENTS.md without its probe. Then a probe named only after the landing.
+  local lane_line
+  lane_line=$(grep -n 'gate-lane' "$agents" | head -1 | cut -d: -f1)
+  [ -n "$lane_line" ] || { echo "check-landing-instructions selftest: FAIL: AGENTS.md has no gate-lane line" >&2; exit 1; }
+  sed -i "${lane_line}s#integration-batch.sh accepts-lane#integration-batch.sh probe#" "$agents"
+  expect_fail "gate-lane landing with no probe" "$agents" "AGENTS.md:$lane_line lands on a gate-lane line without"
+  echo '- Land on a `gate-lane` line. Then run `bash scripts/integration-batch.sh accepts-lane`.' >>"$agents"
+  expect_fail "gate-lane landing before the probe" "$agents" "AGENTS.md:$(wc -l <"$agents") lands on a gate-lane line without"
   echo "check-landing-instructions selftest: ok ($cases cases)"
 }
 

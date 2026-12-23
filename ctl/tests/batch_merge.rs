@@ -1148,3 +1148,428 @@ fn a_green_run_ci_batch_clears_the_batch_under_an_executor_trust_policy() {
         assert_eq!(b.status(id), "merged", "{id}");
     }
 }
+
+// ---- `forgectl-landing-accepts-lane-proof`: a `gate-lane` line clears a batch.
+
+/// Trunk's `.forgectl.yaml` for the lane cases. `code` comes first and also
+/// covers Markdown, so a first-match reading of the list never answers `docs`.
+const LANE_CONFIG: &str = "ci:\n  command: true\n  profiles:\n    \
+    - name: code\n      when_only: ['**']\n      command: true\n    \
+    - name: docs\n      when_only: ['**/*.md']\n      command: true\n";
+
+/// A lane picker that calls every change docs, so only the globs stand between
+/// a docs line and a code change.
+const PICKER_DOCS: &str = "echo lane=docs\n";
+
+/// A lane picker that reads the list it is handed: `held.md` is code, as a
+/// document shipped code embeds is.
+const PICKER_HELD: &str = r#"[ "$1" = --changed ] || exit 2
+lane=docs
+while read -r path; do
+  [ "$path" = held.md ] && lane=code
+done <"$2"
+echo "lane=$lane"
+[ "$lane" = docs ] || echo "held.md: embedded by src/lib.rs"
+"#;
+
+impl Batch {
+    /// A batch `n` of one member `a`. Trunk holds [`LANE_CONFIG`] and
+    /// `picker` as its `scripts/ci-scope.sh`. The member writes `files` in one
+    /// more commit. The tip is checked out at `<root>/tip`.
+    fn lane(name: &str, picker: Option<&str>, first: &str, files: &[(&str, &str)]) -> Batch {
+        let b = Batch::new(name, &[], false);
+        std::fs::write(b.repo.join(".forgectl.yaml"), LANE_CONFIG).unwrap();
+        if let Some(text) = picker {
+            std::fs::create_dir_all(b.repo.join("scripts")).unwrap();
+            std::fs::write(b.repo.join("scripts/ci-scope.sh"), text).unwrap();
+        }
+        git(&b.repo, &["add", "-A"]);
+        git(&b.repo, &["commit", "-q", "-m", "trunk config"]);
+        b.add_member("a", first);
+        if !files.is_empty() {
+            git(&b.repo, &["checkout", "-q", "feature/a"]);
+            for (file, text) in files {
+                let path = b.repo.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            git(&b.repo, &["add", "-A"]);
+            git(&b.repo, &["commit", "-q", "-m", "more work a"]);
+            git(&b.repo, &["checkout", "-q", "main"]);
+            b.ok(&["sync-branch", "a"]);
+        }
+        let o = b.compose("n", &["a"]);
+        assert!(o.status.success(), "{}", out(&o));
+        let tip = b.root.join("tip");
+        git(
+            &b.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                tip.to_str().unwrap(),
+                "integration/n",
+            ],
+        );
+        b
+    }
+
+    /// `batch-record n` on a file that holds only `line`.
+    fn record_line(&self, line: &str) -> Output {
+        let path = self.root.join("evidence-lane");
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        self.run(&["batch-record", "n", "--evidence", path.to_str().unwrap()])
+    }
+
+    fn lane_line(&self, verdict: &str, lane: &str) -> String {
+        format!(
+            "gate-lane {verdict} lane={lane} sha={} tree={} time=2026-12-23T00:00:00Z",
+            self.rev("integration/n"),
+            self.rev("integration/n^{tree}")
+        )
+    }
+
+    /// The line is refused with `why`, and nothing is written.
+    fn assert_line_refused(&self, line: &str, why: &[&str]) {
+        let o = self.record_line(line);
+        assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{line}: {}", out(&o));
+        for part in why {
+            assert!(out(&o).contains(part), "{line}: no {part}: {}", out(&o));
+        }
+        assert!(
+            self.show("n").get("evidence").is_none(),
+            "{line}: a refused line was stored"
+        );
+    }
+
+    fn assert_lane_stored(&self, lane: &str) {
+        let o = self.record_line(&self.lane_line("pass", lane));
+        assert!(o.status.success(), "{}", out(&o));
+        let shown = self.show("n");
+        assert_eq!(shown["verdict"], "green", "{shown}");
+        let evidence = &shown["evidence"];
+        assert_eq!(evidence["lane"], lane, "{shown}");
+        assert_eq!(evidence["packages"], serde_json::json!([]), "{shown}");
+        assert_eq!(evidence["sha"], self.rev("integration/n").as_str());
+        assert_eq!(evidence["tree"], self.rev("integration/n^{tree}").as_str());
+    }
+}
+
+#[test]
+fn a_code_lane_pass_lands_every_member_with_no_gate_packages_line() {
+    let b = three("lane-code");
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    let tip = b.rev("integration/n");
+    b.assert_lane_stored("code");
+    let shown = b.ok(&["show-batch", "n"]);
+    assert!(shown.contains("lane=code"), "{shown}");
+    let check = b.ok(&["check-merge-ready", "n", "--batch"]);
+    assert!(
+        check.contains("READY to merge") && check.contains("lane=code"),
+        "{check}"
+    );
+    let o = b.land("n");
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(b.rev("main"), tip);
+    for id in ["a", "b", "c"] {
+        assert_eq!(b.status(id), "merged", "{id}");
+    }
+}
+
+#[test]
+fn a_docs_lane_pass_lands_a_change_of_only_markdown() {
+    let b = Batch::lane("lane-docs", Some(PICKER_HELD), "a.md", &[("d/b.md", "b\n")]);
+    let tip = b.rev("integration/n");
+    b.assert_lane_stored("docs");
+    let o = b.land("n");
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(b.rev("main"), tip);
+    assert_eq!(b.status("a"), "merged");
+}
+
+#[test]
+fn a_docs_lane_pass_is_refused_for_a_change_with_a_rust_file() {
+    let b = Batch::lane(
+        "lane-mixed",
+        Some(PICKER_DOCS),
+        "a.md",
+        &[("src/x.rs", "\n")],
+    );
+    b.assert_line_refused(
+        &b.lane_line("pass", "docs"),
+        &["batch-lane-mismatch", "src/x.rs"],
+    );
+    b.assert_lane_stored("code");
+}
+
+/// A rename is a deletion of the old path: moving code to a Markdown name does
+/// not make the change a docs change.
+#[test]
+fn a_docs_lane_pass_is_refused_when_a_rust_file_is_renamed_to_markdown() {
+    let b = Batch::lane("lane-rename", Some(PICKER_DOCS), "a.md", &[]);
+    let text = "fn one() {}\nfn two() {}\nfn three() {}\n";
+    std::fs::write(b.repo.join("lib.rs"), text).unwrap();
+    git(&b.repo, &["add", "-A"]);
+    git(&b.repo, &["commit", "-q", "-m", "trunk code"]);
+    git(&b.repo, &["checkout", "-q", "feature/a"]);
+    git(&b.repo, &["merge", "-q", "--no-edit", "main"]);
+    git(&b.repo, &["mv", "lib.rs", "lib.md"]);
+    git(&b.repo, &["commit", "-q", "-m", "rename"]);
+    git(&b.repo, &["checkout", "-q", "main"]);
+    b.ok(&["sync-branch", "a"]);
+    assert!(b.compose("n", &["a"]).status.success());
+    git(
+        &b.root.join("tip"),
+        &["checkout", "-q", "--detach", "integration/n"],
+    );
+    b.assert_line_refused(
+        &b.lane_line("pass", "docs"),
+        &["batch-lane-mismatch", "lib.rs"],
+    );
+}
+
+#[test]
+fn a_docs_lane_pass_is_refused_when_trunks_picker_calls_the_markdown_code() {
+    let b = Batch::lane("lane-picker", Some(PICKER_HELD), "held.md", &[]);
+    b.assert_line_refused(
+        &b.lane_line("pass", "docs"),
+        &["batch-lane-mismatch", "held.md"],
+    );
+}
+
+/// The branch's own picker says docs: trunk's copy is the one that answers.
+#[test]
+fn a_branch_cannot_lighten_its_lane_with_its_own_picker() {
+    let b = Batch::lane(
+        "lane-own-picker",
+        Some(PICKER_HELD),
+        "held.md",
+        &[
+            ("scripts/ci-scope.sh", PICKER_DOCS),
+            (
+                ".forgectl.yaml",
+                &LANE_CONFIG.replace("['**/*.md']", "['**']"),
+            ),
+        ],
+    );
+    b.assert_line_refused(
+        &b.lane_line("pass", "docs"),
+        &["batch-lane-mismatch", "scripts/ci-scope.sh"],
+    );
+}
+
+#[test]
+fn a_branch_cannot_lighten_its_lane_with_its_own_docs_globs() {
+    let b = Batch::lane(
+        "lane-globs",
+        Some(PICKER_DOCS),
+        "src/x.rs",
+        &[(
+            ".forgectl.yaml",
+            &LANE_CONFIG.replace("['**/*.md']", "['**/*.rs', '.forgectl.yaml']"),
+        )],
+    );
+    b.assert_line_refused(
+        &b.lane_line("pass", "docs"),
+        &["batch-lane-mismatch", "src/x.rs"],
+    );
+}
+
+#[test]
+fn a_docs_lane_pass_is_refused_on_a_trunk_with_no_picker() {
+    let b = Batch::lane("lane-no-scope", None, "a.md", &[]);
+    b.assert_line_refused(&b.lane_line("pass", "docs"), &["batch-lane-no-scope"]);
+    b.assert_lane_stored("code");
+}
+
+/// A picker that fails, or answers nothing, is doubt: the change needs code.
+#[test]
+fn a_docs_lane_pass_is_refused_when_the_picker_fails_or_no_checkout_is_at_the_tip() {
+    let b = Batch::lane("lane-doubt", Some("echo lane=docs\nexit 1\n"), "a.md", &[]);
+    b.assert_line_refused(&b.lane_line("pass", "docs"), &["batch-lane-mismatch"]);
+    let b = Batch::lane("lane-no-checkout", Some(PICKER_DOCS), "a.md", &[]);
+    git(&b.root.join("tip"), &["checkout", "-q", "--detach", "main"]);
+    b.assert_line_refused(
+        &b.lane_line("pass", "docs"),
+        &["no checkout is at the batch tip"],
+    );
+}
+
+#[test]
+fn a_stale_or_malformed_lane_line_writes_nothing_and_a_fail_reads_red() {
+    let b = Batch::lane("lane-stale", Some(PICKER_DOCS), "a.md", &[]);
+    let trunk = b.rev("main");
+    let good = b.lane_line("pass", "code");
+    let (tip, tree) = (b.rev("integration/n"), b.rev("integration/n^{tree}"));
+    b.assert_line_refused(&good.replace(&tip, &trunk), &["sha mismatch"]);
+    b.assert_line_refused(
+        &good.replace(&tree, &b.rev("main^{tree}")),
+        &["tree mismatch"],
+    );
+    for (line, why) in [
+        (b.lane_line("pass", "other"), "batch-lane-unknown"),
+        (b.lane_line("fail", "other"), "batch-lane-unknown"),
+        (good.replace(" lane=code", ""), "batch-lane-unknown"),
+        (format!("{good} lane=docs"), "malformed"),
+        (format!("{good} packages=x"), "malformed"),
+        (
+            good.replace("gate-lane pass", "gate-lane void"),
+            "malformed",
+        ),
+        (good.replace("gate-lane pass ", "gate-lane "), "malformed"),
+    ] {
+        b.assert_line_refused(&line, &[why]);
+    }
+    let o = b.record_line(&b.lane_line("fail", "code"));
+    assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
+    assert!(out(&o).contains("reads fail"), "{}", out(&o));
+    let shown = b.show("n");
+    assert_eq!(shown["verdict"], "red", "{shown}");
+    assert_eq!(shown["evidence"]["lane"], "code", "{shown}");
+    let o = b.land("n");
+    assert_eq!(o.status.code(), Some(EXIT_REFUSED), "{}", out(&o));
+    assert!(out(&o).contains("batch-not-green"), "{}", out(&o));
+    b.assert_nothing_landed(&trunk, &["a"]);
+}
+
+/// The last gate line counts, whichever kind it is.
+#[test]
+fn a_gate_packages_line_after_a_lane_line_is_the_one_that_counts() {
+    let b = Batch::lane("lane-last", Some(PICKER_DOCS), "a.md", &[]);
+    let (tip, tree) = (b.rev("integration/n"), b.rev("integration/n^{tree}"));
+    let o = b.record_line(&format!(
+        "{}\ngate-packages void sha={tip} tree={tree} packages=x time=t",
+        b.lane_line("pass", "code")
+    ));
+    assert!(out(&o).contains("reads void"), "{}", out(&o));
+    let shown = b.show("n");
+    assert_eq!(shown["verdict"], "red", "{shown}");
+    assert!(shown["evidence"].get("lane").is_none(), "{shown}");
+    let o = b.record_line(&format!(
+        "gate-packages fail sha=old tree=old packages=x time=t\n{}",
+        b.lane_line("pass", "code")
+    ));
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(b.show("n")["verdict"], "green");
+}
+
+#[test]
+fn a_lane_line_is_refused_under_an_executor_trust_policy() {
+    let b = three("lane-trust");
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    b.trust_policy();
+    b.assert_line_refused(
+        &b.lane_line("pass", "code"),
+        &["this project has an executor trust policy, and a hand-run record carries no execution receipt"],
+    );
+}
+
+/// The monorepo's own lane picker and evidence writer, against this forgectl
+/// (`ci-docs-lane-without-cargo-and-docs-only-refusals`). Trunk holds the real
+/// `scripts/ci-scope.sh` and `scripts/ci-gates.sh`. The docs lane fails in this
+/// repository, which holds none of its checks, so the writer's line reads
+/// `fail`: it parses and reads red. The same line as a pass runs the picker.
+#[test]
+fn the_real_picker_and_the_real_writer_agree_with_batch_record() {
+    let monorepo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let picker = std::fs::read_to_string(monorepo.join("scripts/ci-scope.sh")).unwrap();
+    let b = Batch::lane(
+        "lane-real",
+        Some(&picker),
+        "a.md",
+        &[("held.md", "x\n"), ("d/b.md", "b\n")],
+    );
+    let tip = b.root.join("tip");
+    let evidence = b.root.join("evidence-real");
+    let o = Command::new("bash")
+        .arg(monorepo.join("scripts/ci-scope.sh"))
+        .current_dir(&tip)
+        .env_remove("CI_LANES")
+        .env("CI_TRUNK", b.rev("main"))
+        .output()
+        .unwrap();
+    assert!(out(&o).starts_with("lane=docs"), "{}", out(&o));
+
+    // The writer finds its repository from its own path, so it runs from a
+    // clone of the tip that holds it.
+    let writer = b.root.join("writer");
+    git(
+        &b.root,
+        &[
+            "clone",
+            "-q",
+            b.repo.to_str().unwrap(),
+            writer.to_str().unwrap(),
+        ],
+    );
+    git(&writer, &["checkout", "-q", &b.rev("integration/n")]);
+    let exclude = writer.join(".git/info/exclude");
+    std::fs::write(exclude, "scripts/ci-gates.sh\nscripts/blocking-stdio.sh\n").unwrap();
+    for file in ["scripts/ci-gates.sh", "scripts/blocking-stdio.sh"] {
+        std::fs::copy(monorepo.join(file), writer.join(file)).unwrap();
+    }
+    let o = Command::new("bash")
+        .args(["scripts/ci-gates.sh", "lane", "--evidence"])
+        .arg(&evidence)
+        .current_dir(&writer)
+        .env_remove("CI_LANES")
+        .env_remove("CI_DOCS_READER_TESTS")
+        .env("CI_TRUNK", b.rev("main"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    let line = std::fs::read_to_string(&evidence).unwrap();
+    let line = line.trim_end();
+    assert!(line.starts_with("gate-lane fail lane=docs sha="), "{line}");
+    let o = b.record_line(line);
+    assert!(out(&o).contains("reads fail"), "{}", out(&o));
+    let shown = b.show("n");
+    assert_eq!(shown["verdict"], "red", "{shown}");
+    assert_eq!(shown["evidence"]["lane"], "docs", "{shown}");
+    let o = b.record_line(&line.replace("gate-lane fail", "gate-lane pass"));
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(b.show("n")["verdict"], "green");
+}
+
+/// The real picker calls a document that trunk's shipped code embeds code.
+#[test]
+fn the_real_picker_refuses_a_docs_pass_on_an_embedded_document() {
+    let monorepo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let picker = std::fs::read_to_string(monorepo.join("scripts/ci-scope.sh")).unwrap();
+    let b = Batch::lane("lane-real-embed", Some(&picker), "a.md", &[]);
+    std::fs::create_dir_all(b.repo.join("src")).unwrap();
+    std::fs::write(
+        b.repo.join("src/lib.rs"),
+        "pub const A: &str = include_str!(\"../a.md\");\n",
+    )
+    .unwrap();
+    git(&b.repo, &["add", "-A"]);
+    git(&b.repo, &["commit", "-q", "-m", "trunk embeds a.md"]);
+    git(&b.repo, &["checkout", "-q", "feature/a"]);
+    git(&b.repo, &["merge", "-q", "--no-edit", "main"]);
+    git(&b.repo, &["checkout", "-q", "main"]);
+    b.ok(&["sync-branch", "a"]);
+    assert!(b.compose("n", &["a"]).status.success());
+    git(
+        &b.root.join("tip"),
+        &["checkout", "-q", "--detach", "integration/n"],
+    );
+    b.assert_line_refused(
+        &b.lane_line("pass", "docs"),
+        &["batch-lane-mismatch", "a.md"],
+    );
+}
+
+#[test]
+fn batch_record_help_names_the_lane_line() {
+    let o = support::forgectl()
+        .args(["batch-record", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success() && out(&o).contains("gate-lane"),
+        "{}",
+        out(&o)
+    );
+}
