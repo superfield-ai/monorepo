@@ -9,15 +9,17 @@
 //           `prove` and `prove_red` are the only functions that make one, so no caller's word can stand in for it.
 //           Only a `protected` install counts. An operator may name one key whose `protected-closed-account` install
 //           counts too (`LandingKeys::with_closed_account`). The hosted service has the same setting for itself.
+//           PROTOTYPE ONLY: an operator may also name one key whose `developer` install counts
+//           (`LandingKeys::with_prototype_only_unprotected`, forge prototype plan, owner decisions 12 and 14).
 // Status: implemented, compile only, untested. Off without `forgectl-hosted-plan --landing-workflow`. No protected flowd
-//         is installed on any host, so no attempt passes in practice.
+//         is installed on any host, so no attempt passes in practice without the prototype setting.
 use forge_flowd_protocol::forge_host::ResolvedWorkflow;
 use forge_flowd_protocol::{
     ExecutionReceipt, ExecutionState, InstallProfile, OperationId, OperationStatus, ServerInfo,
     TrustedExecutor,
 };
 
-use crate::executor_trust::{verify_from, TrustPolicy};
+use crate::executor_trust::{verify_naming, TrustPolicy};
 
 /// How long after its end an attempt may start a landing. The hosted service has the same window
 /// (`platform/src/ci_receipt.rs`).
@@ -62,6 +64,8 @@ pub fn parse_keys(text: &str) -> Result<Vec<TrustedExecutor>, String> {
 pub struct LandingKeys {
     executors: Vec<TrustedExecutor>,
     closed_account: Option<String>,
+    /// PROTOTYPE ONLY: the one key whose `developer` install counts. See [`LandingKeys::with_prototype_only_unprotected`].
+    prototype_unprotected: Option<String>,
 }
 
 impl LandingKeys {
@@ -70,6 +74,7 @@ impl LandingKeys {
         Ok(LandingKeys {
             executors: parse_keys(text)?,
             closed_account: None,
+            prototype_unprotected: None,
         })
     }
 
@@ -82,12 +87,31 @@ impl LandingKeys {
         Ok(self)
     }
 
+    // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14, and the owner's answer of 23 December 2026: "we
+    // don't need protected install nor dedicated ci host"). Decision 2 and PRD P5 stay the product's rule, so this is
+    // off unless an operator names the key, and no plan store's policy can ask for it.
+    /// Take a `developer` install's receipt from the one trusted key `key_id` as well: a flowd that is not protected.
+    /// Every other check of [`prove`] stays. A landing admitted this way is not a protected one.
+    pub fn with_prototype_only_unprotected(mut self, key_id: &str) -> Result<LandingKeys, String> {
+        if !self.executors.iter().any(|k| k.key_id == key_id) {
+            return Err(format!("the key {key_id} is not one of the receipt keys"));
+        }
+        self.prototype_unprotected = Some(key_id.to_string());
+        Ok(self)
+    }
+
+    /// The key whose `developer` install counts, when the prototype setting names one.
+    pub fn prototype_only_unprotected(&self) -> Option<&str> {
+        self.prototype_unprotected.as_deref()
+    }
+
     /// Whether an installation of this profile can sign what one of these keys may sign.
     fn takes(&self, profile: InstallProfile) -> bool {
         match profile {
             InstallProfile::Protected => true,
             InstallProfile::ProtectedClosedAccount => self.closed_account.is_some(),
-            InstallProfile::Developer => false,
+            // PROTOTYPE ONLY. The receipt's own key is checked in `verify_naming`.
+            InstallProfile::Developer => self.prototype_unprotected.is_some(),
         }
     }
 }
@@ -239,13 +263,14 @@ pub fn prove(
         ..TrustPolicy::default()
     };
     for step in &resolved.required_step_ids {
-        verify_from(
+        verify_naming(
             &policy,
             &receipt,
             pin.source_oid,
             step,
             fresh_at.unwrap_or(p.finished_at),
             keys.closed_account.as_deref(),
+            keys.prototype_unprotected.as_deref(),
         )?;
     }
     Ok(AttemptProof {

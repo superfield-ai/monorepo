@@ -90,6 +90,7 @@ impl FlowdCalls {
         workflow: &str,
         keys: &str,
         closed_account_key: Option<&str>,
+        prototype_unprotected_key: Option<&str>,
         credential: Option<&str>,
     ) -> Result<FlowdCalls, String> {
         if !GateFlowPin::digest_is_sha256(workflow) {
@@ -103,6 +104,12 @@ impl FlowdCalls {
             keys = keys
                 .with_closed_account(id)
                 .map_err(|why| format!("--landing-closed-account-key: {why}"))?;
+        }
+        // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): off unless the operator names the key.
+        if let Some(id) = prototype_unprotected_key {
+            keys = keys
+                .with_prototype_only_unprotected(id)
+                .map_err(|why| format!("--prototype-only-landing-unprotected-key: {why}"))?;
         }
         let credential = match credential {
             None => self.credential.clone(),

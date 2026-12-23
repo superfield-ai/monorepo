@@ -1331,6 +1331,25 @@ takes it by default:
 - This flowd's own gate takes a receipt of this profile or a stronger one, and
   no developer receipt.
 
+**A developer receipt, for the forge prototype only.** A `developer` receipt is
+advisory, and every verifier refuses it for a landing. The forge prototype has
+one exception, off by default, by owner decisions 12 and 14 of
+`docs/prototypes/forge-prototype-plan.md` and the owner's answer of
+23 December 2026 ("we don't need protected install nor dedicated ci host"):
+
+- `forgectl-hosted-plan --prototype-only-landing-unprotected-key <id>` names
+  one of the keys of `--landing-receipt-keys`. An attempt of a `developer`
+  install then admits a candidate when that key signed its receipt. Without the
+  flag the program refuses it with "is a developer install, not a protected
+  one", as before. The program logs at its start that the flag is set.
+- Platform has its own setting for the same receipt,
+  `prototype_only_accept_unprotected_flowd_receipt`, and a landing needs both.
+- Every other check stays in both: the attempt, the commit, the landing
+  workflow, the signature, the policy, the trunk and the age.
+- This flowd's own gate still takes no developer receipt.
+
+It is no product setting. It compiles and is untested.
+
 flowd also records its verdict as an event of each attempt:
 `{"protection": "protected-closed-account", "held": ..., "because": ...}`. It
 signs no reuse receipt under this profile.

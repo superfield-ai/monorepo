@@ -1,6 +1,6 @@
 //! `forgectl-hosted-plan`: one project's plan over loopback HTTP, for Platform (`ctl-hosted-plan-adapter`).
 //!
-//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>] [--landing-workflow <version> --landing-receipt-keys <id>:<hex>,... [--landing-closed-account-key <id>] [--flowd-runs-credential <file>]]]`
+//! Usage: `forgectl-hosted-plan --listen 127.0.0.1:<port> --project <id> --repo <checkout> [--db <store>] [--credential-file <file>] [--share-records] [--sharp <program>] [--remote <name>] [--flowd <https url> --flowd-installation <id> --flowd-trust <pem file> --flowd-credential <file> [--flowd-tls-domain <name>] [--landing-workflow <version> --landing-receipt-keys <id>:<hex>,... [--landing-closed-account-key <id>] [--prototype-only-landing-unprotected-key <id>] [--flowd-runs-credential <file>]]]`
 //!
 //! `--project` is the hosted service's id for the project. A call that names another one is refused. `--repo` is the
 //! code checkout: the program runs there, so forgectl's own configuration names the plan store unless `--db` does.
@@ -37,6 +37,15 @@
 //! then counts when that key signed it. Without it only a `protected` install counts. Platform has the same setting of its
 //! own, `PLATFORM_CI_CLOSED_ACCOUNT_KEY`, and a landing needs both.
 
+//!
+//! `--prototype-only-landing-unprotected-key` is for the forge prototype only and is no product setting (forge prototype
+//! plan, owner decisions 12 and 14, and the owner's answer of 23 December 2026: "we don't need protected install nor
+//! dedicated ci host"). It names one of the receipt keys, by its id. An attempt of a `developer` install, a flowd that is
+//! not protected, then counts when that key signed it. Every other check stays: the attempt, the commit, the workflow,
+//! the signature, the policy, the trunk and the age. Without the flag such an attempt is refused, as before. The program
+//! says at its start that the flag is set. Platform has its own setting for the same receipt,
+//! `prototype_only_accept_unprotected_flowd_receipt`, and a landing needs both.
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -57,6 +66,8 @@ fn run() -> Result<(), String> {
         (None, None, None, None, None);
     let (mut remote, mut share_records, mut shown) = (None, false, None);
     let (mut landing, mut keys, mut closed, mut runs) = (None, None, None, None);
+    // PROTOTYPE ONLY: see the module's text.
+    let mut prototype_unprotected: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--share-records" {
@@ -79,6 +90,7 @@ fn run() -> Result<(), String> {
             "--landing-workflow" => &mut landing,
             "--landing-receipt-keys" => &mut keys,
             "--landing-closed-account-key" => &mut closed,
+            "--prototype-only-landing-unprotected-key" => &mut prototype_unprotected,
             "--flowd-runs-credential" => &mut runs,
             other => return Err(format!("unknown argument {other}")),
         };
@@ -112,9 +124,24 @@ fn run() -> Result<(), String> {
             ),
         };
     let flowd = match (flowd, landing, keys) {
-        (flowd, None, None) if runs.is_none() && closed.is_none() => flowd,
+        (flowd, None, None)
+            if runs.is_none() && closed.is_none() && prototype_unprotected.is_none() =>
+        {
+            flowd
+        }
         (Some(flowd), Some(landing), Some(keys)) => {
-            Some(flowd.with_landing_runs(&landing, &keys, closed.as_deref(), runs.as_deref())?)
+            if let Some(id) = &prototype_unprotected {
+                eprintln!(
+                    "forgectl-hosted-plan: PROTOTYPE ONLY: an attempt of a flowd that is not protected admits a candidate when the key {id} signed its receipt"
+                );
+            }
+            Some(flowd.with_landing_runs(
+                &landing,
+                &keys,
+                closed.as_deref(),
+                prototype_unprotected.as_deref(),
+                runs.as_deref(),
+            )?)
         }
         _ => {
             return Err(
