@@ -48,6 +48,8 @@ pub struct Settings {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Start {
     pub role: String,
+    /// The UID, and the GID if any, the role runs as (`crate::init_host::cred_user`).
+    pub user: Option<(u32, Option<u32>)>,
     /// What follows the role on its command line, unchanged.
     pub args: Vec<String>,
     /// The text in the role's output that says it is ready.
@@ -160,9 +162,22 @@ fn parse(name: &str, text: &str) -> Result<Settings, String> {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let user = entry
+            .get("user")
+            .map(|v| {
+                user_of(v).ok_or_else(|| {
+                    format!("{name}: start: user of {role} must be a UID or UID:GID, and is {v}")
+                })
+            })
+            .transpose()?;
         let ready = entry.string("ready")?;
         entry.done()?;
-        s.start.push(Start { role, args, ready });
+        s.start.push(Start {
+            role,
+            user,
+            args,
+            ready,
+        });
     }
     top.done()?;
     Ok(s)
@@ -188,6 +203,23 @@ fn as_uid(what: &str, key: &str, v: &Value) -> Result<u32, String> {
     v.as_u64()
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| format!("{what}: {key} must be a UID, a whole number, and is {v}"))
+}
+
+/// A UID, or `UID:GID`, of digits alone: a number parses with a sign too.
+fn user_of(v: &Value) -> Option<(u32, Option<u32>)> {
+    let id = |text: &str| {
+        let digits = text.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| text.parse().ok()).flatten()
+    };
+    let text = match v {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    Some(match text.split_once(':') {
+        Some((uid, gid)) => (id(uid)?, Some(id(gid)?)),
+        None => (id(&text)?, None),
+    })
 }
 
 fn uid(f: &mut Fields, key: &'static str) -> Result<Option<u32>, String> {
@@ -230,8 +262,8 @@ users:
 seal: {socket: /r/seal.sock, uid: 5, key: ab, dir: /k}
 state: /st
 start:
-  - role: seal-service
-  - {role: core, args: [--responder, \"3\"], ready: up}
+  - {role: seal-service, user: 2:6}
+  - {role: core, user: 1, args: [--responder, \"3\"], ready: up}
 ";
         let want = Settings {
             socket: Some("/r/core.sock".into()),
@@ -251,10 +283,12 @@ start:
             start: vec![
                 Start {
                     role: "seal-service".into(),
+                    user: Some((2, Some(6))),
                     ..Start::default()
                 },
                 Start {
                     role: "core".into(),
+                    user: Some((1, None)),
                     args: vec!["--responder".into(), "3".into()],
                     ready: Some("up".into()),
                 },
@@ -305,8 +339,24 @@ start:
                 "F: start: args of core must be text",
             ),
             (
-                "start: [{role: core, user: 7}]",
-                "F: start: unknown field user",
+                "start: [{role: core, uid: 7}]",
+                "F: start: unknown field uid",
+            ),
+            (
+                "start: [{role: core, user: ccsd}]",
+                "F: start: user of core must be a UID or UID:GID",
+            ),
+            (
+                "start: [{role: core, user: \"7:\"}]",
+                "F: start: user of core must be a UID or UID:GID",
+            ),
+            (
+                "start: [{role: core, user: \"+7\"}]",
+                "F: start: user of core must be a UID or UID:GID",
+            ),
+            (
+                "start: [{role: core, user: 4294967296}]",
+                "F: start: user of core must be a UID or UID:GID",
             ),
             ("socket: [", "F: "),
             ("- socket", "F must be a mapping"),

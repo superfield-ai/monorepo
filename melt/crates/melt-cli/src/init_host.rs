@@ -46,6 +46,7 @@
 //! (`docs/design/deploy.md`, "Rotating the master key").
 
 pub mod cred_stage;
+mod cred_user;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

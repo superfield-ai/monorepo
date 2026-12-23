@@ -3,7 +3,7 @@
 //! `--cred-only` makes the missing directories and starts one detached keeper, `melt init-host cred-keep FILE`. The
 //! keeper starts each role in order as `melt cred --settings FILE ROLE ARGS`, waits for the text that says the role is
 //! ready, and starts a role that ends again. `--cred-status` and `--cred-stop` read the records both leave under
-//! `state`. Every role runs as the calling user.
+//! `state`. A role runs as the calling user, or as the user the settings give it ([`super::cred_user`]).
 //!
 //! The keeper and the roles get an empty environment, `/dev/null` as standard input and no argument that is not from
 //! the settings. A role outlives its keeper: a new keeper takes over each one that runs, which it knows by its command
@@ -12,7 +12,8 @@
 //! CCSD never implies a new store. The first start of core passes `--create-store` and records the id core prints.
 //! Each later one passes that id, so a store that is gone is core's refusal and never a new store.
 //!
-//! Canonical doc: "The CCSD roles `melt init-host` starts" in `melt/docs/design/deploy.md`.
+//! Canonical doc: "The CCSD roles `melt init-host` starts" and "The CCSD roles under their own users" in
+//! `melt/docs/design/deploy.md`.
 
 use std::fmt::Display;
 use std::fs;
@@ -24,6 +25,7 @@ use std::process::{Child, Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use super::cred_user::{uid_of, Account, Facts};
 use super::Failure;
 use crate::cred::settings::{self, Settings, Start};
 use crate::dev_ccsd::{
@@ -32,8 +34,8 @@ use crate::dev_ccsd::{
 };
 use crate::dev_run::own_binary;
 
-const CORE: &str = "core";
-const SEAL: &str = "seal-service";
+pub(super) const CORE: &str = "core";
+pub(super) const SEAL: &str = "seal-service";
 /// The keeper's word. It is Melt's own and not in the usage line.
 const KEEP: &str = "cred-keep";
 /// How each role that needs no `ready` in the settings starts the line that says it is ready.
@@ -203,8 +205,10 @@ impl Stage {
     /// Starts every role that does not run and waits for each. Refuses before anything is made or started.
     pub fn start(&self) -> Result<(), Failure> {
         self.check()?;
+        let facts = Facts::here();
+        let accounts = self.accounts(&facts)?;
         let failed = |message: String| Failure { code: 1, message };
-        self.make_dirs().map_err(failed)?;
+        self.make_dirs(&facts, &accounts).map_err(failed)?;
         let _lock = self.lock().map_err(failed)?;
         let roles = &self.settings.start;
         let before: Vec<Option<i32>> = roles.iter().map(|e| self.role_pid(&e.role)).collect();
@@ -237,10 +241,12 @@ impl Stage {
         let mut good = keeper.is_some();
         for role in self.settings.start.iter().map(|e| &e.role) {
             let record = self.record(role);
-            let running = self.role_pid(role);
+            let running = self.role_pid(role).and_then(|p| Some((p, uid_of(p)?)));
             let line = match (running, record.state.as_str()) {
-                (Some(pid), STARTING) => format!("running (pid {pid}), not ready yet"),
-                (Some(pid), _) => format!("running (pid {pid})"),
+                (Some((pid, uid)), STARTING) => {
+                    format!("running (pid {pid}, UID {uid}), not ready yet")
+                }
+                (Some((pid, uid)), _) => format!("running (pid {pid}, UID {uid})"),
                 (None, FAILED) => format!(
                     "failed: {} (log {})",
                     record.detail,
@@ -269,6 +275,19 @@ impl Stage {
             true => Some(self.lock().map_err(failed)?),
             false => None,
         };
+        let facts = Facts::here();
+        let refused: Vec<String> = self
+            .settings
+            .start
+            .iter()
+            .filter_map(|e| {
+                let pid = self.role_pid(&e.role)?;
+                facts.may_stop(&e.role, pid, uid_of(pid)?).err()
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(format!("nothing is stopped: {}", refused.join("\n")).into());
+        }
         self.stop_keeper().map_err(failed)?;
         let mut good = true;
         for role in self.settings.start.iter().rev().map(|e| &e.role) {
@@ -335,15 +354,73 @@ impl Stage {
         }
     }
 
-    /// Makes each directory a listed role needs and CCSD does not make itself.
-    fn make_dirs(&self) -> Result<(), String> {
+    /// The account of each listed role, in their order: `None` for one that asks for none and runs as the caller.
+    /// Refuses, by role, every one that cannot run as the user it asks for.
+    fn accounts(&self, facts: &Facts) -> Result<Vec<Option<Account>>, String> {
+        let name = self.file.display();
+        let refuse = |all: Vec<String>| format!("{name}: {}", all.join("\n"));
+        let (mut accounts, mut refused) = (Vec::new(), Vec::new());
+        for entry in &self.settings.start {
+            match facts.account(&self.settings, entry) {
+                Ok(account) => accounts.push(account),
+                Err(e) => refused.push(e),
+            }
+        }
+        if !refused.is_empty() {
+            return Err(refuse(refused));
+        }
+        for (entry, account) in self.settings.start.iter().zip(&accounts) {
+            let role = &entry.role;
+            let wanted = account.unwrap_or(facts.me);
+            if facts.is_other(*account) {
+                refused.extend(facts.settings_file(role, &self.file, wanted).err());
+                let seal_dir = self.settings.seal_dir.as_deref().map(Path::new);
+                let own = seal_dir.filter(|_| role == SEAL).map(|d| ("seal.dir", d));
+                for (key, dir) in self.dirs(role).into_iter().chain(own) {
+                    refused.extend(facts.directory(role, key, dir, wanted).err());
+                }
+            }
+            // A role that runs is left alone, and it must not be left under a user the settings no longer give.
+            let running = self.role_pid(role).and_then(|p| Some((p, uid_of(p)?)));
+            if let Some((pid, uid)) = running.filter(|(_, uid)| *uid != wanted.uid) {
+                refused.push(format!(
+                    "{role} runs as UID {uid} (pid {pid}), and the settings give it UID {}: run melt init-host --cred-stop first",
+                    wanted.uid
+                ));
+            }
+        }
+        if refused.is_empty() {
+            Ok(accounts)
+        } else {
+            Err(refuse(refused))
+        }
+    }
+
+    /// Each directory `role` needs and CCSD does not make itself, and what it is.
+    fn dirs(&self, role: &str) -> Vec<(&'static str, &Path)> {
         let s = &self.settings;
+        let paths = match role {
+            CORE => vec![
+                ("the directory of socket", &s.socket),
+                ("the directory above store", &s.store),
+            ],
+            SEAL => vec![("the directory of seal.socket", &s.seal_socket)],
+            _ => Vec::new(),
+        };
+        paths
+            .into_iter()
+            .filter_map(|(key, path)| Some((key, Path::new(path.as_deref()?).parent()?)))
+            .collect()
+    }
+
+    /// Makes `state` and the directories of each role that runs as the caller.
+    fn make_dirs(&self, facts: &Facts, accounts: &[Option<Account>]) -> Result<(), String> {
         make_dir(&self.state)?;
-        let core = [&s.socket, &s.store].map(|p| (CORE, p));
-        for (role, path) in core.into_iter().chain([(SEAL, &s.seal_socket)]) {
-            let dir = path.as_deref().and_then(|p| Path::new(p).parent());
-            if let Some(dir) = dir.filter(|_| self.lists(role)) {
-                make_dir(dir)?;
+        for (entry, account) in self.settings.start.iter().zip(accounts) {
+            if !facts.is_other(*account) {
+                for (_, dir) in self.dirs(&entry.role) {
+                    make_dir(dir)?;
+                }
             }
         }
         Ok(())
@@ -547,13 +624,17 @@ fn keep(file: &Path) -> Result<ExitCode, Failure> {
     // SAFETY: the handler only stores to an atomic. A role gets the default action back when it is executed.
     unsafe { libc::signal(libc::SIGTERM, handler as libc::sighandler_t) };
     let stage = Stage::read(file)?;
+    // Read again: the file may have changed since the command that started this keeper checked it.
+    let facts = Facts::here();
+    let accounts = stage.accounts(&facts)?;
     let me = std::process::id();
     write_private(&stage.at(KEEPER_PID), &format!("{me}\n"))?;
     let mut roles: Vec<Kept> = stage
         .settings
         .start
         .iter()
-        .map(|entry| Kept::new(&stage, entry))
+        .zip(accounts)
+        .map(|(entry, account)| Kept::new(&stage, entry, account, facts.is_other(account)))
         .collect();
     while !STOP.load(Ordering::SeqCst) {
         // A role starts only while each one before it is ready: core needs its seal service.
@@ -571,6 +652,10 @@ fn keep(file: &Path) -> Result<ExitCode, Failure> {
 struct Kept<'a> {
     stage: &'a Stage,
     entry: &'a Start,
+    /// The user the settings give the role. `None` runs it as the keeper's.
+    account: Option<Account>,
+    /// That user is not the keeper's.
+    other: bool,
     pid: Option<i32>,
     /// `None` for a role an earlier keeper started.
     child: Option<Child>,
@@ -587,10 +672,12 @@ struct Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
-    fn new(stage: &'a Stage, entry: &'a Start) -> Kept<'a> {
+    fn new(stage: &'a Stage, entry: &'a Start, account: Option<Account>, other: bool) -> Kept<'a> {
         let mut kept = Kept {
             stage,
             entry,
+            account,
+            other,
             pid: stage.role_pid(&entry.role),
             child: None,
             from: stage.record(&entry.role).from,
@@ -698,14 +785,23 @@ impl<'a> Kept<'a> {
                     .arg(&self.stage.file)
                     .arg(role)
                     .args(self.stage.args(self.entry)?);
+                if self.other {
+                    // From inside a directory a user reaches files the directories above it would keep from it.
+                    cmd.current_dir("/");
+                }
+                if let Some(Account { uid, gid }) = self.account {
+                    melt_runtime::as_account(&mut cmd, uid, gid);
+                }
                 daemon(cmd, &[], &log, None)
             })
             .and_then(|mut child| {
                 write_private(&self.stage.pid_file(role), &format!("{}\n", child.id()))
                     .inspect_err(|_| {
-                        // Nothing could find or end a role with no record.
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        // Nothing could find or end a role with no record. Without CAP_KILL a role of another
+                        // user stays, and a wait for it would not end.
+                        if child.kill().is_ok() {
+                            let _ = child.wait();
+                        }
                     })?;
                 Ok(child)
             });
