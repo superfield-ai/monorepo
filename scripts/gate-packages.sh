@@ -281,7 +281,11 @@ for t in "${flaky[@]}"; do
   if [ -n "$evidence" ]; then echo "flaky sha=$sha test=$t" >>"$evidence"; fi
 done
 if [ $failed -ne 0 ]; then
-  echo "== FAILED (see the 'test result: FAILED' and 'error: test failed' lines above)"
+  if [ "$runner" = nextest ]; then
+    echo "== FAILED (see the FAIL, TIMEOUT and SIG lines of the nextest summary and any 'test result: FAILED' above)"
+  else
+    echo "== FAILED (see the 'test result: FAILED' and 'error: test failed' lines above)"
+  fi
 fi
 if [ ${#not_run[@]} -gt 0 ]; then
   echo "== NOT RUN (a refused run is not a failed test: free the cause and run the whole job again)"
