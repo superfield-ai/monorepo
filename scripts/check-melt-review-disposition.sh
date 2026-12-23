@@ -11,6 +11,7 @@
 #   5. Conformance ledger contains 1,372 rules and exactly 852 pending entries.
 #   6. The disposition document accounts for all 852 pending conformance entries by domain.
 #   7. The PRD/contract capability mapping covers core Melt runtime contracts.
+#   8. No IMAP rule is framework, scaffold, lint or app: IMAP is downstream of melt.
 #
 # Run locally:   scripts/check-melt-review-disposition.sh
 # Selftest:      tests/melt-review-disposition-selftest.sh
@@ -133,6 +134,16 @@ if len(pending) == 852:
     ok(f"conformance ledger has exactly 852 pending rules")
 else:
     bad(f"conformance ledger has {len(pending)} pending rules; expected 852")
+
+# IMAP is downstream of melt (decisions.md, 2026-12-22): melt implements no IMAP rule.
+imap_rules = [r for r in rules if "id: IMAP-" in r]
+claimed = [r for r in imap_rules if re.search(r"status: (framework|scaffold|lint|app),", r)]
+for r in claimed:
+    bad(f"IMAP rule {re.search(r'id: (IMAP-[A-Z]-[0-9]+)', r).group(1)} claims melt implements it")
+if not imap_rules:
+    bad("conformance ledger has no IMAP rules")
+elif not claimed:
+    ok("no IMAP rule claims melt implements it")
 
 # Check that disposition text mentions 852 pending
 if "852 pending" in disp_text:

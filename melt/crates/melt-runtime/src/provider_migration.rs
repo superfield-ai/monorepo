@@ -69,14 +69,13 @@ pub struct ConsumerCutoverEvidence {
 }
 
 // Plan: melt-runtime-testhelpers-native
-// Intent: digest-pinned images and startup configurations for testpg/testmail/testrt on native without
-//         changing image users, weakening isolation or skipping database/mail behavior.
+// Intent: digest-pinned images and startup configurations for testpg/testrt on native without
+//         changing image users, weakening isolation or skipping database behavior.
 // Approach: a per-helper profile; an unsupported profile refuses by field and the old helper stays.
-// Status: record shape only; `testpg.rs`, `testmail.rs` and `testrt.rs` are unchanged.
+// Status: record shape only; `testpg.rs` and `testrt.rs` are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestHelper {
     Postgres,
-    Mail,
     Runtime,
 }
 #[derive(Debug, Clone)]

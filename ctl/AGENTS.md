@@ -311,8 +311,9 @@ cargo fmt --all -- --check
 - A branch that changes only `ctl/**` runs the `ctl` profile
   (`ci.profiles` in the root's `.forgectl.yaml`). The result records the
   profile, and `show-feature`/`check-merge-ready` say so. Put a forgectl test in
-  `tests/docs_tests.rs` when it reads `docs/`. For a docs-only change, follow
-  the root [AGENTS.md](../AGENTS.md).
+  `tests/docs_tests.rs` when it reads `docs/`, and give its module a row in the
+  root's `scripts/check-doc-facts.sh`. For a docs-only change, follow the root
+  [AGENTS.md](../AGENTS.md).
 - Tests must cover the behaviour, not just compile alongside it.
 - `cargo test --workspace` includes the **sandboxed end-to-end gate**
   (`workctl/tests/e2e_sandbox_run.rs`): `workctl run` through a real agent

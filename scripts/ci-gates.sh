@@ -2,7 +2,8 @@
 # The monorepo's gates in one command.
 #
 #   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, appliance removal gate, formatting, clippy, fastenv release build, fastenv manifest gate, fastenv host grant selftest, melt check (default)
-#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, the fastenv release build, the fastenv manifest gate, and the fastenv host grant selftest, plus the tests that read documents
+#   scripts/ci-gates.sh docs   the checks of fast that call no cargo (the docs lane)
+#   scripts/ci-gates.sh lane [--evidence FILE]  the lane scripts/ci-scope.sh picks for this change: docs, or fast for code. With --evidence, one gate-lane line
 #   scripts/ci-gates.sh ctl    fast, plus ctl's tests only (the ctl CI profile)
 #   scripts/ci-gates.sh platform  fast, plus Platform's tests, git round trip and smoke only (the platform CI profile)
 #   scripts/ci-gates.sh blueprint  fast without rustfmt, clippy, the fastenv release build, the fastenv manifest gate, and the fastenv host grant selftest (the blueprint CI profile)
@@ -96,24 +97,97 @@
 # anything else, which runs `ci`, still runs it.
 #
 # `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
-# runs it instead of `ci` when every path a branch changes is a document. It
-# runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
-# the fastenv release build, and the fastenv manifest gate,
-# because no Rust source changed. It also runs the tests whose
-# code embeds a document, and fails if that set of readers changes. Its report
-# counts the checks it ran plus the tests it executed.
+# runs it instead of `ci` when every path a branch changes is a document. It is
+# the docs lane too (`ci-docs-lane-without-cargo-and-docs-only-refusals`). It
+# runs every check of `fast` that calls no cargo, and it runs no cargo: a cargo
+# call fails the mode. These steps of `fast` are dropped: "dependency audit",
+# "package selection", "rustfmt", "clippy", "test build edges", "fastenv release
+# build", "fastenv manifest gate", "fastenv host grant selftest" and "melt
+# check". So are three checks inside kept steps: ci/check-wham-excluded.sh, the
+# selftest of ci/write-test-report.py and ci/tmpdir-discovery-selftest.sh. The statements
+# Rust tests read from documents are checked by scripts/check-doc-facts.sh,
+# which every mode runs. The report counts the checks. CI_DOCS_READER_TESTS=on
+# is the rollback switch: the docs mode then runs as it did before, with the
+# dependency audit, the package selection, melt check and the cargo tests that
+# read documents.
+#
+# `lane` asks scripts/ci-scope.sh for the lane and runs that mode. With
+# --evidence FILE it writes one line to stdout and appends it to FILE:
+#   gate-lane <pass|fail> lane=<docs|code> sha=<HEAD> tree=<tree id of HEAD> time=<UTC>
+# The tree must be clean then, because the line names a commit: uncommitted or
+# untracked files are refused (exit 2). A HEAD or a tracked file that changed
+# during the run, or a run a signal ended, writes no line (exit 3). Exit 0 is a
+# pass and 1 a fail. With no --evidence it runs on any tree and writes no line.
 set -euo pipefail
 # Only the docs mode names a row to ci/not-run-in-ci.sh, on the lines that use it. One inherited from the caller would
 # change what the run lists as not run.
 unset NOT_RUN_ALSO
 
+caller_dir=$PWD
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
+if [ "$mode" = lane ]; then
+  evidence=""
+  case "$#:${2:-}" in
+    1:) ;;
+    3:--evidence) evidence=$3 ;;
+    *) echo "usage: scripts/ci-gates.sh lane [--evidence FILE]" >&2; exit 2 ;;
+  esac
+  lane_clean() { local s; s=$(git status --porcelain "$@") && [ -z "$s" ]; }
+  if [ -n "$evidence" ]; then
+    case "$evidence" in /*) ;; *) evidence=$caller_dir/$evidence ;; esac
+    lane_clean --untracked-files=all || {
+      echo "ci-gates lane: refused: the tree has uncommitted or untracked files, so no sha names it: commit them first" >&2
+      exit 2
+    }
+    mkdir -p "$(dirname "$evidence")" || exit 2
+  fi
+  lane_sha=$(git rev-parse HEAD) || exit 2
+  lane_tree=$(git rev-parse 'HEAD^{tree}') || exit 2
+  scope=$(bash scripts/ci-scope.sh) || scope="lane=code"
+  printf '%s\n' "$scope"
+  lane=code
+  lane_mode=fast
+  if [ "${scope%%$'\n'*}" = lane=docs ]; then lane=docs lane_mode=docs; fi
+  lane_status=0
+  bash scripts/ci-gates.sh "$lane_mode" || lane_status=$?
+  [ -n "$evidence" ] || exit "$lane_status"
+  if [ "$lane_status" -gt 128 ]; then
+    echo "ci-gates lane: a signal ended the run (exit $lane_status), so its result is unknown and no line is written" >&2
+    exit 3
+  fi
+  if [ "$(git rev-parse HEAD)" != "$lane_sha" ] || ! lane_clean --untracked-files=no; then
+    echo "ci-gates lane: HEAD or the tree changed during the run (started at $lane_sha), so no line is written" >&2
+    exit 3
+  fi
+  verdict=pass
+  [ "$lane_status" -eq 0 ] || verdict=fail
+  line="gate-lane $verdict lane=$lane sha=$lane_sha tree=$lane_tree time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf '%s\n' "$line" >>"$evidence" || exit 2
+  printf '%s\n' "$line"
+  [ "$verdict" = pass ] || exit 1
+  exit 0
+fi
 case "$mode" in fast | docs | ctl | blueprint | platform | ci | full | wham | ccsd-evidence) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|docs|ctl|blueprint|platform|ci|full|wham|ccsd-evidence]" >&2
+  echo "usage: scripts/ci-gates.sh [fast|docs|lane|ctl|blueprint|platform|ci|full|wham|ccsd-evidence]" >&2
   exit 2
   ;;
 esac
+# The docs lane runs no cargo. A cargo first on PATH refuses and records each call, and the mode fails if there was one.
+no_cargo=0
+no_cargo_dir=""
+if [ "$mode" = docs ] && [ "${CI_DOCS_READER_TESTS:-off}" != on ]; then
+  no_cargo=1
+  no_cargo_dir=$(mktemp -d)
+  cat >"$no_cargo_dir/cargo" <<'NO_CARGO'
+#!/bin/sh
+echo "cargo $*" >>"$(dirname "$0")/calls"
+echo "the docs lane runs no cargo (scripts/ci-gates.sh): cargo $*" >&2
+exit 1
+NO_CARGO
+  chmod +x "$no_cargo_dir/cargo"
+  export PATH="$no_cargo_dir:$PATH"
+fi
 
 # Wham's packages, left out of every mode but `wham` (owner decision, 14 November 2026). ci/check-wham-excluded.sh
 # holds this list equal to the packages under wham/ and melt/examples/wham-demo, so it is one line, kept literal.
@@ -260,6 +334,7 @@ finish() {
   [ -n "$test_log" ] && rm -f "$test_log"
   [ -n "$records_tmp" ] && rm -rf "$records_tmp"
   [ -n "$reused_counts" ] && rm -f "$reused_counts"
+  [ -n "${no_cargo_dir:-}" ] && rm -rf "$no_cargo_dir"
   return $status
 }
 trap finish EXIT
@@ -352,11 +427,13 @@ if step "bun lockfile version" check; then
   check bash ci/check-bun-lockfile-version.sh
   check bash ci/check-studio-ts-excluded.sh --selftest
   check bash ci/check-studio-ts-excluded.sh
-  check bash ci/check-wham-excluded.sh --selftest
-  check bash ci/check-wham-excluded.sh
+  if [ "$no_cargo" = 0 ]; then
+    check bash ci/check-wham-excluded.sh --selftest
+    check bash ci/check-wham-excluded.sh
+  fi
 fi
 
-if step "dependency audit" check; then
+if [ "$no_cargo" = 0 ] && step "dependency audit" check; then
   # cargo audit on every audited lockfile, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
   # pins. It reads lockfiles only, so it runs in every mode. A missing or stale database, an expired
   # or unused entry in ci/cargo-audit-ignore.toml, any unreviewed advisory, a crate below its floor in
@@ -427,6 +504,16 @@ if step "document conformance" check; then
   check python3 scripts/check-sharp-readme-links.py
 fi
 
+if step "lanes and document facts" check; then
+  # The statements Rust tests read from documents, with no build, and the guard on the set of those readers. Then the
+  # lane picker, the docs lane, the evidence line and the refusals, each with its defeat runs
+  # (ci-docs-lane-without-cargo-and-docs-only-refusals). tests/doc-facts-selftest.sh runs this script on a fixture tree.
+  check bash scripts/check-doc-facts.sh
+  check bash tests/ci-scope-selftest.sh
+  check bash tests/doc-facts-selftest.sh
+  check bash ctl/plugins/forgectl/scripts/refuse-software-ci-on-docs.sh --selftest
+fi
+
 # evals/ is excluded from every gate mode (owner decision 14 November 2026). The Tier-2 eval gate
 # self-test, tests/eval-tier2-nightly-gate-selftest.sh, runs only when asked by name.
 
@@ -453,7 +540,7 @@ if step "run-time skip gate" check; then
   # that field and a report carrying both spellings parses as nothing, which
   # `ci.require_test_evidence` then refuses as `ci-report-missing`. A green run
   # refused for having no evidence is the failure this catches.
-  check python3 ci/write-test-report.py --selftest
+  if [ "$no_cargo" = 0 ]; then check python3 ci/write-test-report.py --selftest; fi
 fi
 
 step "test inventory diff"
@@ -474,10 +561,10 @@ if step "CI configuration" check; then
   check bash scripts/check-forgectl-config-known.sh --selftest
   check bash scripts/check-forgectl-config-known.sh
   # The lane's TMPDIR stays inside the checkout: git stops at it and cargo does not count it as a member.
-  check bash ci/tmpdir-discovery-selftest.sh
+  if [ "$no_cargo" = 0 ]; then check bash ci/tmpdir-discovery-selftest.sh; fi
 fi
 
-if step "package selection" check; then
+if [ "$no_cargo" = 0 ] && step "package selection" check; then
   # Which packages a run tests: the changed ones and what depends on them, by trunk's selector, with the record of what
   # was selected and skipped (`ci-merge-runs-select-by-package-graph`). Needs git, cargo and PyYAML; offline.
   check bash tests/ci-select-selftest.sh
@@ -583,14 +670,27 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
     edges_nodes=$(mktemp)
     git ls-files '*package.json' | grep -v node_modules >"$edges_nodes" || true
     python3 ci/affected-packages.py --metadata "$edges_meta" --nodes "$edges_nodes" --check-builds
-    rm -f "$edges_meta" "$edges_nodes"
+    # The default fastenv program builds from main.rs of crates/fastenv, in package fastenv-cli: the CI package list
+    # holds that package, and a change to main.rs selects it (fastenv-cli-own-package-no-clap-in-library).
+    # shellcheck source=../ci/select-packages.sh
+    . ci/select-packages.sh
+    ci_list=$(list_ci_packages)
+    grep -qx fastenv-cli <<<"$ci_list" || { echo "fastenv-cli is not in the CI package list" >&2; exit 1; }
+    echo crates/fastenv/src/main.rs >"$edges_nodes.changed"
+    main_rs=$(python3 ci/affected-packages.py --metadata "$edges_meta" --nodes "$edges_nodes" \
+      --changed "$edges_nodes.changed" --scope "$(paste -sd, <<<"$ci_list")" 2>/dev/null)
+    grep -qxE 'fastenv-cli|ALL' <<<"$main_rs" || {
+      echo "a change to crates/fastenv/src/main.rs does not select fastenv-cli" >&2
+      exit 1
+    }
+    rm -f "$edges_meta" "$edges_nodes" "$edges_nodes.changed"
   fi
 
   if step "fastenv release build" check; then
     # Every other step builds with debug assertions on, so code that compiles only with them (an unguarded use of the
     # debug-only `wire_server::Defeat`) would reach main unseen and break every release build
     # (`fastenv-release-build-compiles`).
-    cargo build --release --locked -p fastenv
+    cargo build --release --locked -p fastenv -p fastenv-cli
   fi
 
   if step "fastenv manifest gate" check; then
@@ -598,7 +698,7 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
     # report a false green. It reads one file and needs no database or network. It runs the default
     # build: `manifest` and its static gate (`manifest_lint`) stay out of the `redesign-pending` feature
     # (docs/engineering-strategy.md section 8, "Orphan code decisions").
-    cargo run -q -p fastenv --bin fastenv -- lint-manifest crates/fastenv/docs/examples/monorepo-ci.manifest.json
+    cargo run -q -p fastenv-cli --bin fastenv -- lint-manifest crates/fastenv/docs/examples/monorepo-ci.manifest.json
   fi
 
   if step "fastenv host grant selftest" check; then
@@ -633,7 +733,7 @@ if step "anomaly OTLP protos" check; then
   bash anomaly/scripts/otlp-proto.sh check
 fi
 
-if step "melt check" check; then
+if [ "$no_cargo" = 0 ] && step "melt check" check; then
   # Melt's own lint (melt/scripts/verify.sh runs it too). Every Melt dependency
   # has a line in melt/docs/deps.md, melt/docs/architecture.md names every crate,
   # browser and server crates stay apart, no dependency goes unused, and the
@@ -684,32 +784,17 @@ if [ "$mode" = "blueprint" ]; then
 fi
 [ -z "$blueprint_log" ] || rm -f "$blueprint_log"
 
-if [ "$mode" = "docs" ]; then
-  step "tests that read documents"
-  # Rust code anywhere in the tree that embeds a document with include_str!.
-  # A document-only branch can break its build or its tests, so the docs
-  # profile runs them. A new or removed reader fails here until this list and
-  # the tests below are updated with it. crates/fastenv is left out because
-  # the profile does not cover its docs folder. It uses grep, not git, so it
-  # runs in the CI image. Each reader has a test below that covers it: the
-  # melt-cli tests for new.rs, and the ccsd-core tests for the ccsd files.
-  # Platform's vendor guard embeds nothing. It reads platform/docs/billing.md
-  # at run time, so it stays below.
-  expected_readers="ccsd/crates/core/src/capture_source_monitor_tests.rs
-ccsd/crates/core/src/pg_rotation.rs
-ccsd/crates/core/tests/scram_verifier_activation.rs
-ccsd/crates/core/tests/session_keep_process.rs
-melt/crates/melt-cli/src/new.rs"
-  readers=$(grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules \
-    --exclude-dir=.git 'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . |
-    sed 's|^\./||' | grep -v '^crates/fastenv/' | sort)
-  if [ "$readers" != "$expected_readers" ]; then
-    printf 'the Rust files that embed a document changed. Expected:\n%s\nFound:\n%s\n' \
-      "$expected_readers" "$readers" >&2
-    echo "update the docs mode in scripts/ci-gates.sh to run their tests" >&2
+if [ "$no_cargo" = 1 ]; then
+  if [ -s "$no_cargo_dir/calls" ]; then
+    echo "the docs lane called cargo:" >&2
+    cat "$no_cargo_dir/calls" >&2
     exit 1
   fi
-  checks=$((checks + 1))
+  step "test report"
+  python3 ci/write-test-report.py --checks-only "$checks"
+elif [ "$mode" = "docs" ]; then
+  # CI_DOCS_READER_TESTS=on: the cargo tests that read documents, as the docs mode ran them before the docs lane.
+  step "tests that read documents"
   test_log=$(mktemp)
   # melt-cli embeds Melt's conformance ledger and its pull request template. A test an open flake audit skips
   # provisionally is left out by exact name (ci/flake-audits.py).

@@ -189,6 +189,19 @@ RUN CARGO_HOME=/opt/cargo-audit/home cargo install --locked --root /usr/local \
 
 # The image carries no embedding weights and sets no NEXUM_MODEL_DIR: nexum is outside every gate (owner decision, 14 November 2026).
 # scripts/fetch-embed-weights.sh and models/embedding.* stay for a hand run.
+
+# cargo-nextest runs `scripts/gate-packages.sh --runner nextest` (gate-packages-runs-nextest). It comes from its
+# pinned release tarball, checked against that release's sha256, because the CI job has no egress. Bump the version
+# and the checksum together. .config/nextest.toml names the oldest version it accepts.
+ARG NEXTEST_VERSION=0.9.143
+ARG NEXTEST_SHA256=66786b9abe23920d022a182d1416b1bbc8130dd4872a9553d76985a1708dcd1e
+RUN curl -fsSL -o /tmp/nextest.tar.gz \
+        "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+    && echo "${NEXTEST_SHA256}  /tmp/nextest.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/nextest.tar.gz -C /usr/local/bin cargo-nextest \
+    && rm /tmp/nextest.tar.gz \
+    && cargo nextest --version | grep -q " ${NEXTEST_VERSION} "
+
 # The entrypoint refuses to run the CI command as uid 0.
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint

@@ -404,8 +404,11 @@ fn ddl_upgrade_is_idempotent() {
         "old:d1",
     ))
     .unwrap();
-    apply(&mut env.admin()).expect("apply on an existing task_queue");
-    apply(&mut env.admin()).expect("applying twice is a no-op");
+    // `apply` only creates. An existing database gains the column from the schema migration.
+    let schema = melt_data::converge::Schema::new(1, melt_queue::QUEUE_DDL.iter().copied());
+    melt_data::converge::apply(&mut env.admin(), &schema).expect("migrate an existing task_queue");
+    let again = melt_data::converge::apply(&mut env.admin(), &schema).expect("migrate again");
+    assert_eq!(again.statements, Vec::<String>::new());
     assert_eq!(
         env.count(
             "select count(*)::text from information_schema.columns where table_name = 'task_queue' and column_name = 'created_by'",

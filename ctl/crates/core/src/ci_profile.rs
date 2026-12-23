@@ -232,6 +232,32 @@ pub fn no_code_profile<'a>(
     }
 }
 
+/// Whether every path of `changed` matches the globs of the profile named
+/// [`NO_CODE_PROFILE`] (`forgectl-landing-accepts-lane-proof`). It looks the
+/// profile up by name, never by first match: an earlier profile that covers
+/// the same documents does not make them code here. `Err` is the paths that do
+/// not match: all of them when no such profile exists, and none for an empty
+/// `changed`, which is no docs change either.
+pub fn docs_profile_covers(profiles: &[CiProfile], changed: &[String]) -> Result<(), Vec<String>> {
+    let globs = profiles
+        .iter()
+        .find(|p| p.name == NO_CODE_PROFILE && !p.is_triggered())
+        .map_or(&[][..], |p| &p.when_only);
+    let outside: Vec<String> = changed
+        .iter()
+        .filter(|path| {
+            !globs
+                .iter()
+                .any(|glob| crate::ownership::glob_covers(glob, path))
+        })
+        .cloned()
+        .collect();
+    if changed.is_empty() || !outside.is_empty() {
+        return Err(outside);
+    }
+    Ok(())
+}
+
 /// The line `show-feature` and `merge-feature` print for a carried green
 /// (`ci-green-survives-docs-only-trunk-merge`): which run covers the code and
 /// which covers the merged head. `None` when one run covers both.
@@ -277,6 +303,28 @@ mod tests {
         assert_eq!(
             select_ci_profile(&profiles, &changed).map(|p| p.name.as_str()),
             Some("docs")
+        );
+    }
+
+    #[test]
+    fn the_docs_profile_is_found_by_name_and_names_the_paths_outside_it() {
+        let first = CiProfile {
+            name: "ctl".into(),
+            when_only: vec!["**".into()],
+            ..docs()
+        };
+        let profiles = vec![first.clone(), docs()];
+        let docs_only = strings(&["docs/a.md", "docs/b/c.md"]);
+        assert_eq!(docs_profile_covers(&profiles, &docs_only), Ok(()));
+        let mixed = strings(&["docs/a.md", "src/lib.rs"]);
+        assert_eq!(
+            docs_profile_covers(&profiles, &mixed),
+            Err(strings(&["src/lib.rs"]))
+        );
+        assert_eq!(docs_profile_covers(&profiles, &[]), Err(vec![]));
+        assert_eq!(
+            docs_profile_covers(&[first], &docs_only),
+            Err(docs_only.clone())
         );
     }
 
