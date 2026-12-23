@@ -372,6 +372,19 @@ impl AttemptEngine {
     /// Refuse a session the operator's `workflow_registration` entry for `project_id` does not name.
     fn check_registrar(&self, project_id: &str, session: &str) -> Result<(), ProtocolError> {
         self.project(project_id)?;
+        // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects (`crate::hosted_projects`).
+        // Intent: a hosted project has no `workflow_registration` entry. Its registrars are the sessions bound to it.
+        // Approach: the hosted rule decides alone for a hosted project, so no static list can widen it.
+        // Status: implemented, compile only, untested.
+        if self.is_hosted_project(project_id) {
+            if self.hosted_session_allowed(project_id, session) {
+                return Ok(());
+            }
+            return Err(ProtocolError::PolicyDenied(format!(
+                "session {session} may not register a workflow for project {project_id}: it is not a session that \
+                 a parent named in `hosted_projects.parent_sessions` bound to this project"
+            )));
+        }
         let grant = self.registration_grant(project_id)?;
         if grant.sessions.iter().any(|s| s == session) {
             return Ok(());
@@ -446,7 +459,11 @@ impl AttemptEngine {
         project_id: &str,
         version: &str,
     ) -> Result<RegisteredFlow, ProtocolError> {
-        self.registration_grant(project_id)?;
+        // Hosted projects (`crate::hosted_projects`, owner decision 21): the rule stands in for the entry. Removing
+        // the rule or the admission stops the runs, as removing the entry does. Compile only, untested.
+        if !self.is_hosted_project(project_id) {
+            self.registration_grant(project_id)?;
+        }
         let held = self.versions.load(project_id, version)?.ok_or_else(|| {
             ProtocolError::PolicyDenied(format!(
                 "project {project_id} has no registered workflow version {version}"

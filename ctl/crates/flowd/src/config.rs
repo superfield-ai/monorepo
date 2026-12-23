@@ -521,6 +521,13 @@ pub struct PolicyConfig {
     /// them ([`crate::attempt_readers`]). Absent, only the owner reads one.
     #[serde(default)]
     pub attempt_readers: Vec<crate::attempt_readers::AttemptReaders>,
+    // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects.
+    // Intent: one operator rule connects every project a trusted host starts, with no step per project.
+    // Approach: an optional section. Absent, flowd knows the projects of `projects:` only, as before.
+    // Status: implemented, compile only, untested.
+    /// The rule for projects admitted while flowd runs ([`crate::hosted_projects`]). Absent, there are none.
+    #[serde(default)]
+    pub hosted_projects: Option<crate::hosted_projects::HostedProjectsRule>,
 }
 
 /// One `projects:` entry in policy.yaml — deserialized shape of
@@ -781,6 +788,10 @@ pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::attempt_readers::validate(&config.attempt_readers, &config.projects)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    // Hosted projects (owner decision 21, `crate::hosted_projects`). Compile only, untested.
+    if let Some(rule) = &config.hosted_projects {
+        crate::hosted_projects::validate(rule).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     Ok(config)
 }
 

@@ -424,7 +424,15 @@ fn main() -> ExitCode {
         let consumers_by_profile = forge_flowd::config::load_policy_config(&policy_path)
             .ok()
             .map(|policy| {
-                policy.projects.into_iter().fold(
+                // Hosted projects (owner decision 21, `forge_flowd::hosted_projects`): the template is a consumer
+                // of its profile too, on behalf of every project admitted later. Compile only, untested.
+                let hosted = policy.hosted_projects.as_ref().map(|rule| {
+                    (
+                        rule.template.execution_profile().to_string(),
+                        "hosted_projects.template".to_string(),
+                    )
+                });
+                let mut by_profile = policy.projects.into_iter().fold(
                     std::collections::HashMap::<String, Vec<String>>::new(),
                     |mut by_profile, project| {
                         by_profile
@@ -433,7 +441,11 @@ fn main() -> ExitCode {
                             .push(project.project_id);
                         by_profile
                     },
-                )
+                );
+                if let Some((profile, consumer)) = hosted {
+                    by_profile.entry(profile).or_default().push(consumer);
+                }
+                by_profile
             })
             .unwrap_or_default();
         for name in execution_profiles.names() {
@@ -1127,6 +1139,13 @@ fn main() -> ExitCode {
         let policy_cfg = forge_flowd::config::load_policy_config(&policy_path).unwrap_or_default();
         let projects = forge_flowd::execution::validate_registered_projects(&policy_cfg.projects)
             .unwrap_or_default();
+        // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects.
+        // Intent: an operator sees at startup that projects may be admitted later, and from where.
+        // Approach: one line. The engine takes the rule itself in `with_policy` below.
+        // Status: implemented, compile only, untested.
+        if let Some(rule) = &policy_cfg.hosted_projects {
+            eprintln!("{}", rule.startup_line());
+        }
         let engine_durable = durable.clone().unwrap_or_else(|| {
             std::sync::Arc::new(
                 forge_flowd_proto_grpc::DurableStore::new_in_memory(

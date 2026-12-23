@@ -52,8 +52,14 @@ pub fn validate(
 
 impl AttemptEngine {
     pub(crate) fn reads_attempts_of(&self, project_id: &str, session_id: &str) -> bool {
-        self.attempt_readers
-            .iter()
-            .any(|r| r.project_id == project_id && r.sessions.iter().any(|s| s == session_id))
+        // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects (`crate::hosted_projects`).
+        // Intent: a hosted project has no entry here. Its readers are the sessions flowd bound to it.
+        // Approach: ask the hosted rule first. It answers no for every project of `projects:`.
+        // Status: implemented, compile only, untested.
+        self.hosted_session_allowed(project_id, session_id)
+            || self
+                .attempt_readers
+                .iter()
+                .any(|r| r.project_id == project_id && r.sessions.iter().any(|s| s == session_id))
     }
 }

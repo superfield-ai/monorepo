@@ -249,6 +249,8 @@ pub struct AttemptEngine {
     pub(crate) reuse_grants: Vec<crate::check_reuse::ReuseGrant>,
     /// The operator's `attempt_readers` entries (`crate::attempt_readers`).
     pub(crate) attempt_readers: Vec<crate::attempt_readers::AttemptReaders>,
+    /// The operator's `hosted_projects` rule (`crate::hosted_projects`). `None` without one: nothing is admitted late.
+    pub(crate) hosted: Option<crate::hosted_projects::HostedProjects>,
     /// Set only by the closed-account profile (`crate::closed_account`).
     pub(crate) protection: Option<Arc<crate::closed_account::ProtectionGuard>>,
     /// The projects whose `mode: enforce` was admitted at load (`crate::reuse_enforce`). Empty today.
@@ -306,6 +308,7 @@ impl AttemptEngine {
             workflow_secret_grants: Vec::new(),
             reuse_grants: Vec::new(),
             attempt_readers: Vec::new(),
+            hosted: None,
             protection: None,
             reuse_enforced: Vec::new(),
             build_stamp: forge_core::GIT_COMMIT.to_string(),
@@ -422,6 +425,14 @@ impl AttemptEngine {
         self.workflow_secret_grants = policy.workflow_secrets.clone();
         self.reuse_grants = policy.check_reuse.clone();
         self.attempt_readers = policy.attempt_readers.clone();
+        // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects (`crate::hosted_projects`).
+        // Intent: the engine admits a project that a trusted host started after flowd did.
+        // Approach: the rule travels with the rest of the policy. Absent, `hosted` stays `None`.
+        // Status: implemented, compile only, untested.
+        self.hosted = policy
+            .hosted_projects
+            .clone()
+            .map(crate::hosted_projects::HostedProjects::new);
         self
     }
 
@@ -491,9 +502,28 @@ impl AttemptEngine {
     }
 
     pub(crate) fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
-        self.projects.get(project_id).ok_or_else(|| {
-            ProtocolError::PolicyDenied(format!("project not registered: {}", project_id))
-        })
+        if let Some(project) = self.projects.get(project_id) {
+            return Ok(project);
+        }
+        // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects (`crate::hosted_projects`).
+        // Intent: a project of `projects:` always wins. Only a miss asks the hosted rule.
+        // Approach: the rule answers `None` for an id that cannot be a hosted project's, and the refusal is the old one.
+        // Status: implemented, compile only, untested.
+        match self.hosted.as_ref().and_then(|h| h.admit(project_id)) {
+            Some(Ok(project)) => Ok(project),
+            Some(Err(why)) => Err(ProtocolError::PolicyDenied(format!(
+                "project not registered: {project_id}: {why}"
+            ))),
+            None => Err(ProtocolError::PolicyDenied(format!(
+                "project not registered: {}",
+                project_id
+            ))),
+        }
+    }
+
+    /// Whether `projects:` of policy.yaml registers `project_id` (`crate::hosted_projects` asks).
+    pub(crate) fn is_static_project(&self, project_id: &str) -> bool {
+        self.projects.contains_key(project_id)
     }
 
     pub(crate) fn attempt_lock(&self, execution_id: OperationId) -> Arc<Mutex<()>> {

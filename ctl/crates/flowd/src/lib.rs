@@ -48,6 +48,7 @@ mod gate_trunk_tests;
 mod gate_trust_tests;
 pub mod git_apart;
 pub mod grants_inventory;
+pub mod hosted_projects;
 pub mod ledger;
 pub mod merge;
 pub mod network;
