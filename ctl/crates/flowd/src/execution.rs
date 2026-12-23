@@ -1665,6 +1665,13 @@ impl ExecutionBackend for AttemptEngine {
             let driven = self.drive_gate_step(&flow, intent.execution_id, &mut port);
             (driven, port.take_result())
         };
+        // The step may have run for longer than the lease. flowd held the
+        // attempt for all of that time (the attempt lock, and the reaper leaves
+        // a running step alone), so the time after the step is read from the
+        // clock again. With the time of the submission, a step longer than
+        // `lease_seconds` left a lease that was already over, and the reaper
+        // abandoned an attempt whose step had just passed.
+        let now = (self.clock)();
 
         // The driver could not record the step, or the port could not report
         // it: the step may or may not have run. Reconcile; never guess.
@@ -1737,7 +1744,10 @@ impl ExecutionBackend for AttemptEngine {
         };
         record.steps[next_index].status = step_status;
         self.shadow_end(intent.execution_id, &step.step_id, passed);
-        // Each completed step extends the lease.
+        // Each completed step extends the lease, counted from the step's end.
+        // The caller has `lease_seconds` from now to submit the next step. A
+        // caller that is gone submits nothing, and the reaper abandons the
+        // attempt then.
         record.lease_until = Some(now.saturating_add(record.manifest.defaults.lease_seconds));
 
         match (&ended, passed) {
