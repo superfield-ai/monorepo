@@ -56,6 +56,13 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
 
 ## ctl
 
+- [ ] **CI for every project that Platform starts, by a rule** (owner decision 21, no feature yet)
+  - Written: flowd's `hosted_projects` rule, `forgectl-hosted-plan --flowd-parent-credential` and `--landing-workflow-file`, `flowd_platform_executor --per-project-sessions`, Platform's `project_plans.flowd` and `queue.set_landing_workflow`. Compile only, untested. Ran once on the demo.
+  - Left: every test. No test shows that one project's session is refused another project.
+  - Left: a command that frees the slot of an `unknown` attempt. One demo project is stuck without it.
+  - Left: the adapter's repeat of a refused begin reports `execution not found`.
+  - Left: a child session that replaces another cannot continue or cancel the first one's attempt.
+  - Left: the v1 gate knows no admitted project, so a landing's gate takes the trunk's name from the request.
 - [x] **Workflow registration over HTTP,** so that Platform can call it (`flowd-workflow-registration-by-call`)
 - [x] **Sharp in the failed-batch split,** which still merges with plain Git (`ctl-failed-batch-split-wired`)
   - With `--sharp`. A split with another composer than the candidate's is refused. Sharp's gate needs the sandbox launcher that `SHARP_CHECK_SANDBOX` names, and it refuses without one.

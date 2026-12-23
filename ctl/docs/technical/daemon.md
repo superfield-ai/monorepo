@@ -725,6 +725,42 @@ the action `operation.read`, and it does not need `run.submit`. Without an entry
 `forgectl-hosted-plan` reads the attempt it admits on without the session that
 runs the attempts. Implemented, compile only, untested.
 
+**`hosted_projects`** admits a project that no `projects` entry names
+(`crates/flowd/src/hosted_projects.rs`). It is for a host program that makes
+projects by itself, such as Platform (forge prototype plan, owner decision 21).
+Absent, flowd knows only the projects the file names.
+
+```yaml
+hosted_projects:
+  admissions_dir: /srv/platform/flowd-admissions
+  repositories_root: /srv/platform/repos
+  parent_sessions: [forge-hosted-plan, forge-hosted-executor]
+  template:
+    protected_destination: refs/heads/main
+    image: <image>
+    policy_version: "ci-policy/1"
+    execution_profile: <profile>
+```
+
+- The host program writes `<admissions_dir>/<project id>.json` with `project_id`
+  and `repository`, a path under `repositories_root`. The project id is a UUID.
+  flowd reads the file on the project's first use and keeps the answer until it
+  restarts. A path that leaves the root is refused.
+- `template` is a `projects` entry without `project_id` and `repository`. Every
+  admitted project gets it. `application` in a template is refused at load.
+- A session registers workflows for such a project and reads its attempts only
+  when three things hold: its parent is in `parent_sessions`, flowd bound it to
+  that project at `CreateChildSession`, and it is not revoked. The parent
+  sessions are enrolled by the operator with `may_delegate` and no project.
+- `forgectl-hosted-plan --flowd-parent-credential <file>` and
+  `flowd_platform_executor --per-project-sessions` make such a child per project
+  and never show flowd the parent's token for a project call.
+- The v1 gate reads `projects` only, so an admitted project has no v1 gate.
+- A child that replaces another cannot continue or cancel the first one's
+  attempt. The attempt holds the project's slot until its lease ends.
+
+Implemented, compile only, untested. It ran once on the development host's demo.
+
 ## 6. Run step: the exact sequence
 
 Today `ci_exec` (`crates/ci/src/exec.rs`) orders its guards: kind support →
