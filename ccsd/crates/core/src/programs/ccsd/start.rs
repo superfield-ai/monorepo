@@ -272,15 +272,15 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
 
 /// The broker, proxy and monitor programs next to this executable.
 fn default_broker_bin() -> Result<ChildCommand, String> {
-    sibling_bin("ccsd-pg-broker", "--pg-broker-bin").map(ChildCommand::from)
+    sibling_bin(PG_BROKER_PROGRAM, "--pg-broker-bin").map(ChildCommand::from)
 }
 
 fn default_proxy_bin() -> Result<ChildCommand, String> {
-    sibling_bin("ccsd-proxy", "--proxy-bin").map(ChildCommand::from)
+    sibling_bin(PROXY_PROGRAM, "--proxy-bin").map(ChildCommand::from)
 }
 
 fn default_monitor_bin() -> Result<ChildCommand, String> {
-    sibling_bin("ccsd-monitor", "--monitor-bin").map(ChildCommand::from)
+    sibling_bin(MONITOR_PROGRAM, "--monitor-bin").map(ChildCommand::from)
 }
 
 /// Serves until a signal or a fatal accept error. A transient accept error, such

@@ -758,6 +758,19 @@ const CHILD_FLAGS: [(&str, &str); 4] = [
 
 /// A store start that configures one child of every role, plus `extra`.
 fn with_children(extra: &[&str]) -> Result<Args, String> {
+    with_roles(&CHILD_ROLES, extra)
+}
+
+/// The flag that configures a child of each role, in the order of `CHILD_FLAGS`.
+pub(crate) const CHILD_ROLES: [&str; 4] = [
+    "--pg-workload",
+    "--proxy-workload",
+    "--monitor",
+    "--audit-shipper",
+];
+
+/// A store start that configures one child of each of `roles`, plus `extra`.
+fn with_roles(roles: &[&str], extra: &[&str]) -> Result<Args, String> {
     let d = tempfile::tempdir().unwrap();
     let pg = workload_json(d.path(), "pg.json", app(1000));
     let proxy = workload_json(
@@ -790,15 +803,12 @@ fn with_children(extra: &[&str]) -> Result<Args, String> {
         "--create-store",
         "--pg-broker",
         "1000=pg-app",
-        "--pg-workload",
-        &pg,
-        "--proxy-workload",
-        &proxy,
-        "--monitor",
-        &monitor,
-        "--audit-shipper",
-        &shipper,
     ];
+    for (role, file) in CHILD_ROLES.iter().zip([&pg, &proxy, &monitor, &shipper]) {
+        if roles.contains(role) {
+            a.extend([*role, file]);
+        }
+    }
     a.extend_from_slice(extra);
     with(&a)
 }
@@ -906,4 +916,57 @@ fn the_usage_names_every_leading_argument_flag() {
             "{arg}"
         );
     }
+}
+
+// ---- the programs the hardened start checks ---------------------------------
+// (feature `ccsd-hardened-install-check-covers-the-melt-program`)
+
+/// The programs a hardened start with these roles and flags puts in the check.
+pub(crate) fn programs_checked(roles: &[&str], extra: &[&str]) -> Vec<PathBuf> {
+    child_programs(&with_roles(roles, extra).unwrap().store.unwrap())
+}
+
+#[test]
+fn the_check_gets_the_program_of_every_configured_child_role_and_no_other() {
+    let me = std::env::current_exe().unwrap();
+    let siblings = [
+        "ccsd-pg-broker",
+        "ccsd-proxy",
+        "ccsd-monitor",
+        "ccsd-audit-shipper",
+    ];
+    assert!(programs_checked(&[], &[]).is_empty());
+    for ((role, (bin, _)), sibling) in CHILD_ROLES.iter().zip(CHILD_FLAGS).zip(siblings) {
+        assert_eq!(
+            programs_checked(&[*role], &[]),
+            [me.with_file_name(sibling)],
+            "{role} with no {bin}"
+        );
+        assert_eq!(
+            programs_checked(&[*role], &[bin, "/opt/child"]),
+            [PathBuf::from("/opt/child")],
+            "{role} with {bin}"
+        );
+    }
+    // All four, each with its own program, are all there.
+    assert_eq!(
+        programs_checked(&CHILD_ROLES, &[]),
+        siblings.map(|s| me.with_file_name(s))
+    );
+    // A program named for a role that is not configured is not run, so it is
+    // not checked. Only the Postgres broker's flag is accepted that way.
+    assert!(programs_checked(&[], &["--pg-broker-bin", "/opt/child"]).is_empty());
+}
+
+#[test]
+fn four_program_flags_that_name_the_running_program_add_that_one_path() {
+    let me = std::env::current_exe().unwrap();
+    let mut a = Vec::new();
+    for (bin, arg) in CHILD_FLAGS {
+        a.extend([bin, me.to_str().unwrap(), arg, "cred"]);
+    }
+    assert_eq!(
+        programs_checked(&CHILD_ROLES, &a),
+        std::slice::from_ref(&me)
+    );
 }
