@@ -9,6 +9,10 @@ Evidence tiers:
 
 To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add the section `## melt/vX.Y.Z` here, naming that commit by its full sha, and move `DEFAULT_MELT_TAG` to it in the same change. Once that change is on the trunk, push the tag `melt/vX.Y.Z` on the named commit.
 
+## Unreleased
+
+- Breaking: `melt-inference` no longer reads PDF files. `extract_pdf_text`, `PdfError`, `PdfLimits` and the `pdf` module are removed, and `lopdf` leaves the lockfile (`melt-inference-delete-pdf-text`). `check_quotes` takes plain text: a consumer that grounds quotes against a PDF extracts the text itself. Base64 PDF document blocks sent to a model are unchanged.
+
 ## melt/v0.5.0
 
 - Commit: `f5fb2e6ca534885601dcd0e6af965ebf203e18d3` (chore(melt): melt crates move to 0.5.0), on the trunk. The melt crate version there is 0.5.0.
