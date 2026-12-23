@@ -23,7 +23,7 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
   - Left: a protected flowd to sign the receipt, on a host. Platform's side is written: it verifies the receipt, asks ctl to admit, then moves trunk.
   - Platform and ctl each take a closed-account receipt from the one key an operator names (`PLATFORM_CI_CLOSED_ACCOUNT_KEY`, `--landing-closed-account-key`), and from none by default.
   - One run serves both checks when a project has `one_run` and its plan service has `--landing-workflow`. ctl then reads the attempt from flowd and verifies the receipt itself. `attempt_readers` in flowd's policy lets ctl's own session read it. Without both, ctl asks flowd's v1 ledger and a candidate has to run twice.
-  - A landing that was cut off between ctl's trunk and the remote's is finished with `queue.finish_landing`, also after the receipt's 24 hours. With `parks_failed_runs` a ticket whose run failed leaves the head of the line.
+  - A landing that was cut off between ctl's trunk and the remote's is finished with `queue.finish_landing`, also after the receipt's 24 hours. With `parks_failed_runs` a ticket whose run failed leaves the head of the line. A ticket that depends on it waits in its place, and the ones behind that one continue.
 - [x] **CI memory:** use the answers of Sharp and flowd about which checks a change affects (`platform-forge-ci-memory`)
   - One read shows both answers, whether flowd is in `shadow` or `enforce`, and the reuse that answered the head commit's run, if one did.
   - Platform takes flowd's reuse receipt for a project with `reuse_decided_in`. Such a result bills nothing and lands nothing. Every check still runs today. Turning that on is the open box under ctl.
@@ -71,8 +71,10 @@ Nothing remains to build for the prototype.
 
 - [ ] **A protected flowd with no second user id.** Nothing can land through Platform without a protected flowd. Today's protected install asks for a system user of its own. The owner refused a second user id on 25 November 2026 and asked to refactor whatever needs one. The owner never asked for a separate CI machine: that was an agent's reading of the refusal (`flowd-protected-install-on-hosted-platform`)
   - Written: flowd runs as the one closed account a product already has, checks the host by name before it starts and before each signature, and signs `protected-closed-account` (`ctl/docs/technical/daemon.md` section 9.5). The installer has `--profile closed-account`. Its script was never run or parsed.
+  - Written: flowd, which holds the Docker group, runs no git there. A second unit with no Docker group does, because git obeys files the account can write (`ctl/crates/flowd/src/git_apart.rs`).
+  - Left: replacing the key after flowd reports a loss is an operator's step in section 9.5. Nothing enforces it.
   - Left: the owner's answer. Does a closed account meet the decision of 25 November 2026?
-  - Left: a host that qualifies. It needs systemd 253 or newer, and no agent or person at the account's uid. None does today.
+  - Left: a host that qualifies. It needs systemd 253 or newer, `kernel.yama.ptrace_scope` of 1 or more, and no agent or person at the account's uid. None does today.
   - Left: the same for FastEnv jobs. The profile covers Docker jobs only, and the forge's CI belongs on FastEnv.
 - [ ] **Lifting the protection of a ref** (no feature yet)
   - Deduced: the tenant's owner, by proof of the recovery key, now that a browser commands nothing (`platform/docs/architecture.md`, "Protected refs"). The owner has not confirmed it.

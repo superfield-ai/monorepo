@@ -666,6 +666,10 @@ named refusal:
 - flowd's own shadow log shows exactly that sample, with at least 14 days
   between the first and the last comparison of each step.
 - No step has a miss since the sample began. A cleared miss still counts here.
+- No predicted reuse since the sample began lacks a result, unless flowd's own
+  record of the attempt shows that the step never started or exited with 0. The
+  refusal names the execution. After the sample, an attempt that is still open
+  when flowd starts does not refuse: a miss it records later stops the reuse.
 - The install qualified as `protected`.
 
 No approval exists, so nothing can turn it on today. In that mode each request
@@ -687,10 +691,12 @@ attempt_readers:
     sessions: [forge-plan]
 ```
 
-It opens `GetExecution` and nothing else, and the session still needs the action
-`operation.read`. It is how `forgectl-hosted-plan` reads the attempt it admits
-on without the session that runs the attempts. Implemented, compile only,
-untested.
+It opens two calls that only read: `GetExecution`, and `ResolveWorkflow`, which
+says what manifest a registered version has at a commit. The session still needs
+the action `operation.read`, and it does not need `run.submit`. Without an entry
+`ResolveWorkflow` needs `run.submit`, as before. It is how
+`forgectl-hosted-plan` reads the attempt it admits on without the session that
+runs the attempts. Implemented, compile only, untested.
 
 ## 6. Run step: the exact sequence
 
@@ -1331,7 +1337,8 @@ signs no reuse receipt under this profile.
 
 **The declaration.** `closed_account: {trusted_units: [...]}`. It names each
 system unit that may run processes as the account, `flowd.service` among them.
-A unit name with `@` is refused, so a user manager is never trusted. A
+`flowd-git.service` is needed too. A unit name with `@` is refused, so a user
+manager is never trusted. A
 declaration that the host does not keep is a refusal to start that names every
 failed check. It never falls back to another profile.
 
@@ -1341,6 +1348,16 @@ lies in `/etc/flowd/keys`, which only root can enter. systemd opens it
 it before it does anything else, seals its own memory (`PR_SET_DUMPABLE`), and
 never looks for the key by a path.
 
+**Git.** flowd holds the Docker group, and whoever holds it can become root.
+flowd's clones belong to the account, and git runs what their `config` and
+`hooks/` name. So flowd's unit runs no git (`crates/flowd/src/git_apart.rs`).
+Root's folder `/usr/local/libexec/flowd` comes first on the unit's `PATH`, and
+its one entry, `git`, is a link to the flowd program. Called by that name, flowd
+hands the arguments, the folder, the `GIT_*` variables and the three streams to
+`flowd git-helper` in `flowd-git.service`. That unit runs as the same account
+with no Docker group, and refuses to start with one. When it does not answer,
+the git call fails.
+
 | Check | What must hold | When |
 |---|---|---|
 | `system_unit` | flowd runs in `/system.slice/flowd.service` as one ordinary uid, with no capability, in the host's own pid and user namespaces | start |
@@ -1348,7 +1365,9 @@ never looks for the key by a path.
 | `runtime_closed` | the Docker socket is `root:docker` and closed to others, the docker group has no member in the group database, the account is in no group that leads to root, `docker_api` is unset | start |
 | `key_custody` | the descriptor is root's own file, read-only, and flowd's account cannot open its path | start |
 | `process_sealed` | the program was unreadable for the account when it started, no core file, memory sealed | start, then live |
-| `program_custody`, `config_custody`, `policy_custody` | root alone can write each file and every directory above it | start |
+| `ptrace_closed` | `kernel.yama.ptrace_scope` is 1 or more, so no process of the account can enter a running `docker` client, which holds the Docker group | start |
+| `git_apart` | `git` is root's link to this program, and `flowd-git.service` answers and holds no Docker group | start |
+| `program_custody`, `config_custody`, `policy_custody` | root alone can write each file and every directory above it. The programs of flowd and of the watchdog are unreadable for the account | start |
 | `state_custody` | every state root is the account's alone | start |
 | `session_callers` | the old socket is off, and TLS is configured | start |
 | `no_push_key` | no push key on this host | start |
@@ -1369,14 +1388,30 @@ refused. An image that is not pinned by digest runs, and is not protected.
 
 **What it protects against.** Code under test cannot read the receipt key,
 flowd's memory or flowd's config, and cannot reach Docker. A stray process at
-the account's uid cannot read the key or flowd's memory, and it ends the
-protection when it is seen.
+the account's uid ends the protection when it is seen. It has no known way to
+Docker, and so none to root, the key or flowd's memory: that rests on the checks
+above, and nobody has tried to break it. The Docker group would be the way. Any
+process that gets it can read the key, and the guard may not see it.
+
+**After a loss.** When flowd logs that the profile is lost, an operator treats
+the key as read. The stolen key would sign green receipts long after the loss,
+and a restart does not change that. Before the next start:
+
+1. Take the key's id out of `PLATFORM_CI_CLOSED_ACCOUNT_KEY`,
+   `PLATFORM_CI_RECEIPT_KEYS`, `--landing-closed-account-key` and
+   `--landing-receipt-keys`.
+2. Move the key file away, and make a new one with `flowd receipt-key new`.
+3. Empty flowd's `repos` folder. What a stray process planted in a clone would
+   run again in `flowd-git.service`, which is a trusted unit.
+
+Nothing enforces these steps. flowd qualifies again after a restart without them.
 
 **What it does not protect against.**
 
 - Root, a kernel fault, or an escape from the container.
 - A trusted unit that is taken over. It shares flowd's uid, so it can write
-  flowd's state, use the TLS key and fake a result.
+  flowd's state, use the TLS key and fake a result. A clone whose `config` a
+  process of the account changed takes over `flowd-git.service` in this way.
 - A process that appears and ends between two scans.
 - What only the installer checks, and only once: the password lock, `sshd`,
   sudoers, cron and `at`.
@@ -1395,7 +1430,9 @@ such profile: a process of the same uid can join them.
 **Installing it.** `sudo scripts/install-flowd.sh --profile closed-account
 --account <name> --reason <why>`. It refuses an account that does not exist, is
 root, is the one you logged in with, or is open. It names what is open and
-changes nothing. `--dry-run` prints the plan.
+changes nothing. `--dry-run` prints the plan. `flowd bootstrap operator
+--privileged` works in the session store as the store's owner and not as root,
+so a link the account put there leads root nowhere.
 
 ## 10. What forgectl and workctl change
 

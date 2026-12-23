@@ -189,4 +189,13 @@ python3 scripts/check-product-deps.py
 
 All three finished with exit code 0, and the compiles gave no warning. The new database statements of schema version 38 never ran against a database.
 
+After a review of that code, its eight findings were answered, and this ran on the result:
+
+```sh
+cargo check --offline -j 5 --all-targets -p forge-core -p forge-flowd-protocol -p forge-flowd-proto-grpc -p forge-flowd \
+  -p forge-workflow -p forge-hosted-plan -p forge-ci -p forgectl -p workctl -p superfield-platform
+```
+
+It finished with exit code 0 and no warning. `ctl/scripts/install-flowd.sh` changed too, and nothing parsed or ran it.
+
 Compilation shows only that the checked targets type-check together. It does not show correct behavior, security or unchanged behavior.
