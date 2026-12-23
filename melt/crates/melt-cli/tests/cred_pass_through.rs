@@ -119,7 +119,7 @@ fn a_command_that_succeeds_is_the_same() {
     std::fs::write(
         &file,
         format!(
-            r#"{{"store_id":"{}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"r","kind":"allow","actions":["release"],"uids":[{}],"paths":["/app/key"],"delivery_modes":["socket-release"]}}]}}"#,
+            r#"{{"store_id":"{}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"r","kind":"allow","actions":["release"],"uids":[{}],"paths":["/app/key"],"tiers":[1],"max_local_lifetime_secs":60,"delivery_modes":["socket-release"]}}]}}"#,
             "ab".repeat(16),
             me()
         ),
