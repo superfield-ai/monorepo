@@ -32,6 +32,18 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   on the host runs the new wrapper, so install it before you drop
   `FORGE_RUSTC_CACHE_RESTORE=copy`.
 
+- `build-output register --worktree <path> <dir>` records who owns a build
+  dir: the plan feature of the worktree's branch, or the worktree itself when
+  no feature has the branch. A dir that has a record keeps it. A
+  worktree-owned dir is freed once the worktree's path and its git entry are
+  both gone (`build-output-owned-by-worktree`).
+- A single `merge-feature` releases the landed feature's build dirs, as a batch
+  landing does. Both then consider every worktree-owned dir and print a reason
+  for each.
+- A build dir that a process has mounted, such as a container at `/target`,
+  counts as in use. A dir that cannot be removed whole loses what can go: the
+  release names the paths left, keeps the record and goes on.
+
 ## 0.25.0
 
 - `sync-branch` records a batch landing as merged. The merge marker now accepts

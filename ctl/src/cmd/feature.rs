@@ -1081,7 +1081,7 @@ fn announce_completion(db: &mut Database, id: &str, now: u64) {
         f.status,
         f.merge_commit.as_deref().unwrap_or("none recorded")
     );
-    super::build_output::release_feature(db, id, now);
+    super::build_output::release_landed(db, [&id.to_string()], now);
     // The merge commit is cached only after the plan commit lands.
     db.save_feature_with_flake_audits(id);
 }

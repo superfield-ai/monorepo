@@ -195,6 +195,15 @@ wham_packages=(wham-core wham-elements wham-font wham-ui ui-core ui-wasm wham-te
 wham_excludes=()
 for wham_pkg in "${wham_packages[@]}"; do wham_excludes+=(--exclude "$wham_pkg"); done
 
+# The run ledger (scripts/ci-waste.sh, ci-run-ledger-and-waste-report): a host run appends one line per step when it ends.
+# A run in the CI image is recorded by scripts/ci-image-hand-run.sh. CI_LEDGER=off records nothing. A gate script that a
+# step runs is part of that step, so it records nothing of its own.
+ledger=""
+if [ "${CI_LEDGER:-on}" != off ] && [ -f scripts/ci-waste.sh ]; then
+  ledger=$(bash scripts/ci-waste.sh start --job "$mode") || ledger=""
+fi
+export CI_LEDGER=off
+
 # Every step reports its elapsed seconds, and the script ends with a table of all of them and the total, also when a
 # step fails. The test step adds the time of each test binary (see test_times).
 #
@@ -211,6 +220,11 @@ script_start=$(date +%s)
 step_name=""
 step_start=$script_start
 timings=()
+# The end marker of each step, for the run ledger.
+step_ends=()
+# Set by the last line of the script. A run that ends without it failed or was cut off. The step that is open then
+# prints no proof line, whatever status the shell left with.
+gate_done=0
 # Result reuse on an identical tree (docs/engineering-strategy.md section 4, "Result reuse on an identical tree is
 # on", gate-steps-reuse-proofs-for-identical-trees). scripts/ci-image-hand-run.sh computes the tree id of the worktree
 # (uncommitted and untracked files included) and the CI image id, mounts the proof store for that pair read-only at
@@ -222,6 +236,52 @@ timings=()
 # `if step NAME check; then ...; fi`. Nothing is reused under CI_FULL=1, without a mounted store, or without both ids.
 # A reused step ends with the verdict `reused`, never `skipped`. forgectl's CI never mounts a store, so it never sees
 # that verdict (ctl/crates/ci/src/gates.rs reads only ok and fail).
+#
+# A run on the host, outside the image, keeps proofs too (ci-tree-proofs-failed-only-reruns-and-closure-selection). It
+# computes the tree id and a toolchain id of this host (scripts/gate-proofs.py host-id) itself, keeps its own output in
+# ~/tmp/monorepo-hand-run-logs/<worktree name>/<UTC time>-<pid>/gate.log, and writes its step proofs when it ends. A
+# host id never equals an image id, so neither reuses the other's proofs. CI_HOST_PROOFS=off turns this off.
+# forgectl's CI and any other container get none of it.
+host_log=""
+host_tree=""
+if [ "${CI_HOST_PROOFS:-on}" != off ] && [ ! -e /.dockerenv ] &&
+  [ -z "${GATE_TREE_ID:-}${GATE_IMAGE_ID:-}${FORGECTL_CI_REPORT:-}${FORGE_DOCKER_API_CHILD:-}" ]; then
+  host_tree=$(python3 scripts/gate-proofs.py tree-id 2>/dev/null) || host_tree=""
+  # The docs lane puts a refusing cargo first on PATH. Its version is asked of the real one, and nothing is built.
+  host_id=$(PATH=${PATH#"${no_cargo_dir:-/none}:"} python3 scripts/gate-proofs.py host-id 2>/dev/null) || host_id=""
+  host_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  host_dir=$HOME/tmp/monorepo-hand-run-logs/$(basename "$PWD")/$(date -u +%Y%m%dT%H%M%SZ)-$$
+  host_store=$HOME/tmp/monorepo-gate-proofs/$host_tree-$host_id
+  if [ -n "$host_tree" ] && [ -n "$host_id" ] && mkdir -p "$host_dir" "$host_store"; then
+    GATE_TREE_ID=$host_tree
+    GATE_IMAGE_ID=$host_id
+    GATE_PROOF_DIR=$host_store
+    host_log=$host_dir/gate.log
+    exec {host_out}>&1
+    exec > >(exec tee -i "$host_log")
+    host_tee=$!
+  else
+    echo "ci-gates: no tree id or toolchain id, so this run reuses no step and writes no proof" >&2
+  fi
+fi
+# Write the step proofs of a host run from its own output, once its last line is in the log. A run that was cut off, or
+# whose tree changed while it ran, writes none of them.
+host_proofs() {
+  [ -n "$host_log" ] || return 0
+  exec >&"$host_out"
+  local n=0
+  # tee ends when every writer has: a process a step left behind can hold it open, so the wait is bounded.
+  while kill -0 "$host_tee" 2>/dev/null && [ $((n += 1)) -le 50 ] &&
+    ! tail -n 1 "$host_log" 2>/dev/null | grep -qx ' *[0-9]*s  total'; do sleep 0.1; done
+  if ! tail -n 1 "$host_log" | grep -qx ' *[0-9]*s  total'; then
+    echo "ci-gates: the run's log is not whole, so it writes no proof" >&2
+  elif [ "$(python3 scripts/gate-proofs.py tree-id 2>/dev/null)" != "$host_tree" ]; then
+    echo "ci-gates: the tree changed during the run, so it writes no proof" >&2
+  else
+    python3 scripts/gate-proofs.py write "$host_log" "$host_store" "$host_tree" "$host_id" "$host_time" ||
+      echo "ci-gates: could not write the step proofs" >&2
+  fi
+}
 reused_timings=()
 step_kind=""
 step_key=""
@@ -250,7 +310,7 @@ end_step() {
     secs=$((now - step_start))
     [ "${1:-0}" -eq 0 ] || verdict=fail
     printf '   [%ss] %s\n' "$secs" "$step_name"
-    if [ -n "$step_kind" ] && [ "$proofs_on" = 1 ]; then
+    if [ -n "$step_kind" ] && [ "$proofs_on" = 1 ] && [ "${2:-}" != cut ]; then
       # What the hand-run script needs to write this step's proof: its kind, its checks, its mode and key, and for a
       # test step the run-time skips it recorded, which a reuse replays into FORGE_TEST_SKIP_LOG.
       if [ "$step_kind" = test ] && [ -n "${FORGE_TEST_SKIP_LOG:-}" ] && [ -f "$FORGE_TEST_SKIP_LOG" ]; then
@@ -260,6 +320,7 @@ end_step() {
         "${step_key:+$mode}" "$step_key" "$step_name"
     fi
     printf '::forge-gate:: end %s %s %s %s\n' "$now" "$secs" "$verdict" "$step_name"
+    step_ends+=("::forge-gate:: end $now $secs $verdict $step_name")
     timings+=("$(printf '%6ss  %s' "$secs" "$step_name")")
     step_name=""
   fi
@@ -295,6 +356,7 @@ reuse_step() {
   fi
   printf 'reused: %s from %s (%s)\n' "$step_name" "$source_log" "$source_time"
   printf '::forge-gate:: end %s 0 reused %s\n' "$(date +%s)" "$step_name"
+  step_ends+=("::forge-gate:: end $(date +%s) 0 reused $step_name")
   reused_timings+=("$(printf '%6s   %s (from %s)' reused "$step_name" "$source_time")")
   step_name=""
   return 0
@@ -307,6 +369,8 @@ step() {
   step_name=$1
   step_kind=${2:-}
   step_key=${3:-}
+  # The docs lane leaves checks out of steps the other modes run whole, so its proofs stand for its own steps only.
+  if [ -n "$step_kind" ] && [ -z "$step_key" ] && [ "${no_cargo:-0}" = 1 ]; then step_key=no-cargo; fi
   step_start=$(date +%s)
   step_checks0=${checks:-0}
   step_skips0=$(skip_lines)
@@ -319,7 +383,7 @@ records_tmp=""
 guard_pid=""
 finish() {
   local status=$?
-  end_step "$status"
+  if [ "$gate_done" = 1 ]; then end_step "$status"; else end_step "$status" cut; fi
   if [ -n "$guard_pid" ]; then
     kill "$guard_pid" 2>/dev/null || true
     wait "$guard_pid" 2>/dev/null || true
@@ -327,7 +391,7 @@ finish() {
   printf '\nstep timings (%s):\n' "$mode"
   printf '%s\n' "${timings[@]}"
   if [ "${#reused_timings[@]}" -gt 0 ]; then
-    printf 'reused from a proof of this tree and image (not run):\n'
+    printf 'reused from a proof of this tree and %s (not run):\n' "$([ -n "$host_log" ] && echo toolchain || echo image)"
     printf '%s\n' "${reused_timings[@]}"
   fi
   printf '%6ss  total\n' "$(($(date +%s) - script_start))"
@@ -335,6 +399,12 @@ finish() {
   [ -n "$records_tmp" ] && rm -rf "$records_tmp"
   [ -n "$reused_counts" ] && rm -f "$reused_counts"
   [ -n "${no_cargo_dir:-}" ] && rm -rf "$no_cargo_dir"
+  if [ -n "${ledger:-}" ]; then
+    local ended=$status
+    if [ "$gate_done" = 0 ] && [ "$status" -eq 0 ]; then ended=cut; fi
+    printf '%s\n' "${step_ends[@]}" | CI_LEDGER=on bash scripts/ci-waste.sh append "$ledger" "$ended" || true
+  fi
+  host_proofs
   return $status
 }
 trap finish EXIT
@@ -584,6 +654,8 @@ if step "ci gate order" check; then
   # (ci-plan-documents-and-agent-instructions). The self-test runs the defeat runs on fixture copies.
   check bash scripts/check-ci-strategy.sh
   check bash scripts/check-ci-strategy.sh --selftest
+  # The run ledger and the waste report, with their defeat runs (ci-run-ledger-and-waste-report).
+  check bash tests/ci-waste-selftest.sh
   check bash tests/ci-image-hand-run-logs-selftest.sh
   # Result reuse on an identical tree: proofs, their keys, and the defeat run (gate-steps-reuse-proofs-for-identical-trees).
   check bash tests/gate-proof-selftest.sh
@@ -712,7 +784,10 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
 fi
 
 if [ "${FASTENV_HOST_GRANT:-}" = "1" ]; then
-  if step "fastenv native-service profile (grant host)" check; then
+  # On the host this step reads the host's own grant, which is in no tree and no toolchain id, so it always runs there.
+  grant_kind=check
+  if [ -n "$host_log" ]; then grant_kind=""; fi
+  if step "fastenv native-service profile (grant host)" "$grant_kind"; then
     # Required grant-host CI job path (fastenv-record-profile-lifecycle-conformance):
     # executes the native-service conformance catalog and grant-host record-profile tests,
     # reports executed case counts, and fails loudly on missing launcher/delegated cgroup.
@@ -1131,3 +1206,4 @@ if [ -n "${untested:-}" ]; then
 else
   printf '\nci-gates (%s): OK\n' "$mode"
 fi
+gate_done=1
