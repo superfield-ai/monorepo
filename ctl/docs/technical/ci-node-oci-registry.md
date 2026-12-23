@@ -16,7 +16,7 @@ design, so it is stated first, but nothing here is CI-only.
 A `docker_api` CI job runs on a per-run internal network with no egress
 (`ci-docker-proxy.md`, "Network reach of the job itself"). Some tests fetch
 OCI images themselves, not through docker. The monorepo's melt `testpg` pulls
-`postgres:16` and `testmail` pulls Greenmail into melt's own launcher store
+`postgres:16` into melt's own launcher store
 (`melt/crates/melt-runtime/src/plain.rs`), which starts empty every run. With
 no egress those pulls fail, so no monorepo feature can pass `run-ci`, and the
 fix itself cannot pass the gate either.
@@ -181,7 +181,7 @@ run's internal network, next to the proxy it already starts:
   at startup reconcile, exactly like the run network.
 - The job gets `FORGE_OCI_REGISTRY=http://forge-registry:5000` and the
   network alias `forge-registry`. That variable is the endpoint the monorepo
-  points `testpg` and `testmail` at.
+  points `testpg` at.
 
 The run network stays internal with the isolated gateway
 (`run_network::verify_isolated`). The registry container has no other
@@ -353,10 +353,8 @@ credentials are load-bearing controls.
   byte against its digest. The monorepo's `ci-local-oci-registry` points it
   at `$FORGE_OCI_REGISTRY`, stripping the scheme for `Registry::new`, so the
   variable keeps its `http://`.
-- The two pins today are multi-arch indexes,
-  `library/postgres@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d`
-  and
-  `greenmail/standalone@sha256:d6db42a4fc258fec0948b1ae7b579fd06947cc92087c162ec0597972a6c36850`.
+- The monorepo's Postgres pin is a multi-arch index,
+  `library/postgres@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d`.
   Serving the index and the node's own platform child answers the
   multi-arch question; fetching every platform an index lists would store
   images no job on this node can run.

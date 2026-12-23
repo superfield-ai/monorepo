@@ -1,0 +1,33 @@
+# The default `fastenv` and `fastenv-throwaway` programs. They are a package of their own so the
+# `fastenv` library links no clap (melt/docs/decisions.md, 2026-12-22). The version, edition and
+# description match crates/fastenv: clap prints the description as `about`.
+[package]
+name = "fastenv-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OCI-native copy-on-write workspace forking for AI agent orchestration"
+repository = "https://github.com/superfield-ai/superfield-monorepo"
+default-run = "fastenv"
+
+# The same main.rs as the full program of crates/fastenv. This package has no `redesign-pending`
+# feature, so the gated verbs are not compiled here.
+[[bin]]
+name = "fastenv"
+path = "../fastenv/src/main.rs"
+
+# main.rs names the `redesign-pending` feature of crates/fastenv, which this package does not declare.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("redesign-pending"))'] }
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fastenv = { path = "../fastenv" }
+serde_json = { workspace = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json"] }
+
+[dev-dependencies]
+serde = { workspace = true }
+tempfile = { workspace = true }

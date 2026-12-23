@@ -127,7 +127,14 @@ fn fastenv_binary() -> PathBuf {
     let melt = Path::new(env!("CARGO_BIN_EXE_melt"));
     let target = melt.ancestors().nth(2).unwrap();
     let built = Command::new(env!("CARGO"))
-        .args(["build", "-p", "fastenv", "--bin", "fastenv", "--target-dir"])
+        .args([
+            "build",
+            "-p",
+            "fastenv-cli",
+            "--bin",
+            "fastenv",
+            "--target-dir",
+        ])
         .arg(target)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()

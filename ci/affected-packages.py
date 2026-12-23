@@ -7,9 +7,10 @@ normal, dev, and build edges, cover every test a change can affect.
 
 A change this script cannot place in a package could affect anything, so it selects everything. That covers the
 lock file, the workspace manifest, the CI scripts and image, the plan configuration, the test data at the root, and a
-file outside every package. A document under a package's docs folder is the one exception: it can only reach a test
-that embeds it with include_str!, so it selects the packages that hold those readers, which the `docs` mode of
-scripts/ci-gates.sh already lists.
+file outside every package. A document outside every package is the one exception: it can only reach a test that embeds
+it with include_str! or include_bytes!, so it selects the packages whose readers embed that exact file, and none when no
+reader does. A reader that is missing, or holds an embed whose target is not one plain string literal, cannot be ruled
+out, so its package stays selected for every such document.
 
 A test that builds another package itself, with `cargo build -p NAME`, depends on it without a Cargo edge. Such a
 package declares it next to the code, in its Cargo.toml:
@@ -65,7 +66,7 @@ Usage:
 --metadata       the output of `cargo metadata --format-version 1` (with dependencies resolved)
 --changed        a file of changed paths relative to the workspace root, one per line
 --scope          the packages `ci` tests at all. The answer is the affected set inside this scope.
---readers        a file of Rust paths that embed a document, one per line
+--readers        a file of Rust paths that embed a document, one per line. Each is read from the working directory
 --nodes          a file of package.json paths relative to the workspace root, one per line
 --forgectl-yaml  trunk's .forgectl.yaml. Its `docs` profile says which paths are documents, so a document is what
                  forgectl's own docs profile calls one (crates/fastenv/docs is not: a test embeds a JSON file in it)
@@ -91,10 +92,15 @@ Prints the reasons on stderr.
 import argparse
 import json
 import os
+import posixpath
 import re
 import sys
+import tempfile
 
 BUILDS_P = re.compile(r'"-p",\s*"([A-Za-z0-9_-]+)"')
+# An embedding macro call, and the one argument form that names its target: a single plain string literal.
+EMBED = re.compile(r"\binclude_(?:str|bytes)\s*!\s*[(\[{]")
+EMBED_LITERAL = re.compile(r'\s*"([^"\\\n]+)"\s*,?\s*[)\]}]')
 
 # Directories whose tests are a lane of their own that every mode of scripts/ci-gates.sh runs, so a change there
 # selects no Cargo package. blueprint/ci/gates.sh is Blueprint's gate (the `blueprint-import-ci-lane` feature).
@@ -156,6 +162,24 @@ def is_document(path, globs):
         return any(g.match(path) for g in globs)
     parts = path.split("/")
     return path.endswith(".md") or "docs" in parts[:-1]
+
+
+def embedded_files(reader):
+    """The files the Rust file `reader` embeds, as paths from the repository root, or None when they cannot all be
+    told: the file cannot be read, or an embed's target is not one plain relative string literal. A target resolves
+    against the folder of `reader`. `reader` is read from the working directory."""
+    try:
+        with open(reader, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    out = set()
+    for call in EMBED.finditer(text):
+        m = EMBED_LITERAL.match(text, call.end())
+        if not m or posixpath.isabs(m.group(1)):
+            return None
+        out.add(posixpath.normpath(posixpath.join(posixpath.dirname(reader), m.group(1))))
+    return out
 
 
 def load_nodes(root, package_json_paths):
@@ -262,11 +286,11 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
     """
     dirs, rdeps, reads, scans = package_graph(meta, nodes)
 
-    reader_pkgs = {}
+    reader_files = []  # (package, reader path, the files it embeds or None)
     for path in readers:
         o = owner(dirs, path)
         if o:
-            reader_pkgs.setdefault(o, path)
+            reader_files.append((o, path, embedded_files(path)))
 
     def everything(reason):
         return {
@@ -294,9 +318,16 @@ def selection(meta, changed, scope, readers, docs=None, nodes=None):
             lanes.append(path)
             continue
         if is_document(path, docs):
-            # A document outside every package: only an include_str! reader can see it.
-            for r, via in reader_pkgs.items():
-                seeds.setdefault(r, []).append(f"{path} (a document {r} embeds, through {via})")
+            # A document outside every package: only a reader that embeds this file can see it. A reader whose
+            # embeds cannot be told stays selected.
+            found = {}
+            for r, via, embedded in reader_files:
+                if embedded is None:
+                    found.setdefault(r, f"{path} (a document {r} may embed: {via} cannot be resolved)")
+                elif path in embedded:
+                    found.setdefault(r, f"{path} (a document {r} embeds, through {via})")
+            for r, why_seed in found.items():
+                seeds.setdefault(r, []).append(why_seed)
             continue
         return everything(f"{path} sits in no package, lane or document the graph can place, so it can affect any test")
 
@@ -596,9 +627,39 @@ def selftest():
     # The lock file, the workspace manifest, CI, and a root file select everything.
     for path in ["Cargo.lock", "Cargo.toml", "ci/Dockerfile", "scripts/ci-gates.sh", ".forgectl.yaml", "models/x.bin"]:
         assert run([path]) is None, path
-    # A document outside a crate selects only the readers.
+    # A document outside a crate selects the readers. This reader file is not on disk, so its embeds cannot be told and
+    # its package stays selected.
+    assert not os.path.exists(readers[0])
     assert run(["melt/docs/design/deploy.md"]) == ["docsreader"]
     assert run(["docs/engineering-strategy.md"]) == ["docsreader"]
+    # Readers on disk, read from the working directory, given as a plain list of `.rs` paths. The first is the fixture
+    # of tests/ci-select-selftest.sh, so the two agree: the embedded guide selects its package, another document none.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = os.getcwd()
+        os.chdir(tmp)
+        try:
+            src = "melt/crates/docsreader/src"
+            os.makedirs(src)
+
+            def reads_of(body, changed):
+                with open(f"{src}/lib.rs", "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                got, _ = affected(meta, changed, scope, [f"{src}/lib.rs"], nodes=nodes)
+                return got
+
+            guide = 'pub fn d() { let _ = include_str!("../../../../docs/guide.md"); }'
+            assert reads_of(guide, ["docs/guide.md"]) == ["docsreader"]
+            assert reads_of(guide, ["docs/other.md"]) == []
+            assert reads_of(guide, ["elsewhere/docs/guide.md"]) == []
+            # include_bytes! counts, over several lines with a trailing comma too.
+            wrapped = 'const B: &[u8] = include_bytes!(\n    "../../../../docs/guide.md",\n);'
+            assert reads_of(wrapped, ["docs/guide.md"]) == ["docsreader"]
+            assert reads_of(wrapped, ["docs/other.md"]) == []
+            # An embed whose target is not one plain string literal cannot be ruled out, beside one that can.
+            built = guide + '\nconst C: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.md"));'
+            assert reads_of(built, ["docs/other.md"]) == ["docsreader"]
+        finally:
+            os.chdir(cwd)
     # A document under ci/ is not a harmless document.
     assert run(["ci/README.md"]) is None
     # A package that builds another one in its tests, declared in its metadata, is reached by that package's changes.

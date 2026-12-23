@@ -20,8 +20,7 @@
 //! a restart loses reservations unless the app stores each [`BatchHandle`] record and calls
 //! [`InferenceClient::adopt_batch`].
 //!
-//! [`pdf::extract_text`] turns the bytes of a PDF into the source text [`check_quotes`] grounds quotes against,
-//! under size, work and time bounds, and refuses an encrypted, malformed or image-only PDF by name.
+//! [`check_quotes`] grounds quotes against plain text the caller supplies. Melt reads no file format.
 //!
 //! The adapters: [`ReferenceProvider`] speaks the Messages-shaped wire of the local test double, written in Melt.
 //! With the `bought-adapter` feature, `bought::RigProvider` encodes and decodes through rig-core's Anthropic codec,
@@ -38,7 +37,6 @@ pub mod credential;
 pub mod document;
 pub mod error;
 pub mod grounding;
-pub mod pdf;
 pub mod provider;
 pub mod reference;
 pub mod request;
@@ -60,7 +58,6 @@ pub use document::{
 };
 pub use error::InferenceError;
 pub use grounding::{check_quotes, GroundingEntry, GroundingReport, JsonPointer, UngroundedReason};
-pub use pdf::{extract_text as extract_pdf_text, PdfError, PdfLimits};
 pub use provider::{
     parse_rfc3339_secs, Auth, BatchPage, BatchStatus, Capabilities, Decoded, ItemOutcome,
     ListedBatch, Provider, WireRequest,

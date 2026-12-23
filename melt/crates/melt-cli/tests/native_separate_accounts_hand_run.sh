@@ -57,7 +57,7 @@ build_in_image() {
     [ "${CARGO_TARGET_DIR:-}" = /target ] || { echo "build-in-image runs only in the CI image (scripts/ci-image-hand-run.sh)" >&2; exit 2; }
     local out=/target/fastenv-accounts
     mkdir -p "$out"
-    cargo build --locked --offline -p melt-cli -p fastenv -p ccsd-core \
+    cargo build --locked --offline -p melt-cli -p fastenv-cli -p ccsd-core \
         --bin melt --bin fastenv --bin ccsd --bin ccsd-ctl --bin ccsd-pg-broker --bin ccsd-seal-service
     cargo test --locked --offline -p melt-cli --test native_separate_accounts_hand_run --no-run \
         --message-format=json >"$out/test-build.json"

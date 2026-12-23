@@ -36,8 +36,8 @@ import yaml
 # CI image baked and an inner dockerd (ctl's retired ci/stock-images.sh); they
 # now come from the node registry, by these names.
 CTL_IMAGES = ("alpine:3", "docker:27-cli", "curlimages/curl:8.17.0")
-# The images melt's test helpers pull (testpg, testmail).
-MELT_IMAGES = ("postgres:16", "greenmail/standalone:2.1.3")
+# The images melt's test helpers pull (testpg).
+MELT_IMAGES = ("postgres:16",)
 # What ctl's tests publish, and where the gate must put each one.
 CTL_RECORDS = (
     "FORGE_TEST_SKIP_LOG",

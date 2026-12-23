@@ -125,6 +125,9 @@ pub mod protocol_compat;
 // enrollment-to-registry grant mapping (service-seam.md, "Layer cache, as
 // implemented"). Links no ctl crate.
 pub mod node_registry;
+// oci_image — the OCI image index, manifest and configuration, as far as fastenv and melt-runtime
+// read them. The one place these types live (melt/docs/design/runtime.md).
+pub mod oci_image;
 pub mod registry_source;
 // reservations — the deployment controller lease, its monotonically fenced
 // epochs, and atomic worker-type and ancestry-budget replica reservations

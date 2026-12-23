@@ -27,6 +27,9 @@
 //!
 //! Evidence tier: grant evidence from an unprotected developer host, advisory.
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -152,7 +155,7 @@ fn drop_cgroup_root(cfg: &Path) {
 }
 
 fn serve_command(cfg: &Path, v1: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_fastenv"));
+    let mut c = Command::new(fastenv_bin::path());
     c.arg("serve")
         .arg("--wire-config")
         .arg(cfg)
@@ -292,7 +295,7 @@ fn serve_profile_evidence_admit_helper() {
 fn run_enrolled_admit(dir: &Path, cfg: &Path, v1: &Path) -> Value {
     let token = dir.join("token");
     let report = dir.join("report.json");
-    let o = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    let o = Command::new(fastenv_bin::path())
         .arg("run-enrolled")
         .arg("--wire-config")
         .arg(cfg)

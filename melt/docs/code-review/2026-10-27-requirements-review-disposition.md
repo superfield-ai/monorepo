@@ -60,7 +60,7 @@ The 852 pending rules represent inventory of remaining scope across 14 domains. 
 | **AUTH** | 43 | `platform-recovery-key-provisioning`, `platform-owner-agent-enrollment`, `melt-auth` | WebAuthn passkeys, session cookies, and agent tokens. Support recovery recipient binding completed in `melt-support-recovery-recipient-binding`. Remaining authentication flows mapped to Platform enrollment. |
 | **WORKER** | 42 | `melt-scheduler`, `melt-task-effect-idempotency`, `melt-scheduler-recovery-acceptance` | Specialized worker lifecycle, SSE dispatch, process containment, and task drain. Transport closed in `melt-worker-api-transport`; capacity scheduling owned by `melt-scheduler`. |
 | **ARCH** | 39 | `melt check`, `scripts/check-product-deps.py` | Architecture layering, dependency verification, and TypeScript-to-Rust adaptations. Enforced by `melt check` lints and product dependency boundaries. |
-| **IMAP** | 21 | `melt-etl` | Bought `async-imap` client (`decisions.md`, 2026-10-09). Multi-mailbox concurrency and TLS handled by `melt-etl`. |
+| **IMAP** | 21 | A downstream product that ingests mail | IMAP is downstream of melt. The adapter left `melt-etl` (`decisions.md`, 2026-12-22). |
 | **OBS** | 17 | `melt-telemetry`, `platform-customer-telemetry`, `anomaly` | Telemetry exporter into Postgres `episodes` schema (`decisions.md`, 2026-10-09). Cross-tier trace queries and browser telemetry endpoints mapped to Platform customer telemetry. |
 | **PRUNE** | 12 | `melt-cli`, `melt-data` | Feature flag retirement, dead code pruning scans, and notification notices in `melt prune report`. |
 | **TQ** | 9 | `melt-queue`, `melt-scheduler` | Single-table Postgres task queue (`decisions.md`, 2026-10-09). Task dispatch endpoints and worker event feeds mapped to `melt-scheduler`. |
@@ -165,16 +165,16 @@ Every finding from `melt/docs/code-review/2026-09-29-full-review.md` is classifi
 | ID | Sev | Where | Defect Summary | Status | Owner / Evidence | Rationale |
 |---|---|---|---|---|---|---|
 | `etl-1` | high | `runner.rs:142` | Lost checkpoint on process restart causes re-ingest loop | repaired | `melt-etl::runner` | Resumable checkpointing committed in database transaction before effect. |
-| `etl-2` | high | `imap.rs:290` | Message body buffer allocation unbounded | repaired | `melt-etl::imap` | Stream body size limits enforce maximum message size bounds. |
+| `etl-2` | high | `imap.rs:290` | Message body buffer allocation unbounded | superseded | `decisions.md` (2026-12-22) | IMAP is downstream of melt, so the adapter and its tests left `melt-etl`. |
 | `etl-3` | high | `runner.rs:215` | Deadlock on concurrent stream consumer restarts | repaired | `melt-etl::runner` | Stream locking uses non-blocking try-lock with jittered backoff. |
-| `etl-4` | medium | `imap.rs:375` | UIDVALIDITY change does not invalidate cached cursors | repaired | `melt-etl::imap` | Epoch invalidation resets cursor state on UIDVALIDITY mismatch. |
+| `etl-4` | medium | `imap.rs:375` | UIDVALIDITY change does not invalidate cached cursors | superseded | `decisions.md` (2026-12-22) | IMAP is downstream of melt, so the adapter and its tests left `melt-etl`. |
 | `etl-5` | medium | `runner.rs:310` | Batch ingestion failure rolls back without cursor record | repaired | `melt-etl::runner` | Failed batch records last known good cursor position. |
-| `etl-6` | low | `imap.rs:184,214-236` | No total bound on chained literals or oversize drain | repaired | `melt-etl::imap` | Bought `async-imap` (`decisions.md`, 2026-10-09) with explicit literal limits. |
+| `etl-6` | low | `imap.rs:184,214-236` | No total bound on chained literals or oversize drain | superseded | `decisions.md` (2026-12-22) | IMAP is downstream of melt, so the adapter and its tests left `melt-etl`. |
 | `etl-7` | low | `imap.rs:340-346`, `runner.rs:384` | Expunged UIDs between SEARCH and FETCH mark stream drained | repaired | `melt-etl::runner` | Runner verifies searched UID count matches fetch response before marking drained. |
 | `etl-8` | low | `runner.rs:236-238` | Returning to earlier epoch leaves old row closed | repaired | `melt-etl::runner` | Epoch transitions track historical row versions cleanly. |
 | `etl-9` | low | `imap.rs:423`, `runner.rs:170` | Stream key and KMS context use plain delimiters | repaired | `melt-etl::runner` | Length-prefixed encoding prevents delimiter collision. |
-| `etl-10` | low | `imap.rs:95` | Untagged status responses discarded | repaired | `melt-etl::imap` | Untagged responses parsed and incorporated into connection state. |
-| `etl-11` | low | tests | Fake NO reply test never echoes password; pre-redacts | repaired | `melt-etl/tests` | Test harness tests raw server responses and verifies actual redaction. |
+| `etl-10` | low | `imap.rs:95` | Untagged status responses discarded | superseded | `decisions.md` (2026-12-22) | IMAP is downstream of melt, so the adapter and its tests left `melt-etl`. |
+| `etl-11` | low | tests | Fake NO reply test never echoes password; pre-redacts | superseded | `decisions.md` (2026-12-22) | IMAP is downstream of melt, so the adapter and its tests left `melt-etl`. |
 
 ### melt-telemetry, melt-probe, melt-test (12 findings)
 

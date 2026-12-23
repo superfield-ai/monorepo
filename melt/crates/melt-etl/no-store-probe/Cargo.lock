@@ -600,11 +600,9 @@ dependencies = [
  "csv",
  "melt-core",
  "melt-http",
- "rustls",
  "serde_json",
  "sha2",
  "tokio",
- "tokio-rustls",
  "uuid",
 ]
 

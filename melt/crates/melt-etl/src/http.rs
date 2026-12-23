@@ -11,7 +11,7 @@
 //!   `graph::GraphDeltaSource` and `Runner::run_tokens`, not this adapter (`docs/decisions.md`, 2026-11-13).
 //! - Identity is the collection's epoch as the API reports it: a response header, a field of an identity endpoint,
 //!   or a fixed label when the API has no reset notion. It is read at the start of a run and checked again on every
-//!   list response, the HTTP twin of the IMAP adapter's UIDVALIDITY check (ETL-P-004). A change mid-run is
+//!   list response, the HTTP twin of a mailbox UIDVALIDITY check (ETL-P-004). A change mid-run is
 //!   `SourceError::Contract` and nothing of the changed page is returned.
 //! - The item id is `<identity>:<api id>`, each part escaped like a stream key, so the sink's unique key absorbs a
 //!   re-read (ETL-D-005) and an id that repeats under a new identity is a new item.
@@ -47,7 +47,7 @@
 //! never given a position of its own invention. Without a tie field the API ignores ties, so a later page that
 //! starts at such a cursor returns those elements again, and the ones at or before `after` are skipped there.
 //!
-//! The source is blocking, like `melt-pg` and the IMAP adapter. Each `HttpApiSource` owns a single-threaded tokio
+//! The source is blocking, like `melt-pg`. Each `HttpApiSource` owns a single-threaded tokio
 //! runtime and blocks on it, so it must be called from a blocking thread, never from inside an async task.
 
 use crate::config::{escape_component, Config};

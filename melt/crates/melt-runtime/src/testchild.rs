@@ -9,7 +9,7 @@
 //!
 //! The child shares the parent's test image cache. When the parent has no `MELT_TEST_RUNTIME_ROOT` and `configure`
 //! neither sets nor removes it, the child gets it set to the cache the parent resolves (`$XDG_CACHE_HOME/melt`, else
-//! `~/.cache/melt`). A child that gets a fresh `XDG_CACHE_HOME` then still finds Postgres and Greenmail where the
+//! `~/.cache/melt`). A child that gets a fresh `XDG_CACHE_HOME` then still finds Postgres where the
 //! parent keeps them, and a hand run does not pull them again. A test that needs an isolated cache says so: it sets
 //! `MELT_TEST_RUNTIME_ROOT` itself, or removes it with [`Command::env_remove`].
 //!
