@@ -419,7 +419,8 @@ The question changes nothing. It is `VaultImportNew` with no material, which CCS
 **Retry rules.**
 
 - A run refused with exit code 2 by a check above changed nothing. Fix the cause and run it again.
-- A run that failed after the checks may have changed role passwords and recorded its epoch. Run it again with the same phrase and `--epoch` one higher. That is also the rule when the reply of the keyring store was lost.
+- A run with a given phrase whose error says `could not store a password in CCSD` and names a rerun changed role passwords and recorded no epoch. Run it again with the same phrase and the same `--epoch` ("Storing the passwords" above).
+- A run that failed after the checks in any other way may have changed role passwords and recorded its epoch. Run it again with the same phrase and `--epoch` one higher. That is also the rule when the reply of the keyring store was lost.
 - A refused keyring store exits 1. It names `--kms-ccsd-path PATH` and the cause, never a key.
 - A path another UID owns cannot be reused, even after its entry is retired, because CCSD never changes the owner of a path. Use another PATH. init-host refuses, before any change, an active entry it did not record. It finds a retired entry, or a wrong `--owner-uid` on a path it did record, only at the store, after the role passwords changed.
 - If the phrase record could not be made right after the record of epoch 1, every later run on that PATH is refused. Use another PATH with the same phrase. After a `--generate` run nobody has that phrase, so use the override below.
