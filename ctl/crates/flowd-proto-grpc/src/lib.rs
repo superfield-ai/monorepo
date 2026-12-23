@@ -1819,12 +1819,19 @@ impl Flowd for FlowdService {
             let token = Self::extract_bearer_token(&request)?;
             let inner = request.get_ref().clone();
             // Whoever may run the version may ask what to pin.
-            self.session_store.authenticate_and_authorize(
-                &token,
-                "run.submit",
-                Some(&inner.project_id),
-            )?;
+            let project = Some(inner.project_id.as_str());
+            let runs = self
+                .session_store
+                .authenticate_and_authorize(&token, "run.submit", project);
             let backend = self.execution_backend_required()?.clone();
+            if let Err(refused) = runs {
+                // So may a session the operator lets read this project's attempts: it compares one with this answer.
+                self.session_store
+                    .authenticate_and_authorize(&token, "operation.read", project)
+                    .ok()
+                    .filter(|who| backend.may_read_attempts(&inner.project_id, &who.session_id))
+                    .ok_or(refused)?;
+            }
             let resolved = tokio::task::spawn_blocking(move || {
                 backend.resolve_workflow(&inner.project_id, &inner.version, &inner.source_oid)
             })

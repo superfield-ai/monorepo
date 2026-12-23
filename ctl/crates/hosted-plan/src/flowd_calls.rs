@@ -29,7 +29,8 @@ pub struct FlowdCalls {
 // Intent: the attempt that made a candidate green for the hosted service is the one that admits it here.
 // Approach: the operator names, on this side, the workflow trunk needs and the receipt keys to trust. The hosted service
 //           may only say which attempt to read. flowd shows an attempt to the session that began it, and to a session its
-//           policy names under `attempt_readers`. That entry for this program's own session is the smaller right. Without
+//           policy names under `attempt_readers`. That entry for this program's own session is the smaller right: with the
+//           action `operation.read` it reads the attempt and resolves the workflow, and begins nothing. Without
 //           one the operator gives this program the credential of the session that began the attempt, which can also run.
 // Status: implemented, compile only, untested. Off without `--landing-workflow`.
 struct LandingRuns {

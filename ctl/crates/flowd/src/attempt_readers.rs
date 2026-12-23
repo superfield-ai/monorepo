@@ -7,8 +7,9 @@
 //! ```
 //!
 //! flowd shows an attempt to the session that began it. An entry here lets a named session read the attempts of one
-//! project as well, with `GetExecution` alone. It gives no right to begin, to submit a step, to cancel or to sign, and
-//! the session still needs the action `operation.read` from its own enrollment. A child session gets a random id, so a
+//! project as well, with `GetExecution`, and ask with `ResolveWorkflow` which manifest a version has at a commit. Both only
+//! read. It gives no right to begin, to submit a step, to cancel or to sign, and the session still needs the action
+//! `operation.read` from its own enrollment. It does not need `run.submit`. A child session gets a random id, so a
 //! delegated session never matches.
 
 // Plan: ctl-serial-queue-for-hosted-plan (forge plan §4.5, §4.9 step 7; `forge_core::attempt_proof`)

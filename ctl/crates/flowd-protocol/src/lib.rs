@@ -1410,8 +1410,8 @@ pub trait ExecutionBackend: Send + Sync {
     /// Read the authorized attempt state.
     fn get_attempt(&self, execution_id: OperationId) -> Result<AttemptRecord, ProtocolError>;
 
-    /// Whether the operator lets `session_id` read the attempts of `project_id` that it did not begin. It gives no
-    /// other right. A backend with no such list says no.
+    /// Whether the operator lets `session_id` read the attempts of `project_id` that it did not begin, and resolve the
+    /// project's workflow versions to compare them. It gives no other right. A backend with no such list says no.
     fn may_read_attempts(&self, _project_id: &str, _session_id: &str) -> bool {
         false
     }
