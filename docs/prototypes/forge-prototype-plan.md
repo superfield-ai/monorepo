@@ -171,8 +171,18 @@ Rust build caches are a large pain for a customer's CI. A `target/` folder is 7 
 8. **Big outputs are never kept.** Test binaries and executables end with the job.
 9. **Visible and metered.** The API reports store size, hit rate and the bytes each ticket added. Billing has no storage price today. A unit such as `gb-month` is allowed.
 
+**Built for the prototype, 23 December 2026. Ran on the demo, no test (`evidence/build-cache`).**
+
+- **How a job gets the store.** flowd's prototype step runtime binds the organization's store read-only into every step, binds a store of the attempt's own, and puts the wrapper in front of rustc. The customer's flow file says `cargo build --offline --locked` and nothing about a cache.
+- **What `job_mounts` protects, and how that is kept.** It refuses ticket jobs until FastEnv is at parity, because a job that can write the store can forge an entry for any key. The prototype keeps that with the read-only bind: the kernel refuses the write. A ticket's job that tried was refused, and the store's files did not change.
+- **Who fills it.** The worker opens one build for each new commit of trunk, on a clean checkout, and files one run of the landing workflow. ctl's program copies that build's store in, and refuses a commit that trunk no longer names. Item 5's strict rule stands: the candidate's own run is not reused as the warm build.
+- **How crates reach a build.** A step has no network. Canon's own proof vendors them (`ctl/docs/technical/rustc-cache.md`, `cargo vendor --versioned-dirs`), so the demo project does that. A registry mirror inside the forge is not built.
+- **Measured.** A project with 15 vendored public crates. The first build of trunk: 18 crates compiled, 84 step seconds, 24.7 MB added. A ticket that changed one file: 34 crates borrowed, 1 compiled, 6 step seconds, 117 kB written and removed. After 4 tickets and 5 builds of trunk the store held 24.7 MB, because entries of dead commits are freed. One target folder of the same project is 150 MB, so 4 tickets with one folder each would hold 600 MB.
+- **Metered.** The hourly meter counted the store. No price is in canon, so a demo price was loaded by hand: 10 minor units for a `gb-month`. No ledger row exists, because a whole unit is 10^9 bytes for 730 hours.
+
 **Limits to state.**
 
+- **Measured on the demo: a step's exit is slow.** FastEnv's exit waits from 30 seconds to 5 minutes on the loaded host, in the kernel, after the command ended. The step times above are the command's own.
 - **The filesystem decides the saving.** A hardlink cannot cross from the store's mount to the build folder's mount. So a free restore needs a reflink, which needs a host filesystem such as XFS or btrfs. On ext4 every hit is a copy at full size. The feature must prove a reflink between two volumes in one FastEnv job.
 - FastEnv's bounded scratch is a tmpfs. A build folder there costs memory, so the build folder must be a volume.
 - A proc macro that reads a file rustc does not list can cause a stale hit.
