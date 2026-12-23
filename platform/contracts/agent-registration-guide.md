@@ -227,7 +227,9 @@ It returns four things:
 4. **What this server does not have**, so that you do not search for it.
 
 The rule of this API: every forge reply carries `next`, the calls that make sense now, and `guide`, this path. A list
-whose own `next` is a page cursor carries them as `next_steps`. Every refusal carries `meaning` and `next`: what you
+whose own `next` is a page cursor carries them as `next_steps`. A list whose reply is a bare array, such as
+`GET /v1/projects`, keeps that shape: add `?with=next` and it comes as an object with `projects`, `next`, `next_steps`
+and `guide`. Every refusal carries `meaning` and `next`: what you
 can do yourself, as exact calls. Only when you can do nothing does it carry `who_must_act`. You are never asked to wait
 for somebody without being told who, and how to ask.
 

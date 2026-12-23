@@ -369,7 +369,8 @@ pub const ADVICE: &[Advice] = &[
     a("not_in_queue", "The ticket is not in the line.", &[h("queue.read", "the line"), h("queue.enter", "enter it")], None),
     a("no_candidate", "The queue holds no candidate for this ticket yet. It composes one for the head of the line, in a project whose queue runs.",
       &[h("queue.read", "where the ticket stands"), h("wait.retry", "read the candidate again in a moment")], None),
-    a("candidate_not_ready", "The candidate is not composed yet.", &[h("wait.retry", "read it again in a moment")], None),
+    a("candidate_not_ready", "The plan does not take this candidate yet. The detail is the plan's own reason. An open criterion is the usual one: tick every criterion of the ticket with what proves it, then send the call again with a new Idempotency-Key.",
+      &[h("tickets.read", "the ticket's criteria and its revision"), h("tickets.complete_criterion", "tick each open criterion"), h("queue.candidate", "the candidate and its runs")], None),
     a("candidate_not_green", "flowd did not show the plan service a passing run of this candidate. The detail is its reason.",
       &[h("queue.candidate", "read the candidate's runs"), h("ci.submit", "run the landing workflow on the candidate's commit")], None),
     a("candidate_name_taken", "Another candidate holds this name.", &[h("queue.read", "the line as it is now")], None),
@@ -599,14 +600,24 @@ const EDGE_OPERATIONS: &[&str] = &[
 
 /// [`after_success`] for a reply the edge wrote for `method` and `path`. `None` leaves the reply as it is: the forge is
 /// off, the call is none of [`EDGE_OPERATIONS`], or the reply says its steps already.
-pub fn after_edge_success(method: &str, path: &str, doc: &Value) -> Option<Value> {
-    if !forge_on() || !doc.is_object() || doc.get("guide").is_some() {
+pub fn after_edge_success(method: &str, path: &str, doc: &Value, with_next: bool) -> Option<Value> {
+    if !forge_on() || doc.get("guide").is_some() {
         return None;
     }
     let (op, named) = crate::api_catalog::member_operation(method, path)?;
     if !EDGE_OPERATIONS.contains(&op) {
         return None;
     }
+    // A list whose documented reply is a bare array stays one, unless the caller asks for the object.
+    let wrapped;
+    let doc = match (doc.is_array(), array_list(op)) {
+        (true, Some(key)) if with_next => {
+            wrapped = json!({ key: doc, "next": null });
+            &wrapped
+        }
+        _ if doc.is_object() => doc,
+        _ => return None,
+    };
     let from_path = |name: &str| named.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
     let from_doc = |name: &str| doc.get(name).and_then(Value::as_str);
     let known = Known {
@@ -618,6 +629,32 @@ pub fn after_edge_success(method: &str, path: &str, doc: &Value) -> Option<Value
     let mut out = doc.clone();
     after_success(op, &known, &mut out, true);
     Some(out)
+}
+
+/// The lists whose documented reply is a bare JSON array, with the key the array has in the object form.
+///
+/// Owner decision 16 wants `next` on every reply, and an array has no place for it. Decided from the catalog's own
+/// conventions, 23 December 2026: the documented shape stays, so no client breaks. `?with=next` answers the same list
+/// as the object every other list is: the array under its key, `next` as the cursor (null: these lists have one page),
+/// `next_steps` and `guide`. The plain reply names that form and the guide in two `Link` headers.
+/// Ran once on the forge demo, no test.
+const ARRAY_LISTS: &[(&str, &str)] = &[("projects.list", "projects")];
+
+fn array_list(op: &str) -> Option<&'static str> {
+    ARRAY_LISTS.iter().find(|(id, _)| *id == op).map(|(_, key)| *key)
+}
+
+/// The `Link` headers of a bare-array list's plain reply, or `None` for any other call.
+pub fn array_list_links(method: &str, path: &str) -> Option<Vec<String>> {
+    if !forge_on() {
+        return None;
+    }
+    let (op, _) = crate::api_catalog::member_operation(method, path)?;
+    array_list(op)?;
+    Some(vec![
+        format!("<{GUIDE_PATH}>; rel=\"help\""),
+        format!("<{path}?with=next>; rel=\"alternate\"; title=\"the same list as an object with next_steps\""),
+    ])
 }
 
 static FORGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -627,6 +627,8 @@ const ASKED: &[(&str, &str)] = &[
     ("My role is member. Am I the owner?", "Every agent is a member. The owner authority is the recovery key, which belongs to the person."),
     ("What is the Idempotency-Key?", "A header every command needs. Use a new UUID for a new command, and the same one to repeat a command whose reply you lost: a repeat changes nothing twice."),
     ("A list's next is null or a string.", "In a list, next is the cursor for the following page: pass it as ?after=. The calls to make next are then under next_steps."),
+    ("GET /v1/projects answers a bare array with no next.", "That is its documented shape. Add ?with=next and the same list comes as an object: projects, next (the cursor, null here), next_steps and guide. The plain reply names this in a Link header."),
+    ("queue.land answers candidate_not_ready.", "Read the detail. With open-criteria the ticket still has a criterion that is not ticked: tick it with tickets.complete_criterion and its evidence, then send queue.land again with a new Idempotency-Key."),
     ("A push to main is refused.", "In a project whose queue lands tickets, only a landing moves main: push a branch, open a ticket and enter the queue. In a project that started its own plan, main is yours to push."),
 ];
 

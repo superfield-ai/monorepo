@@ -170,6 +170,14 @@ fn next_steps_layer(forge: bool) -> Middleware {
             return next.run(req);
         }
         let (method, path) = (req.method().as_str().to_string(), req.path().to_string());
+        // `?with=next` on a list whose documented reply is a bare array (`next::ARRAY_LISTS`).
+        let with_next = req
+            .head
+            .uri
+            .query()
+            .unwrap_or("")
+            .split('&')
+            .any(|pair| pair == "with=next");
         Box::pin(async move {
             let res = next.run(req).await;
             let is_json = res
@@ -190,9 +198,21 @@ fn next_steps_layer(forge: bool) -> Middleware {
                     )
                 }
             };
-            let advised = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|doc| crate::next::after_edge_success(&method, &path, &doc));
+            let doc = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+            // A bare array keeps its documented shape. Its next steps are one call away, and two `Link` headers
+            // say where (RFC 8288): the guide, and the same list as an object.
+            if doc.as_ref().is_some_and(serde_json::Value::is_array) {
+                if let Some(links) = crate::next::array_list_links(&method, &path) {
+                    for link in links {
+                        if let Ok(value) = http::HeaderValue::from_str(&link) {
+                            parts.headers.append(header::LINK, value);
+                        }
+                    }
+                }
+            }
+            let advised = doc.and_then(|doc| {
+                crate::next::after_edge_success(&method, &path, &doc, with_next)
+            });
             let out = match advised {
                 Some(doc) => {
                     parts.headers.remove(header::CONTENT_LENGTH);
