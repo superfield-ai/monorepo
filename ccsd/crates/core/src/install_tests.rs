@@ -277,6 +277,7 @@ fn the_plan_names_each_control_and_runs_nothing() {
         Path::new("/srv/ccsd/store"),
         Path::new("/srv/ccsd/sock/ccsd.sock"),
         &default_programs(),
+        &PlanServices::default(),
     );
     // Pinned: the bytes printed before the seal host block was added, then it.
     let block = p
@@ -292,6 +293,131 @@ fn the_plan_names_each_control_and_runs_nothing() {
     }
     assert!(p.contains("useradd") && p.contains("LimitCORE=0"));
     assert!(!p.contains("sysctl -w") && !p.contains("sysctl --"));
+}
+
+/// The plan with these services, split into what they add to the plan without
+/// them: the lines, and the words at the end of the start line. It fails when
+/// anything else of the plan differs.
+fn added_by(services: &PlanServices) -> (String, String) {
+    let print = |s: &PlanServices| {
+        let (store, socket) = ("/srv/ccsd/store", "/srv/ccsd/sock/ccsd.sock");
+        let (store, socket) = (Path::new(store), Path::new(socket));
+        plan("ccsd", "ccsd-svc", store, socket, &default_programs(), s)
+    };
+    let (without, with) = (print(&PlanServices::default()), print(services));
+    let start = |p: &str| {
+        let line = p.lines().find(|l| l.contains("ExecStart=")).unwrap();
+        line.to_string()
+    };
+    let words = start(&with)
+        .strip_prefix(&start(&without))
+        .expect("the start line's own words changed")
+        .to_string();
+    let with = with.replace(&start(&with), &start(&without));
+    let (head, tail) = without
+        .split_once("# Then verify as the core user:")
+        .unwrap();
+    let lines = with
+        .strip_prefix(head)
+        .and_then(|p| p.strip_suffix(tail))
+        .and_then(|p| p.strip_suffix("# Then verify as the core user:"))
+        .unwrap_or_else(|| panic!("other lines changed: {with}"));
+    (lines.to_string(), words)
+}
+
+const DIR_LINES: &str = "\
+# services: ccsd-svc makes its sockets in a directory of its own, and core's group may enter it
+install -d -o ccsd-svc -g ccsd -m 0710 /srv/svc
+";
+const GROUP_LINES: &str = "\
+# This lasts: every process of ccsd-svc is in core's group, so keep core's files closed to it
+usermod -a -G ccsd ccsd-svc
+";
+const CHECKPOINT_LINES: &str = "\
+# Run as root each time the checkpoint store has bound its socket:
+#   chown ccsd-svc:ccsd /srv/svc/checkpoint.sock
+#   chmod 0660 /srv/svc/checkpoint.sock
+";
+const VERIFIER_LINES: &str = "\
+# Run as root each time core listens. The verifier reads the audit keys there:
+#   chmod 0660 /srv/ccsd/sock/ccsd.sock
+# The --audit-shipper file needs this field:
+#   \"verifier_uid\": <uid of ccsd-svc>
+";
+const VERIFIER_WORDS: &str = " --allow-uid <uid of ccsd-svc>";
+
+#[test]
+fn the_plan_prints_what_each_named_service_needs() {
+    let (lines, words) = added_by(&PlanServices {
+        seal: Some(Path::new("/srv/svc/seal.sock")),
+        sink: Some(Path::new("/srv/svc/sink.sock")),
+        verifier: Some(Path::new("/srv/svc/verifier.sock")),
+        checkpoint: Some(Path::new("/srv/svc/checkpoint.sock")),
+        shipper_args: &["cred".to_string(), "audit-shipper".to_string()],
+    });
+    assert_eq!(
+        lines,
+        format!("{DIR_LINES}{GROUP_LINES}{CHECKPOINT_LINES}{VERIFIER_LINES}\n")
+    );
+    assert_eq!(
+        words,
+        format!(
+            "{VERIFIER_WORDS} --audit-shipper-bin /usr/libexec/ccsd/ccsd-audit-shipper \
+--audit-shipper-arg cred --audit-shipper-arg audit-shipper \
+--audit-shipper-arg --sink-uid --audit-shipper-arg <uid of ccsd-svc>"
+        )
+    );
+}
+
+#[test]
+fn the_plan_prints_nothing_for_a_service_that_is_not_named() {
+    let none = PlanServices::default();
+    let seal = PlanServices {
+        seal: Some(Path::new("/srv/svc/seal.sock")),
+        ..none
+    };
+    let sink = PlanServices {
+        sink: Some(Path::new("/srv/svc/sink.sock")),
+        ..none
+    };
+    let verifier = PlanServices {
+        verifier: Some(Path::new("/srv/svc/verifier.sock")),
+        ..none
+    };
+    let checkpoint = PlanServices {
+        checkpoint: Some(Path::new("/srv/svc/checkpoint.sock")),
+        ..none
+    };
+    let group = format!("{DIR_LINES}{GROUP_LINES}\n");
+    assert_eq!(added_by(&seal), (group.clone(), String::new()));
+    let words = " --audit-shipper-bin /usr/libexec/ccsd/ccsd-audit-shipper \
+--audit-shipper-arg --sink-uid --audit-shipper-arg <uid of ccsd-svc>";
+    assert_eq!(added_by(&sink), (group, words.into()));
+    assert_eq!(
+        added_by(&verifier),
+        (
+            format!("{DIR_LINES}{GROUP_LINES}{VERIFIER_LINES}\n"),
+            VERIFIER_WORDS.into()
+        )
+    );
+    assert_eq!(
+        added_by(&checkpoint),
+        (format!("{DIR_LINES}{CHECKPOINT_LINES}\n"), String::new())
+    );
+    // Two directories, each made once.
+    let two = PlanServices {
+        checkpoint: Some(Path::new("/srv/other/checkpoint.sock")),
+        ..seal
+    };
+    let (lines, _) = added_by(&two);
+    let made: Vec<&str> = lines
+        .lines()
+        .filter(|l| l.starts_with("install -d "))
+        .collect();
+    assert_eq!(
+        made,
+        ["/srv/svc", "/srv/other"].map(|d| format!("install -d -o ccsd-svc -g ccsd -m 0710 {d}"))
+    );
 }
 
 #[test]

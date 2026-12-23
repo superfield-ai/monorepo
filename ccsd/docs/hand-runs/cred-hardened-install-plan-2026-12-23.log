@@ -1,0 +1,136 @@
+Hand run of melt/crates/melt-cli/tests/cred_hardened_install_hand_run.rs, 2026-12-23T21:56:34Z
+worktree /drive2/home/lucas/tmp/superfield-worktrees/monorepo/ccsd-install-plan at 5fb78ff722306a660afba0354fc5e8268fac0b73 with 0 changed files
+built from 5fb78ff722306a660afba0354fc5e8268fac0b73 with 0 changed files
+host kernel 6.8.0-147-generic; container flags: --rm --init --pull never --network none --user 0 --ulimit memlock=-1 --ulimit core=0 --tmpfs /srv/ccsd:rw,nosuid,nodev,noexec,mode=755,size=256m --tmpfs /srv/ccsd-exec:rw,nosuid,nodev,exec,mode=755,size=64m --tmpfs /w:rw,nosuid,nodev,noexec,mode=755,size=256m -v /usr/local/libexec/fastenv:/usr/local/libexec/fastenv:ro -v /drive2/home/lucas/tmp/monorepo-ci-user/ccsd-install-plan/target:/target:ro -w / -e CRED_HARDENED_CONTAINER=1 --entrypoint /target/debug/deps/cred_hardened_install_hand_run-a4bf09fbc2c9a8ff
+Not --privileged, no --device, no sudo. The container's root is the operator.
+
+running 6 tests
+test a_hardened_core_serves_an_import_publishes_a_checkpoint_and_gets_a_receipt ... plan line, exit 0: groupadd --system ccsd
+plan line, exit 0: groupadd --system ccsd-svc
+plan line, exit 0: useradd --system --no-create-home --shell /usr/sbin/nologin -g ccsd ccsd
+plan line, exit 0: useradd --system --no-create-home --shell /usr/sbin/nologin -g ccsd-svc ccsd-svc
+plan line, exit 0: install -d -o ccsd -g ccsd -m 0700 /srv/ccsd/store
+plan line, exit 0: install -d -o ccsd -g ccsd -m 0755 /srv/ccsd/sock
+plan line, exit 0: chown root:root /usr/local/bin/melt
+plan line, exit 0: chmod 0755 /usr/local/bin/melt
+plan line, exit 0: install -d -o ccsd-svc -g ccsd -m 0710 /w/run
+plan line, exit 0: usermod -a -G ccsd ccsd-svc
+plan comment line, exit 0: chown ccsd-svc:ccsd /w/run/checkpoint.sock
+plan comment line, exit 0: chmod 0660 /w/run/checkpoint.sock
+core Uid:	996	996	996	996
+core CapPrm:	0000000000000000
+core CapEff:	0000000000000000
+plan comment line, exit 0: chmod 0660 /srv/ccsd/sock/core.sock
+imported /db/one version 1 for UID 996, tier 1, provider prov-a
+ccsd-ctl: created the vault of the ccsd at /srv/ccsd/sock/core.sock
+
+checkpoint of store 4a650c220bf81a1ada582d8e7b59b8cb: 2 10aabf524680754203eeacee611ec33b71d46bc438cf35f6d18007d9a768add9
+
+audit status 200.93872ms after the import: AuditStatusWire { acknowledged: 3, head: 3, journal_percent: 0, health: 0, trust: 0 }
+---- core
+ccsd: remote identity: disabled, no gateway and no trust policy configured
+ccsd: seal: operator-seal-local
+ccsd: created store /srv/ccsd/store with store id 4a650c220bf81a1ada582d8e7b59b8cb
+ccsd: listening on /srv/ccsd/sock/core.sock with a runtime
+ccsd: audit shipper: started pid 81 (start 1)
+ccsd: refused request from peer uid=996 gid=996 pid=86 (pid advisory): Vault(NotInitialized)
+----
+---- seal-service
+ccsd-seal-service: public key 605e9106a846c88ece14691f89aa2420a0b206416c7d3257ca3953b99c2a9be0
+ccsd-seal-service: listening on /w/run/seal.sock
+----
+---- audit-sink
+ready
+----
+---- checkpoint-store
+key fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618
+ready
+----
+---- audit-verifier
+ready
+----
+ok
+test a_melt_that_core_owns_fails_the_check_and_the_start_and_makes_nothing ... core-service-uids: met
+store-dir-owner-mode: met
+socket-dir-owner-mode: met
+socket-file-mode: met
+memory-locking: met
+core-dumps-disabled: met
+no-capabilities: met
+restricted-mounts: met
+no-writable-executables: FAILED: /usr/local/bin/melt is owned by uid 996, it must belong to root
+egress-launcher: met
+ccsd-ctl: install check: 1 control(s) failed
+
+plan comment line, exit 0: chown ccsd-svc:ccsd /w/run/checkpoint.sock
+plan comment line, exit 0: chmod 0660 /w/run/checkpoint.sock
+---- core
+ccsd: hardened startup aborted, 1 control(s) not met (it never falls back to development): no-writable-executables: /usr/local/bin/melt is owned by uid 996, it must belong to root
+----
+---- seal-service
+ccsd-seal-service: public key 7abaeee7022f049800abb42ecd971021e544d8d43e6ba55b6d47136f81cc45de
+ccsd-seal-service: listening on /w/run/seal.sock
+----
+---- audit-sink
+ready
+----
+---- checkpoint-store
+key fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618
+ready
+----
+---- audit-verifier
+ready
+----
+ok
+test a_store_on_a_mount_without_noexec_fails_the_check_and_the_start_and_makes_nothing ... core-service-uids: met
+store-dir-owner-mode: met
+socket-dir-owner-mode: met
+socket-file-mode: met
+memory-locking: met
+core-dumps-disabled: met
+no-capabilities: met
+restricted-mounts: FAILED: the mount holding /srv/ccsd-exec/mount-store lacks noexec
+no-writable-executables: met
+egress-launcher: met
+ccsd-ctl: install check: 1 control(s) failed
+
+plan comment line, exit 0: chown ccsd-svc:ccsd /w/run/checkpoint.sock
+plan comment line, exit 0: chmod 0660 /w/run/checkpoint.sock
+---- core
+ccsd: hardened startup aborted, 1 control(s) not met (it never falls back to development): restricted-mounts: the mount holding /srv/ccsd-exec/mount-store lacks noexec
+----
+---- seal-service
+ccsd-seal-service: public key af98a743fecb4fdd448c0d1f3891a51ead7826469e25f221eba6f694634b9615
+ccsd-seal-service: listening on /w/run/seal.sock
+----
+---- audit-sink
+ready
+----
+---- checkpoint-store
+key fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618
+ready
+----
+---- audit-verifier
+ready
+----
+ok
+test check_program_is_met_for_the_service_user ... no-writable-executables: met
+
+ok
+test install_check_as_core_meets_all_ten_controls ... core-service-uids: met
+store-dir-owner-mode: met
+socket-dir-owner-mode: met
+socket-file-mode: met
+memory-locking: met
+core-dumps-disabled: met
+no-capabilities: met
+restricted-mounts: met
+no-writable-executables: met
+egress-launcher: met
+
+ok
+test the_plans_lines_make_the_users_the_directories_and_a_root_owned_melt ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.40s
+
+run exit 0; log /drive2/home/lucas/tmp/superfield-auto-s5/install-plan/final.log

@@ -7,19 +7,39 @@
 //! `check-program` reads one program file, for a host with no store, such as
 //! the seal host.
 
-use crate::install::{self, HostFacts, PlanPrograms, RealFacts, Spec};
+use crate::install::{self, HostFacts, PlanPrograms, PlanServices, RealFacts, Spec};
 use crate::shipper::{sibling_path, SHIPPER_PROGRAM};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "install plan --core-user NAME --service-user NAME --store-dir DIR \
 --socket PATH [--ccsd PATH] [--ccsd-arg ARG ...] [--audit-shipper-bin PATH] [--ctl PATH] \
-[--ctl-arg ARG ...] | install check --service-uid UID --store-dir DIR --socket PATH \
+[--ctl-arg ARG ...] [--seal-socket PATH] [--audit-sink-socket PATH [--audit-shipper-arg ARG ...]] \
+[--audit-verifier-socket PATH] [--checkpoint-socket PATH] | install check --service-uid UID --store-dir DIR --socket PATH \
 [--audit-shipper-bin PATH] [--pg-broker-bin PATH] [--proxy-bin PATH] [--monitor-bin PATH] | \
 install check-program [--program PATH]";
 
 /// The flags of `install check` that name a child role's program, besides
 /// `--audit-shipper-bin`. A role with no flag is not inspected.
 const ROLE_FLAGS: [&str; 3] = ["--pg-broker-bin", "--proxy-bin", "--monitor-bin"];
+
+/// Every flag of `install plan`. Another is refused: a misspelled socket flag
+/// would silently drop the lines of its service.
+const PLAN_FLAGS: [&str; 14] = [
+    "--core-user",
+    "--service-user",
+    "--store-dir",
+    "--socket",
+    "--ccsd",
+    "--ccsd-arg",
+    "--audit-shipper-bin",
+    "--audit-shipper-arg",
+    "--ctl",
+    "--ctl-arg",
+    "--seal-socket",
+    "--audit-sink-socket",
+    "--audit-verifier-socket",
+    "--checkpoint-socket",
+];
 
 /// Why a command failed: a usage error (exit 2) or a failed control (exit 1).
 pub enum Failure {
@@ -91,7 +111,44 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     }
 }
 
+/// The socket of a service, when its flag is given. The service user makes it,
+/// so it cannot be in core's socket directory, where only core makes a file.
+fn service_socket<'a>(f: &'a Flags, flag: &str, core: &str) -> Result<Option<&'a Path>, Failure> {
+    let Some(p) = f.not_empty(flag)?.map(Path::new) else {
+        return Ok(None);
+    };
+    if !p.is_absolute() || p.file_name().is_none() {
+        return Err(Failure::Usage(format!(
+            "{flag} needs the absolute path of a socket"
+        )));
+    }
+    let core = std::path::absolute(core).map_err(|e| Failure::Usage(e.to_string()))?;
+    if p.parent() == core.parent() {
+        return Err(Failure::Usage(format!(
+            "{flag} is in the directory of core's socket, where the service user can make no file"
+        )));
+    }
+    Ok(Some(p))
+}
+
 fn plan(f: &Flags) -> Result<(), Failure> {
+    if let Some((k, _)) = f.0.iter().find(|(k, _)| !PLAN_FLAGS.contains(&k.as_str())) {
+        return Err(Failure::Usage(format!("install plan does not take {k}")));
+    }
+    let core_socket = f.need("--socket")?;
+    let shipper_args = f.words("--audit-shipper-arg")?;
+    let services = PlanServices {
+        seal: service_socket(f, "--seal-socket", core_socket)?,
+        sink: service_socket(f, "--audit-sink-socket", core_socket)?,
+        verifier: service_socket(f, "--audit-verifier-socket", core_socket)?,
+        checkpoint: service_socket(f, "--checkpoint-socket", core_socket)?,
+        shipper_args: &shipper_args,
+    };
+    if services.sink.is_none() && !shipper_args.is_empty() {
+        return Err(Failure::Usage(
+            "--audit-shipper-arg needs --audit-sink-socket".into(),
+        ));
+    }
     let (ccsd_args, ctl_args) = (f.words("--ccsd-arg")?, f.words("--ctl-arg")?);
     let programs = PlanPrograms {
         ccsd: Path::new(f.get("--ccsd").unwrap_or("/usr/libexec/ccsd/ccsd")),
@@ -106,8 +163,9 @@ fn plan(f: &Flags) -> Result<(), Failure> {
             f.need("--core-user")?,
             f.need("--service-user")?,
             Path::new(f.need("--store-dir")?),
-            Path::new(f.need("--socket")?),
+            Path::new(core_socket),
             &programs,
+            &services,
         )
     );
     Ok(())

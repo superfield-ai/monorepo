@@ -346,6 +346,41 @@ fn install_plan_refuses_an_empty_leading_argument_by_name() {
     }
 }
 
+/// The service user makes its sockets, so none can be in core's directory. A
+/// flag the plan does not know must not silently drop a service's lines.
+#[test]
+fn install_plan_refuses_a_service_socket_core_does_not_reach() {
+    let refused = |flag: &str, value: &str, why: &str| {
+        let base = "plan --core-user ccsd --service-user ccsd-svc --store-dir /srv/ccsd/store \
+                    --socket /srv/ccsd/sock/ccsd.sock";
+        let mut args: Vec<&str> = base.split_whitespace().collect();
+        args.extend([flag, value]);
+        let (status, out, e) = install(&args);
+        assert_eq!((status, out.as_str()), (Some(2), ""), "{flag} {value}: {e}");
+        assert!(e.contains(why), "{flag} {value}: {e}");
+    };
+    for flag in [
+        "--seal-socket",
+        "--audit-sink-socket",
+        "--audit-verifier-socket",
+        "--checkpoint-socket",
+    ] {
+        refused(
+            flag,
+            "run/s.sock",
+            &format!("{flag} needs the absolute path"),
+        );
+        let same = format!("{flag} is in the directory of core's socket");
+        for p in ["/srv/ccsd/sock/s.sock", "/srv//ccsd/./sock/s.sock"] {
+            refused(flag, p, &same);
+        }
+    }
+    let unknown = "install plan does not take --seal-sokcet";
+    refused("--seal-sokcet", "/srv/svc/s.sock", unknown);
+    let alone = "--audit-shipper-arg needs --audit-sink-socket";
+    refused("--audit-shipper-arg", "cred", alone);
+}
+
 #[test]
 fn install_plan_prints_commands_and_changes_nothing() {
     let (_t, store, sock) = dirs(0o700);

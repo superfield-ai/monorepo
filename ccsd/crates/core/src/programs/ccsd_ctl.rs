@@ -307,6 +307,8 @@ const USAGE: &str = "usage:
   ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
   ccsd-ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH [--ccsd PATH]
            [--ccsd-arg ARG ...] [--audit-shipper-bin PATH] [--ctl PATH] [--ctl-arg ARG ...]
+           [--seal-socket PATH] [--audit-sink-socket PATH [--audit-shipper-arg ARG ...]]
+           [--audit-verifier-socket PATH] [--checkpoint-socket PATH]
   ccsd-ctl install check --service-uid UID --store-dir DIR --socket PATH [--audit-shipper-bin PATH]
            [--pg-broker-bin PATH] [--proxy-bin PATH] [--monitor-bin PATH]
   ccsd-ctl install check-program [--program PATH]
