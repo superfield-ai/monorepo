@@ -8,6 +8,7 @@
 #   lane     — unknown with no scripts/ci-scope.sh, else what that script prints;
 #   off      — CI_LEDGER=off appends nothing, and so does a forgectl CI run with no CI_LEDGER_FILE;
 #   nested   — a gate script a step runs records nothing of its own;
+#   host reuse — a step a host run reuses from its own proof reads reused;
 #   outcome  — a failed step reads fail, a step a signal cut off reads killed, and a run whose tree changed reads void,
 #              each with the run's exit code kept;
 #   readonly — a ledger that cannot be written gives one warning and keeps the exit code;
@@ -30,7 +31,8 @@ fail() {
   exit 1
 }
 unset CI_LEDGER CI_LEDGER_JOB CI_TRUNK CI_LANES CI_FULL FORGECTL_CI_REPORT GATE_PROOF_DIR GATE_TREE_ID GATE_IMAGE_ID
-export HOME="$T/home" CI_LEDGER_FILE="$T/ledger/ledger.tsv"
+# Host proofs are off, so each host run runs its steps. The `host reuse` case turns them on.
+export HOME="$T/home" CI_LEDGER_FILE="$T/ledger/ledger.tsv" CI_HOST_PROOFS=off
 L=$CI_LEDGER_FILE
 W="$T/wt"
 mkdir -p "$HOME" "$T/bin" "$W/scripts"
@@ -88,6 +90,18 @@ want host unknown fast "alpha|ran|ok" "beta two|ran|ok" "gamma|ran|ok" || fail h
 same_seconds || fail "host: the seconds differ from the end markers"
 [ "$(sed -n 1p "$L" | cut -f 7)" -ge 1 ] || fail "host: the first step took a second and the line says none"
 echo "ok: host"
+
+# host reuse: a step a host run reuses from its own proof reads reused, not ran.
+if [ ! -e /.dockerenv ]; then
+  for tool in rustc cargo; do printf '#!/bin/sh\necho stub\n' >"$T/bin/$tool" && chmod +x "$T/bin/$tool"; done
+  in_w CI_HOST_PROOFS=on bash scripts/ci-gates.sh fast
+  rm "$L"
+  in_w CI_HOST_PROOFS=on bash scripts/ci-gates.sh fast
+  [ "$rc" = 0 ] || fail "host reuse: exit $rc: $(cat "$T/err")"
+  want "host reuse" unknown fast "alpha|reused|ok" "beta two|ran|ok" "gamma|ran|ok" || fail "host reuse"
+  rm "$T/bin/rustc" "$T/bin/cargo"
+fi
+echo "ok: host reuse"
 
 for lane in docs code; do
   rm "$L"
