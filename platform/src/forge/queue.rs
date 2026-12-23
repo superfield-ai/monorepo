@@ -48,6 +48,10 @@ pub struct QueuedCandidate {
     /// What merged the tickets, as ctl recorded it: `plain-git` or `sharp`. Empty when the plan service did not say.
     #[serde(default)]
     pub composer: String,
+    /// False when the candidate has not landed and can no longer land: a ticket of it left the line or entered again
+    /// at another commit. True when the plan service did not say.
+    #[serde(default = "yes")]
+    pub current: bool,
 }
 
 /// What a composition did.
@@ -505,4 +509,8 @@ pub(super) fn unbuilt() -> ForgeError {
         "ctl-serial-queue-for-hosted-plan and ctl-shared-batch-and-queue-records",
     )
     .into()
+}
+
+fn yes() -> bool {
+    true
 }

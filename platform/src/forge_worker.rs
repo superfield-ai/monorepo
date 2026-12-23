@@ -971,6 +971,18 @@ impl Forge {
                         // Intent: an agent lands from this one read: `queue.land` takes `candidate_oid` and the
                         //         `request_id` of a run with `lands`. A browser keeps the short ids and gets no run id.
                         // Status: implemented, compile only, untested.
+                        // Found on the demo, 23 December 2026: a ticket that entered again showed its old candidate
+                        // with a run that `lands` for about 30 seconds, and `queue.land` then refused it.
+                        let stale = !c.landed && !c.current;
+                        let mut runs = runs;
+                        if stale {
+                            for run in &mut runs {
+                                run["lands"] = false.into();
+                            }
+                            doc["stale"] = true.into();
+                            doc["green_by_receipt"] = false.into();
+                            doc["waiting"] = "This candidate is of an earlier entry of the ticket and lands nothing: the ticket left the line, or entered again at another commit. The queue composes a new candidate when the ticket is at the head of the line. Read this again until candidate_oid changes.".into();
+                        }
                         if who.agent.is_some() {
                             doc["candidate_oid"] = c.candidate_oid.as_str().into();
                             doc["trunk_oid"] = c.trunk_oid.as_str().into();

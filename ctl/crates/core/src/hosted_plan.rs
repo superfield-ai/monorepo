@@ -667,6 +667,15 @@ pub struct HostedCandidate {
     /// service that does not send it means plain git.
     #[serde(default = "plain_git")]
     pub composer: String,
+    /// False for a candidate that can no longer land as it is: it has not landed, and a ticket of it left the line
+    /// or entered again at another commit. The queue composes a new one when the ticket is at the head. An older
+    /// service that does not send the field means true.
+    #[serde(default = "yes")]
+    pub current: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn plain_git() -> String {
@@ -1151,5 +1160,12 @@ pub fn candidate_of(db: &Database, name: &str) -> Option<HostedCandidate> {
             .composer
             .clone()
             .unwrap_or_else(plain_git),
+        // The same rule `queue.land` refuses by (`line_changed`): each ticket is in the line at the commit merged.
+        current: batch.state == crate::batches::BatchState::Landed
+            || batch.members.iter().all(|m| {
+                db.merge_queue
+                    .iter()
+                    .any(|e| e.feature_id == m.id && e.branch_sha == m.branch_sha)
+            }),
     })
 }

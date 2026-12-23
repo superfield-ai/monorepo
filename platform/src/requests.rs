@@ -528,8 +528,11 @@ pub fn scrub_secrets_and_paths(input: &str) -> String {
                     continue;
                 }
             }
-            words_out.push(bytes[idx] as char);
-            idx += 1;
+            // One whole character, never one byte: a byte cast to a char turns every character outside ASCII into
+            // two or three wrong ones (a dash in a plan refusal read `â` on the demo, 23 December 2026).
+            let ch = line_str[idx..].chars().next().unwrap_or('\u{fffd}');
+            words_out.push(ch);
+            idx += ch.len_utf8();
         }
 
         final_out.push_str(&words_out);

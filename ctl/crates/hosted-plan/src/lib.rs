@@ -1062,6 +1062,21 @@ fn admit(
         ));
     }
     take_pass(db, &record, attempt, Some(now), now)?;
+    // Plan: forge prototype, checklist "Next, in order" item 1 (found on the demo, 23 December 2026)
+    // Intent: a ticket whose branch is behind trunk lands from the queue. The local loop's `branch-behind` keeps a
+    //         run off a stale base. Here the candidate is the merge of trunk and the tickets, so the candidate holds
+    //         trunk even when a ticket's branch does not, and `run-stale` below refuses one that trunk moved past.
+    // Approach: `queue.enter` syncs the branch and records `branch_behind` as of that moment. A candidate that
+    //           descends from trunk answers it for every member, so the flag is cleared before the reasons are read.
+    //           Before this a ticket that entered after trunk moved got a green candidate that could never land.
+    // Status: implemented, compile only, untested. Ran once on the development host's demo.
+    if forge_git::git_is_ancestor(&trunk, candidate) {
+        for id in &tickets {
+            if let Some(feature) = db.features.get_mut(id) {
+                feature.branch_behind = false;
+            }
+        }
+    }
     let refusals = batch::batch_refusals(db, &name);
     if !refusals.is_empty() {
         let detail = refusals.join("; ");
