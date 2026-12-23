@@ -1,7 +1,7 @@
 //! The CCSD stage of `melt dev`: its golden policies and refusals, which start no process, and its setup, renewal,
-//! password scan and teardown against the real `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service`, built with
-//! `cargo build -p ccsd-core --bins` into this test's target dir, and a real Postgres (`melt_runtime::testpg`). No
-//! fastenv server runs here (`fastenv` is `None`). Advisory developer-host or CI-image evidence, never
+//! password scan and teardown against the real `melt` program as `melt cred core`, `ctl`, `pg-broker` and
+//! `seal-service`, built with cargo into this test's target dir ([`melt_program`]), and a real Postgres
+//! (`melt_runtime::testpg`). No fastenv server runs here (`fastenv` is `None`). Advisory developer-host or CI-image evidence, never
 //! protected-runner proof.
 
 use super::*;
@@ -28,15 +28,14 @@ thread_local! {
     static LEAK: Cell<bool> = const { Cell::new(false) };
     /// Each program the stage started, with its arguments and environment.
     static SPAWNED: RefCell<Vec<Spawned>> = const { RefCell::new(Vec::new()) };
-    /// The `PATH` the stage finds its programs on, when a test sets one.
-    static SEARCH: RefCell<Option<OsString>> = const { RefCell::new(None) };
 }
 
-/// One program the stage started: its name, and every byte of its arguments and environment, as it was given them
-/// and as `/proc` shows them right after it started.
+/// One program the stage started: its executable, and every byte of its arguments and environment, as it was given
+/// them and as `/proc` shows them right after it started.
 #[derive(Clone)]
 struct Spawned {
-    program: String,
+    /// `None` when it had ended already.
+    exe: Option<PathBuf>,
     given: Vec<u8>,
     cmdline: Vec<u8>,
     environ: Vec<u8>,
@@ -71,15 +70,10 @@ pub(super) fn spawned(cmd: &Command, pid: u32) {
         given.push(b'=');
         given.extend(value.unwrap_or_default().as_encoded_bytes());
     }
-    let program = Path::new(cmd.get_program())
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
     let proc = |file: &str| fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
     SPAWNED.with(|s| {
         s.borrow_mut().push(Spawned {
-            program,
+            exe: fs::read_link(format!("/proc/{pid}/exe")).ok(),
             given,
             cmdline: proc("cmdline"),
             environ: proc("environ"),
@@ -87,29 +81,69 @@ pub(super) fn spawned(cmd: &Command, pid: u32) {
     });
 }
 
-/// The `PATH` of a test's stage: the one it set, else the built CCSD programs' directory.
-pub(super) fn search_path() -> OsString {
-    SEARCH
-        .with(|s| s.borrow().clone())
-        .unwrap_or_else(|| ccsd_bins().into())
+/// The variable that names a built `melt` to a test this test binary runs again in a process of its own.
+const MELT_VAR: &str = "MELT_TEST_DEV_CCSD_MELT";
+
+/// The target directory this test binary is in.
+fn target_dir() -> PathBuf {
+    // `<target>/<profile>/deps/melt-<hash>`.
+    let exe = std::env::current_exe().expect("this test binary");
+    exe.ancestors()
+        .nth(3)
+        .expect("a target directory")
+        .to_path_buf()
 }
 
-/// `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service`, built once into the target directory this test binary is in.
+/// Where [`melt_program`] is.
+fn melt_path() -> PathBuf {
+    std::env::var_os(MELT_VAR).map_or_else(
+        || target_dir().join("melt-program/debug/melt"),
+        PathBuf::from,
+    )
+}
+
+/// The `melt` program the stage starts, built once with cargo into `<target>/melt-program`. The compiled crates are
+/// shared with this test binary's build. The program is not at `<target>/debug/melt`: cargo would replace the one
+/// there, which another test may run, whenever the two builds differ in a dependency's features.
+pub(super) fn melt_program() -> &'static Path {
+    static MELT: OnceLock<PathBuf> = OnceLock::new();
+    MELT.get_or_init(|| {
+        let melt = melt_path();
+        if std::env::var_os(MELT_VAR).is_none() {
+            let target = target_dir();
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "-q", "-p", "melt-cli", "--bin", "melt"])
+                .arg("--target-dir")
+                .arg(target.join("melt-program"))
+                .env("CARGO_BUILD_BUILD_DIR", &target)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .status()
+                .expect("run cargo build for the melt program");
+            assert!(
+                status.success(),
+                "cargo build -p melt-cli --bin melt failed"
+            );
+        }
+        assert!(melt.is_file(), "no {}", melt.display());
+        melt
+    })
+}
+
+/// CCSD's own `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service`, for the scheduler tests, built once into
+/// the target directory this test binary is in. The stage starts none of them.
 pub(crate) fn ccsd_bins() -> &'static Path {
     static BINS: OnceLock<PathBuf> = OnceLock::new();
     BINS.get_or_init(|| {
-        // `<target>/<profile>/deps/melt-<hash>`.
-        let exe = std::env::current_exe().expect("this test binary");
-        let target = exe.ancestors().nth(3).expect("a target directory");
+        let target = target_dir();
         let status = Command::new(env!("CARGO"))
             .args(["build", "-q", "-p", "ccsd-core", "--bins", "--target-dir"])
-            .arg(target)
+            .arg(&target)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .status()
             .expect("run cargo build for the ccsd programs");
         assert!(status.success(), "cargo build -p ccsd-core --bins failed");
         let bins = target.join("debug");
-        for program in PROGRAMS {
+        for program in ["ccsd", "ccsd-ctl", "ccsd-pg-broker", "ccsd-seal-service"] {
             assert!(bins.join(program).is_file(), "no {program} was built");
         }
         bins
@@ -133,7 +167,7 @@ impl TestSeal {
             dir.join("seal.log"),
         );
         let mut child = daemon(
-            &ccsd_bins().join("ccsd-seal-service"),
+            Command::new(ccsd_bins().join("ccsd-seal-service")),
             &[
                 OsStr::new("--dir"),
                 key_dir.as_os_str(),
@@ -258,16 +292,30 @@ fn pids() -> impl Iterator<Item = u32> {
         .filter_map(|e| e.file_name().to_str()?.parse().ok())
 }
 
-/// Every live `ccsd` or `ccsd-pg-broker` whose arguments name a path under `root`.
+/// Every live core or broker of the stage whose arguments name a path under `root`.
 fn ccsd_processes(root: &Path) -> Vec<(u32, String)> {
+    role_processes(root, &["core", "pg-broker"])
+}
+
+/// Every live seal service of the stage whose arguments name a path under `root`.
+fn seal_processes(root: &Path) -> Vec<(u32, String)> {
+    role_processes(root, &["seal-service"])
+}
+
+/// Every live `melt cred --no-settings ROLE` of one of `roles` whose arguments name a path under `root`.
+fn role_processes(root: &Path, roles: &[&'static str]) -> Vec<(u32, String)> {
+    let melt = melt_path().display().to_string();
+    let starts: Vec<String> = roles
+        .iter()
+        .map(|role| format!("{melt}\0{}\0", leading_words(role).join("\0")))
+        .collect();
     // With the slash, so the root `a-1` never takes the processes of `a-11`.
     let under = format!("{}/", root.display());
     pids()
         .filter_map(|pid| {
             let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
             let line = String::from_utf8_lossy(&raw);
-            let program = line.split('\0').next()?.rsplit('/').next()?;
-            (["ccsd", "ccsd-pg-broker"].contains(&program) && line.contains(&under))
+            (starts.iter().any(|s| line.starts_with(s)) && line.contains(&under))
                 .then(|| (pid, line.replace('\0', " ")))
         })
         .collect()
@@ -504,8 +552,6 @@ fn refuses_team_policy_file() {
 
 #[test]
 fn refusals() {
-    // No program is found, so a fixture that passed every refusal would start nothing and say so.
-    SEARCH.with(|s| *s.borrow_mut() = Some(OsString::new()));
     let refused_with = |root: &Root, spec: &Spec, cause: &[&str]| {
         let before = root.entries("");
         let why = refusal(setup(spec, &root.0, me(), None));
@@ -577,9 +623,10 @@ fn refusals() {
     );
     assert!(!root.0.join("ccsd").exists());
     drop(listener);
-    // With the listener gone, and a stale socket file left, only the missing programs are left to refuse.
-    let why = refused_with(&root, &admin, &["ccsd: ccsd is not on PATH"]);
-    assert!(!root.0.join("ccsd").exists(), "{why}");
+    // With the listener gone, and a stale socket file left, nothing is left to refuse, and the check starts nothing.
+    let passed = check(&admin, &root.0, None).unwrap_or_else(|e| panic!("{e}"));
+    assert!(passed.is_some());
+    assert!(!root.0.join("ccsd").exists());
 
     // The refusals the stage adds: a socket reached through a symlink, a broker endpoint outside the root, one
     // admin endpoint named for two databases, and two scram_verifier jobs that disagree.
@@ -856,7 +903,7 @@ fn password_scan(root: &Path, password: &[u8]) -> Vec<String> {
             ("environ", &s.environ),
         ] {
             if holds(bytes, password) {
-                found.push(format!("{what} of {}", s.program));
+                found.push(format!("{what} of {}", role_of(&s)));
             }
         }
     }
@@ -889,19 +936,18 @@ fn scanned(leak: bool) -> Found {
     let password = PASSWORD
         .with(|p| p.borrow_mut().take())
         .expect("the stage made a password");
-    // The scan covers ccsd, ccsd-ctl and each broker.
-    let mut programs: Vec<String> =
-        SPAWNED.with(|s| s.borrow().iter().map(|s| s.program.clone()).collect());
-    programs.sort();
+    // The scan covers every role.
+    let mut roles: Vec<String> = starts().into_iter().map(|(role, _)| role).collect();
+    roles.sort();
     assert_eq!(
-        programs,
+        roles,
         [
-            "ccsd",
-            "ccsd-ctl",
-            "ccsd-pg-broker",
-            "ccsd-pg-broker",
-            "ccsd-pg-broker",
-            "ccsd-seal-service"
+            "core",
+            "ctl",
+            "pg-broker",
+            "pg-broker",
+            "pg-broker",
+            "seal-service"
         ]
     );
     assert_eq!(ccsd_processes(&root.0).len(), 4);
@@ -931,20 +977,6 @@ fn scanned(leak: bool) -> Found {
     found
 }
 
-/// Every live `ccsd-seal-service` whose arguments name a path under `root`.
-fn seal_processes(root: &Path) -> Vec<(u32, String)> {
-    let under = format!("{}/", root.display());
-    pids()
-        .filter_map(|pid| {
-            let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-            let line = String::from_utf8_lossy(&raw);
-            let program = line.split('\0').next()?.rsplit('/').next()?;
-            (program == "ccsd-seal-service" && line.contains(&under))
-                .then(|| (pid, line.replace('\0', " ")))
-        })
-        .collect()
-}
-
 /// The arguments one spawned program was given, word by word.
 fn words(s: &Spawned) -> Vec<String> {
     s.given
@@ -953,8 +985,168 @@ fn words(s: &Spawned) -> Vec<String> {
         .collect()
 }
 
+/// The role a program of the stage was started as, the word after `cred --no-settings`.
+fn role_of(s: &Spawned) -> String {
+    words(s).get(3).cloned().unwrap_or_default()
+}
+
+/// Each program the stage started, in order: its role, and its arguments after the leading words.
+fn starts() -> Vec<(String, Vec<String>)> {
+    let spawned = SPAWNED.with(|s| s.borrow().clone());
+    spawned
+        .iter()
+        .map(|s| (role_of(s), words(s).split_off(4)))
+        .collect()
+}
+
+/// The stage as `melt dev` sets it up beside a server: the receipt key first, then the rest.
+fn stand_from_the_receipt_key(spec: &Spec, root: &Path) -> CcsdGuard {
+    SPAWNED.with(|s| s.borrow_mut().clear());
+    receipt_issuer(root).unwrap_or_else(|e| panic!("{e}"));
+    stand(spec, root)
+}
+
+/// Every process the stage starts is the `melt` program, and its first two arguments are `cred --no-settings`. No
+/// broker needs the database server to run.
+#[test]
+fn the_stage_runs_every_role_as_the_melt_program() {
+    let root = Root::new();
+    let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
+    let guard = stand_from_the_receipt_key(&spec, &root.0);
+    let melt = fs::canonicalize(melt_program()).unwrap();
+    let spawned: Vec<Spawned> = SPAWNED.with(|s| s.borrow().clone());
+    for s in &spawned {
+        let words = words(s);
+        assert_eq!(
+            words[..3],
+            [&*melt_program().to_string_lossy(), "cred", "--no-settings"],
+            "{words:?}"
+        );
+        // `ctl` ends by itself, so it may be gone before its executable is read.
+        match &s.exe {
+            Some(exe) => assert_eq!(*exe, melt, "{words:?}"),
+            None => assert_eq!(words[3], "ctl", "{words:?}"),
+        }
+    }
+    assert_eq!(guard.brokers.len(), 3, "one broker per admin endpoint");
+    let roles: Vec<String> = spawned.iter().map(role_of).collect();
+    assert_eq!(
+        roles,
+        [
+            "ctl",
+            "seal-service",
+            "core",
+            "ctl",
+            "pg-broker",
+            "pg-broker",
+            "pg-broker"
+        ]
+    );
+    assert!(guard.teardown().is_empty());
+}
+
+/// With an empty `PATH` nothing is refused and the stage stands. A process has one `PATH`, so this test binary runs
+/// the test again in a process of its own.
+#[test]
+fn the_stage_needs_no_ccsd_program_on_path() {
+    if std::env::var_os(MELT_VAR).is_none() {
+        let name = "dev_ccsd::tests::the_stage_needs_no_ccsd_program_on_path";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env_clear()
+            .env("HOME", std::env::var_os("HOME").expect("HOME"))
+            .env("PATH", "")
+            .env(MELT_VAR, melt_program())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{}: {text}",
+            out.status
+        );
+        return;
+    }
+    assert_eq!(std::env::var_os("PATH"), Some(OsString::new()));
+    let root = Root::new();
+    let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
+    assert!(matches!(check(&spec, &root.0, None), Ok(Some(_))));
+    let guard = stand(&spec, &root.0);
+    ready_store_id();
+    assert!(applied_epoch_one(), "{:?}", lines());
+    assert_eq!(guard.brokers.len(), 3);
+    for broker in &guard.brokers {
+        assert!(
+            UnixStream::connect(&broker.socket).is_ok(),
+            "{}",
+            broker.socket.display()
+        );
+    }
+    assert!(guard.teardown().is_empty());
+}
+
+/// Each role's arguments, after the leading words, are the ones the stage gave CCSD's own programs before it started
+/// the `melt` program (taken from the code at 70f925d3b). The key and the identifiers made in a run are `*`.
+#[test]
+fn the_argument_lists_are_unchanged() {
+    let root = Root::new();
+    let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
+    let guard = stand_from_the_receipt_key(&spec, &root.0);
+    let got: Vec<(String, Vec<String>)> = starts()
+        .into_iter()
+        .map(|(role, mut args)| {
+            for i in 1..args.len() {
+                let digits = match args[i - 1].as_str() {
+                    "--seal-service-key" => 64,
+                    "--session-id" | "--incarnation-id" => 32,
+                    _ => continue,
+                };
+                let hex = args[i].bytes().all(|b| b.is_ascii_hexdigit());
+                assert!(hex && args[i].len() == digits, "{}: {args:?}", args[i - 1]);
+                args[i] = "*".into();
+            }
+            (role, args)
+        })
+        .collect();
+    assert!(guard.teardown().is_empty());
+    let broker = |dir: &str, number: u16, database: &str| {
+        format!(
+            "pg-broker --core-socket @ROOT@/ccsd.sock --broker-uid @UID@ --session-id * --incarnation-id * \
+             --socket-dir @ROOT@/pg/{dir} --socket-number {number} --upstream 127.0.0.1:6543 --path /melt/db/postgres \
+             --database {database} --role postgres --scope connect"
+        )
+    };
+    let fixture = [
+        "ctl receipt-key create @ROOT@/ccsd/receipt.key".to_owned(),
+        "seal-service --dir @ROOT@/ccsd/seal --socket @ROOT@/ccsd/seal.sock".to_owned(),
+        "core --socket @ROOT@/ccsd.sock --allow-uid @UID@ --store @ROOT@/ccsd/store --create-store --admin @UID@ \
+         --pg-broker @UID@=melt-pg --seal-service @ROOT@/ccsd/seal.sock --seal-service-uid @UID@ \
+         --seal-service-key * --rotation-provider melt-pg"
+            .to_owned(),
+        "ctl --socket @ROOT@/ccsd.sock policy apply @ROOT@/ccsd/policy.json".to_owned(),
+        broker("health", 6551, "postgres"),
+        broker("rotadm", 6552, "app"),
+        broker("seed", 6553, "seed"),
+    ];
+    let want: Vec<(String, Vec<String>)> = fixture
+        .iter()
+        .map(|line| {
+            let line = line
+                .replace("@ROOT@", &root.0.display().to_string())
+                .replace("@UID@", &me().to_string());
+            let mut words = line.split(' ').map(str::to_owned);
+            (words.next().expect("a role"), words.collect())
+        })
+        .collect();
+    assert_eq!(got, want);
+}
+
 /// No software seal is left (feature `ccsd-software-seal-retired`, ccsd ADR 0022): `melt dev` starts
-/// `ccsd-seal-service` under the run root first, and `ccsd` with `--seal-service`, `--seal-service-uid` and the
+/// the seal service under the run root first, and core with `--seal-service`, `--seal-service-uid` and the
 /// service's `--seal-service-key`. No KEK file is under `<root>/ccsd/store`, and the teardown leaves no `<root>/ccsd`
 /// and no seal service. No broker needs the database server to run.
 #[test]
@@ -966,12 +1158,12 @@ fn melt_dev_seals_ccsd_with_a_local_seal_service() {
     let spawned: Vec<Spawned> = SPAWNED.with(|s| s.borrow().clone());
     let seal_at = spawned
         .iter()
-        .position(|s| s.program == "ccsd-seal-service")
-        .expect("a ccsd-seal-service start");
+        .position(|s| role_of(s) == "seal-service")
+        .expect("a seal service start");
     let ccsd_at = spawned
         .iter()
-        .position(|s| s.program == "ccsd")
-        .expect("a ccsd start");
+        .position(|s| role_of(s) == "core")
+        .expect("a core start");
     assert!(seal_at < ccsd_at, "the seal service starts before ccsd");
     let seal_dir = root.0.join("ccsd/seal").display().to_string();
     let seal_sock = root.0.join("ccsd/seal.sock").display().to_string();
@@ -1027,26 +1219,6 @@ fn melt_dev_seals_ccsd_with_a_local_seal_service() {
         seal_processes(&root.0).is_empty(),
         "the seal service still runs"
     );
-}
-
-/// A `PATH` that holds every CCSD program but `ccsd-seal-service` is refused by name before anything starts.
-#[test]
-fn a_missing_seal_service_is_refused_by_name() {
-    let root = Root::new();
-    let bins = Root::new();
-    for program in ["ccsd", "ccsd-ctl", "ccsd-pg-broker"] {
-        std::os::unix::fs::symlink(ccsd_bins().join(program), bins.0.join(program)).unwrap();
-    }
-    SEARCH.with(|s| *s.borrow_mut() = Some(bins.0.clone().into()));
-    let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
-    let why = refusal(setup(&spec, &root.0, me(), None));
-    SEARCH.with(|s| *s.borrow_mut() = None);
-    assert!(
-        why.contains("ccsd: ccsd-seal-service is not on PATH"),
-        "{why}"
-    );
-    assert!(!root.0.join("ccsd").exists(), "{why}");
-    assert!(ccsd_processes(&root.0).is_empty(), "{why}");
 }
 
 #[test]
@@ -1155,7 +1327,7 @@ fn kek_and_store_paths(root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn teardown_removes_everything() {
+fn teardown_ends_every_role() {
     let root = Root::new();
     let spec = spec("full.yaml", &root.0, GOLDEN_PORT);
     let guard = stand(&spec, &root.0);
@@ -1187,8 +1359,15 @@ fn teardown_removes_everything() {
         text.lines().any(|l| l == "ccsd: store closed cleanly"),
         "{text}"
     );
-    assert_eq!(ccsd_processes(&root.0), Vec::<(u32, String)>::new());
-    for (pid, line) in running {
+    // By the run root alone, whatever the program.
+    let under = format!("{}/", root.0.display());
+    let left: Vec<String> = pids()
+        .filter_map(|pid| fs::read(format!("/proc/{pid}/cmdline")).ok())
+        .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
+        .filter(|line| line.contains(&under))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    for (pid, line) in running.into_iter().chain(seals) {
         assert!(!Path::new(&format!("/proc/{pid}")).exists(), "{line}");
     }
     assert!(!root.0.join("ccsd").exists(), "<root>/ccsd remains");

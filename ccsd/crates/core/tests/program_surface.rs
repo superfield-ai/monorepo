@@ -7,7 +7,9 @@
 //! The two `ccsd` recordings were made again when its usage text gained the
 //! leading argument flags (`ccsd-core-starts-child-roles-from-a-command`), and
 //! the three `ccsd-ctl` recordings when `artifacts sbom` gained `--name` and
-//! `--version` (`ccsd-release-artifacts-cover-the-melt-program`).
+//! `--version` (`ccsd-release-artifacts-cover-the-melt-program`) and again when
+//! `install` gained its program flags and `check-program`
+//! (`ccsd-hardened-install-check-covers-the-melt-program`).
 //!
 //! `data/program_surface/unit_tests.txt` is the unit test list
 //! `cargo test -p ccsd-core --bins -- --list` printed before the move, one

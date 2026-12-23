@@ -59,9 +59,9 @@ sed -n '/^script_start=/,/^trap finish EXIT/p' "$ROOT/scripts/ci-gates.sh" | sed
 [ -s "$TMP/steps.sh" ] || fail "could not extract the step functions"
 # The functions call restore_blocking_stdio, which the script sources before the extracted part.
 out=$(CI_HOST_PROOFS=off bash -c 'set -euo pipefail; mode=ci; . "$2"; . "$1"; step first; step second; false_status=3; end_step "$false_status"' _ "$TMP/steps.sh" "$ROOT/scripts/blocking-stdio.sh")
-printf '%s\n' "$out" | grep -Eq '^::forge-gate:: start [0-9]+ first$' || fail "no start marker for the first step"
-printf '%s\n' "$out" | grep -Eq '^::forge-gate:: end [0-9]+ [0-9]+ ok first$' || fail "no ok end marker for the first step"
-printf '%s\n' "$out" | grep -Eq '^::forge-gate:: end [0-9]+ [0-9]+ fail second$' || fail "no fail end marker for the failed step"
+grep -Eq '^::forge-gate:: start [0-9]+ first$' <<<"$out" || fail "no start marker for the first step"
+grep -Eq '^::forge-gate:: end [0-9]+ [0-9]+ ok first$' <<<"$out" || fail "no ok end marker for the first step"
+grep -Eq '^::forge-gate:: end [0-9]+ [0-9]+ fail second$' <<<"$out" || fail "no fail end marker for the failed step"
 echo "ok: markers"
 
 grep -q 'FORGE_CI_NO_FAIL_FAST' "$ROOT/scripts/ci-gates.sh" || fail "fail-fast: the script does not read FORGE_CI_NO_FAIL_FAST"

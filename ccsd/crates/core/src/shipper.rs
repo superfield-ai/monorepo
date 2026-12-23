@@ -249,6 +249,16 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// The audit shipper's program name, looked up next to this executable.
+pub(crate) const SHIPPER_PROGRAM: &str = "ccsd-audit-shipper";
+
+/// The path of `name` next to this executable, whether or not it exists.
+pub(crate) fn sibling_path(name: &str) -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|me| me.with_file_name(name))
+}
+
 /// `ccsd-audit-shipper` or another program next to this executable.
 pub fn sibling_bin(name: &str, flag: &str) -> Result<PathBuf, String> {
     let me =
@@ -454,11 +464,7 @@ impl AuditShipArgs {
     /// (`--audit-shipper-arg`) is not a path and is never in it.
     pub fn program(&self) -> Option<PathBuf> {
         self.spec.as_ref()?;
-        self.bin.clone().or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|me| me.with_file_name("ccsd-audit-shipper"))
-        })
+        self.bin.clone().or_else(|| sibling_path(SHIPPER_PROGRAM))
     }
 
     /// The shipper to start and its command, checked startable under its UID
@@ -470,7 +476,7 @@ impl AuditShipArgs {
         launch_path(s.uid, s.gid).map_err(|why| format!("--audit-shipper: {why}"))?;
         let program = match &self.bin {
             Some(b) => b.clone(),
-            None => sibling_bin("ccsd-audit-shipper", "--audit-shipper-bin")?,
+            None => sibling_bin(SHIPPER_PROGRAM, "--audit-shipper-bin")?,
         };
         let command = ChildCommand {
             program,

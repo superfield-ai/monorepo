@@ -1,6 +1,6 @@
 status 2
 stdout 0
-stderr 4226
+stderr 4469
 ccsd-ctl: unknown command
 usage:
   ccsd-ctl policy check FILE
@@ -9,7 +9,10 @@ usage:
   ccsd-ctl artifacts sign --dir DIR --key KEYFILE
   ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
   ccsd-ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH [--ccsd PATH]
-  ccsd-ctl install check --service-uid UID --store-dir DIR --socket PATH
+           [--ccsd-arg ARG ...] [--audit-shipper-bin PATH] [--ctl PATH] [--ctl-arg ARG ...]
+  ccsd-ctl install check --service-uid UID --store-dir DIR --socket PATH [--audit-shipper-bin PATH]
+           [--pg-broker-bin PATH] [--proxy-bin PATH] [--monitor-bin PATH]
+  ccsd-ctl install check-program [--program PATH]
   ccsd-ctl journal compact --store DIR
       (offline: the store must be stopped; keeps the vault, roster and policy; keeps the old journal as journal.log.old)
   ccsd-ctl --socket PATH policy apply FILE
