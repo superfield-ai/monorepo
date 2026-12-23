@@ -12,6 +12,9 @@
 # The host is a throwaway monorepo-ci container without network, never the developer host. Its root is the
 # container's own. It makes the accounts CALLER 52001, CORE 52002 and SEAL 52003 and the site /w/site, then runs the
 # tests as CALLER with the ambient capabilities CAP_SETUID, CAP_SETGID and CAP_KILL and no other.
+#
+# A container that hangs ends `run` with an error within CRED_USERS_LIMIT_SECS (default 1000). `run` then removes its
+# own container by the name it gave it: CRED_USERS_CONTAINER, or init-host-cred-users-<pid>.
 set -euo pipefail
 
 CALLER=52001 CORE=52002 SEAL=52003
@@ -26,9 +29,16 @@ host_paths() {
     d=$HOME/tmp/monorepo-ci-user/$(basename "$wt")
 }
 
+tree_state() {
+    echo "$(git -C "$wt" rev-parse HEAD) ($(git -C "$wt" status --porcelain | wc -l) changed files)"
+}
+
 build() {
     host_paths
+    local from
+    from=$(tree_state)
     (cd "$wt" && bash scripts/ci-image-hand-run.sh bash "$SELF_REL" build-in-image)
+    echo "$from" >"$d/target/$NAME/built-from.txt"
 }
 
 # In the monorepo-ci image, as the invoking user, with CARGO_TARGET_DIR=/target.
@@ -48,21 +58,44 @@ for line in open(sys.argv[1]):
     echo "built: $(cat "$out/test-bin.txt")"
 }
 
+# bounded_container NAME SECS ARG...: `docker run --rm --name NAME ARG...`, which returns within SECS. On a hang it
+# removes the container and returns 124. The end of a hung docker client (5 s) and the removal (20 s, 5 s more to end
+# a removal that hangs too) are part of SECS.
+bounded_container() {
+    local name=$1 secs=$2 reserve=30 began=$SECONDS code=0
+    shift 2
+    [ "$secs" -gt "$reserve" ] || { echo "the container's time limit is over $reserve s, not $secs" >&2; return 2; }
+    timeout -k 5 $((secs - reserve)) docker run --rm --name "$name" "$@" || code=$?
+    # `timeout` exits 124, or 137 when it had to kill. The container's own exit can be either, so the clock decides.
+    if [ "$code" = 0 ] || [ $((SECONDS - began)) -lt $((secs - reserve)) ]; then
+        return "$code"
+    fi
+    echo "container start: \`docker run --name $name\` did not end in $((secs - reserve)) s" >&2
+    timeout -k 5 20 docker rm -f "$name" >&2 ||
+        echo "container $name may be left: \`docker rm -f $name\` failed or hung too" >&2
+    return 124
+}
+
 run() {
     host_paths
     local log=${1:-$HOME/tmp/monorepo-hand-run-logs/init-host-cred-users-$(date -u +%Y%m%dT%H%M%SZ).log}
     [ -s "$d/target/$NAME/test-bin.txt" ] || { echo "nothing built in $d/target: run build first" >&2; exit 2; }
     mkdir -p "$(dirname "$log")"
+    local name=${CRED_USERS_CONTAINER:-init-host-cred-users-$$} secs=${CRED_USERS_LIMIT_SECS:-1000}
+    local flags=(--init --pull never --network none --user 0 --entrypoint /bin/bash
+        --tmpfs "/w:rw,exec,mode=755,size=1g" -v "$d/target:/target:ro" -v "$wt:$wt:ro" -w /)
     {
         echo "Hand run of melt/crates/melt-cli/tests/$NAME.rs, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        echo "worktree $wt at $(git -C "$wt" rev-parse HEAD) ($(git -C "$wt" status --porcelain | wc -l) changed files)"
-        echo "host kernel $(uname -r); docker run --rm --init --network none --user 0 (not --privileged)"
+        echo "worktree $wt at $(tree_state)"
+        echo "built from $(cat "$d/target/$NAME/built-from.txt")"
+        echo "feature melt-init-host-starts-ccsd-roles-as-their-own-users, proven by ccsd-roles-run-under-three-real-accounts"
+        echo "host kernel $(uname -r); image monorepo-ci $(timeout -k 1 4 docker image inspect --format '{{.Id}}' monorepo-ci)"
+        echo "accounts CALLER $CALLER, CORE $CORE, SEAL $SEAL; not --privileged, no --device, no sudo; limit $secs s"
+        echo "command docker run --rm --name $name ${flags[*]} monorepo-ci $wt/$SELF_REL inside"
     } | tee "$log"
     set +e
-    docker run --rm --init --pull never --name "init-host-cred-users-$$" --network none --user 0 \
-        --entrypoint /bin/bash --tmpfs /w:rw,exec,mode=755,size=1g \
-        -v "$d/target:/target:ro" -v "$wt:$wt:ro" -w / \
-        monorepo-ci "$wt/$SELF_REL" inside 2>&1 | tee -a "$log"
+    # 5 s of the limit are the image inspect's.
+    bounded_container "$name" $((secs - 5)) "${flags[@]}" monorepo-ci "$wt/$SELF_REL" inside 2>&1 | tee -a "$log"
     local code=${PIPESTATUS[0]}
     set -e
     echo "run exit $code; log $log" | tee -a "$log"
