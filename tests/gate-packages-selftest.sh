@@ -44,7 +44,10 @@
 #   runner   — an unknown --runner value is refused (exit 2) before anything runs;
 #   doc defeat, skip defeat, flaky defeat — a copy that runs no doc test and a copy with no skip filter fail the
 #              nextest case, and a copy that reads no FLAKY line fails the flaky case.
-# Wired into scripts/ci-gates.sh fast. Needs git and python3; no network, no Docker.
+#   docs     — a docs-only change is refused (exit 2) before anything runs, a change with a Rust file is not, and
+#              CI_DOCS_GUARD=off lets the docs-only one run (ci-docs-lane-without-cargo-and-docs-only-refusals);
+#   docs defeat — a copy without the refusal runs the job, and the docs case then fails.
+# Wired into scripts/ci-gates.sh fast. Needs git and python3 with PyYAML; no network, no Docker.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$HOME/tmp"
@@ -333,4 +336,30 @@ if nextest_case "$T/defeat-skip.sh"; then fail "skip defeat: the nextest case pa
 sed 's/\*FLAKY +/*NOTFLAKY +/' "$GP" >"$T/defeat-flaky.sh"
 cmp -s "$GP" "$T/defeat-flaky.sh" && fail "flaky defeat: the sed changed nothing"
 if flaky_case "$T/defeat-flaky.sh"; then fail "flaky defeat: the flaky case passed without reading FLAKY lines"; fi
-echo "gate-packages-selftest: ok (nextest, flaky, nextest failure, doc failure, nextest empty, no nextest, runner, doc defeat, skip defeat, flaky defeat, order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
+
+# docs: trunk holds the real lane picker, and the branch changes one document.
+unset CI_DOCS_GUARD CI_LANES CI_TRUNK
+cp "$ROOT/scripts/ci-scope.sh" "$W/scripts/ci-scope.sh"
+printf "ci:\n  profiles:\n    - name: docs\n      when_only: ['**/*.md']\n" >"$W/.forgectl.yaml"
+git -C "$W" add -A
+git -C "$W" commit -q -m "lane picker"
+git -C "$W" checkout -q -b docs-only
+echo doc >"$W/a.md"
+git -C "$W" add -A
+git -C "$W" commit -q -m docs
+docs_case() {
+  gp "$1" -- --evidence "$T/ev/docs.txt" alpha
+  [ "$rc" = 2 ] && grep -q "^gate-packages: refused: docs-only change" "$T/err" && [ ! -s "$T/log" ] && [ ! -e "$T/ev/docs.txt" ]
+}
+docs_case "$GP" || fail "docs: exit $rc, ran: $(cat "$T/log"), output: $(cat "$T/out" "$T/err")"
+gp "$GP" CI_DOCS_GUARD=off -- alpha
+[ "$rc" = 0 ] && [ -s "$T/log" ] || fail "docs: CI_DOCS_GUARD=off gave exit $rc: $(cat "$T/out" "$T/err")"
+sed 's/^if \[ "${CI_DOCS_GUARD:-on}" != off \] && /if false \&\& /' "$GP" >"$T/defeat-docs.sh"
+cmp -s "$GP" "$T/defeat-docs.sh" && fail "docs defeat: the sed changed nothing"
+if docs_case "$T/defeat-docs.sh"; then fail "docs defeat: the docs case passed without the refusal"; fi
+echo 'fn main() {}' >"$W/main.rs"
+git -C "$W" add -A
+git -C "$W" commit -q -m code
+gp "$GP" -- alpha
+[ "$rc" = 0 ] && [ -s "$T/log" ] || fail "docs: a change with a Rust file gave exit $rc: $(cat "$T/out" "$T/err")"
+echo "gate-packages-selftest: ok (docs, docs defeat, nextest, flaky, nextest failure, doc failure, nextest empty, no nextest, runner, doc defeat, skip defeat, flaky defeat, order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"

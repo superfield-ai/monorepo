@@ -28,6 +28,9 @@
 #
 # Name at least one package: a job with none is refused (exit 2) before anything runs.
 #
+# A docs-only change is refused (exit 2) before anything runs: scripts/ci-scope.sh answers lane=docs, and the docs lane
+# (bash scripts/ci-gates.sh lane) is its gate. CI_DOCS_GUARD=off turns the refusal off.
+#
 # Each run ends one of four ways: it ran and passed; it ran and failed; it was refused, because
 # scripts/ci-image-hand-run.sh exited 3 with its `ci-image-hand-run: refused:` line before it started the command
 # (the disk floor); or it was empty, because a package run exited 0 with no `test result:` line (with nextest: started
@@ -95,6 +98,11 @@ fi
 
 clean() { [ -z "$(git status --porcelain "$@")" ]; }
 clean || die "the tree has uncommitted or untracked files, so no sha names it: commit them first"
+if [ "${CI_DOCS_GUARD:-on}" != off ] && [ -f scripts/ci-scope.sh ]; then
+  scope=$(bash scripts/ci-scope.sh) || scope=""
+  [ "${scope%%$'\n'*}" != lane=docs ] ||
+    die "refused: docs-only change: no package job runs for it. Run bash scripts/ci-gates.sh lane"
+fi
 sha=$(git rev-parse HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
 

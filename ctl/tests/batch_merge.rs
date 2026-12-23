@@ -1465,6 +1465,102 @@ fn a_lane_line_is_refused_under_an_executor_trust_policy() {
     );
 }
 
+/// The monorepo's own lane picker and evidence writer, against this forgectl
+/// (`ci-docs-lane-without-cargo-and-docs-only-refusals`). Trunk holds the real
+/// `scripts/ci-scope.sh` and `scripts/ci-gates.sh`. The docs lane fails in this
+/// repository, which holds none of its checks, so the writer's line reads
+/// `fail`: it parses and reads red. The same line as a pass runs the picker.
+#[test]
+fn the_real_picker_and_the_real_writer_agree_with_batch_record() {
+    let monorepo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let picker = std::fs::read_to_string(monorepo.join("scripts/ci-scope.sh")).unwrap();
+    let b = Batch::lane(
+        "lane-real",
+        Some(&picker),
+        "a.md",
+        &[("held.md", "x\n"), ("d/b.md", "b\n")],
+    );
+    let tip = b.root.join("tip");
+    let evidence = b.root.join("evidence-real");
+    let o = Command::new("bash")
+        .arg(monorepo.join("scripts/ci-scope.sh"))
+        .current_dir(&tip)
+        .env_remove("CI_LANES")
+        .env("CI_TRUNK", b.rev("main"))
+        .output()
+        .unwrap();
+    assert!(out(&o).starts_with("lane=docs"), "{}", out(&o));
+
+    // The writer finds its repository from its own path, so it runs from a
+    // clone of the tip that holds it.
+    let writer = b.root.join("writer");
+    git(
+        &b.root,
+        &[
+            "clone",
+            "-q",
+            b.repo.to_str().unwrap(),
+            writer.to_str().unwrap(),
+        ],
+    );
+    git(&writer, &["checkout", "-q", &b.rev("integration/n")]);
+    let exclude = writer.join(".git/info/exclude");
+    std::fs::write(exclude, "scripts/ci-gates.sh\nscripts/blocking-stdio.sh\n").unwrap();
+    for file in ["scripts/ci-gates.sh", "scripts/blocking-stdio.sh"] {
+        std::fs::copy(monorepo.join(file), writer.join(file)).unwrap();
+    }
+    let o = Command::new("bash")
+        .args(["scripts/ci-gates.sh", "lane", "--evidence"])
+        .arg(&evidence)
+        .current_dir(&writer)
+        .env_remove("CI_LANES")
+        .env_remove("CI_DOCS_READER_TESTS")
+        .env("CI_TRUNK", b.rev("main"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    let line = std::fs::read_to_string(&evidence).unwrap();
+    let line = line.trim_end();
+    assert!(line.starts_with("gate-lane fail lane=docs sha="), "{line}");
+    let o = b.record_line(line);
+    assert!(out(&o).contains("reads fail"), "{}", out(&o));
+    let shown = b.show("n");
+    assert_eq!(shown["verdict"], "red", "{shown}");
+    assert_eq!(shown["evidence"]["lane"], "docs", "{shown}");
+    let o = b.record_line(&line.replace("gate-lane fail", "gate-lane pass"));
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(b.show("n")["verdict"], "green");
+}
+
+/// The real picker calls a document that trunk's shipped code embeds code.
+#[test]
+fn the_real_picker_refuses_a_docs_pass_on_an_embedded_document() {
+    let monorepo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let picker = std::fs::read_to_string(monorepo.join("scripts/ci-scope.sh")).unwrap();
+    let b = Batch::lane("lane-real-embed", Some(&picker), "a.md", &[]);
+    std::fs::create_dir_all(b.repo.join("src")).unwrap();
+    std::fs::write(
+        b.repo.join("src/lib.rs"),
+        "pub const A: &str = include_str!(\"../a.md\");\n",
+    )
+    .unwrap();
+    git(&b.repo, &["add", "-A"]);
+    git(&b.repo, &["commit", "-q", "-m", "trunk embeds a.md"]);
+    git(&b.repo, &["checkout", "-q", "feature/a"]);
+    git(&b.repo, &["merge", "-q", "--no-edit", "main"]);
+    git(&b.repo, &["checkout", "-q", "main"]);
+    b.ok(&["sync-branch", "a"]);
+    assert!(b.compose("n", &["a"]).status.success());
+    git(
+        &b.root.join("tip"),
+        &["checkout", "-q", "--detach", "integration/n"],
+    );
+    b.assert_line_refused(
+        &b.lane_line("pass", "docs"),
+        &["batch-lane-mismatch", "a.md"],
+    );
+}
+
 #[test]
 fn batch_record_help_names_the_lane_line() {
     let o = support::forgectl()
