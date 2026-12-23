@@ -93,15 +93,33 @@ The inputs of a test binary are:
 
 The selector and the document globs come from trunk, so a branch cannot shrink the list. A binary whose inputs cannot be told always starts on a new tree. `CI_CLOSURE_SELECT=off` reuses passes of the same tree only.
 
+**A test with an input no file shows is listed.** A test that starts a container, uses the network or reads an environment variable that cargo does not set can change its result while every file stays the same. Its package lists the test target in its `Cargo.toml`:
+
+```toml
+[package.metadata.ci]
+uncached = ["store_live"]
+```
+
+In force. Feature: `package-run-reuse-skips-tests-with-unseen-inputs`. The rules:
+
+- A listed binary starts on every new tree. The job prints that the package lists it. On the identical tree a recorded pass still counts.
+- The list is read from trunk and from the change. A name on either one counts, so a branch can add a name and cannot remove one.
+- A name covers every test binary of that target. The unit tests and the doc tests of a library share one name.
+- `fast` fails on a name that is no test binary of the package.
+- A binary with a workspace build script in its dependency closure starts on every new tree with no listing. What such a script runs or reads is not seen.
+
+Nothing finds an unlisted test. A person who writes or reviews one adds the name.
+
 **Expect little reuse across trees today.** On 23 December 2026 the inputs could be told for 8 of the 61 packages CI tests. The other 53 start on every new tree. The cause is a source line, anywhere in the dependency closure, that builds a path with `..` or walks up from the package directory. No rule can say which file such a line reads. The most common ones:
 
 - `anomaly/crates/anomaly/tests/store_contract.rs`, for nearly all melt, ccsd and platform packages;
 - `crates/contextctl/src/policy.rs` and `ctl/crates/core/build/git_watch_tests.rs`, for many ctl packages;
 - `ccsd/crates/protocol/src/request/tests.rs`, for several ccsd packages.
 
-Two risks stay, and the release gate is what catches them:
+Three risks stay, and the release gate is what catches them:
 
 - A test can read a file at run time in a way the scan does not see. A change to that file then leaves the test out.
+- A test can read the network, an environment variable or a container with no listing. Its old pass then counts on a new tree.
 - Cargo unifies features over the packages of one run. A narrowed run can build a shared crate with fewer features than the whole run.
 
 ## Measuring waste
@@ -159,7 +177,7 @@ A `gate-lane fail` line for the tip is recorded, and the batch reads red.
 
 `bash scripts/integration-batch.sh accepts-lane` is the landing probe. It exits 0 when the forgectl on `PATH` accepts a `gate-lane` line, and 2 with a named message when it does not.
 
-The landing on a lane proof is built (`forgectl-landing-accepts-lane-proof`). It takes force on a host once a ctl build that carries it is on `PATH`. The command that writes the line is built (`ci-docs-lane-without-cargo-and-docs-only-refusals`). It refuses a tree with uncommitted or untracked files with exit 2. It writes no line and exits 3 when `HEAD` or a tracked file changed during the run. The forgectl on `PATH` today (0.25.0) accepts only a `gate-packages` line. So a code change keeps today's landing: one package job on the batch tip, then `bash scripts/integration-batch.sh land --evidence <file>`.
+The landing on a lane proof is built (`forgectl-landing-accepts-lane-proof`). It takes force on a host once a ctl build that carries it is on `PATH`. The command that writes the line is built (`ci-docs-lane-without-cargo-and-docs-only-refusals`). It refuses a tree with uncommitted or untracked files with exit 2. It writes no line and exits 3 when `HEAD` or a tracked file changed during the run. The forgectl on `PATH` today (0.26.0) accepts a `gate-lane` line: `bash scripts/integration-batch.sh accepts-lane` exits 0. So a code change can land on its lane proof with no package job: `bash scripts/ci-gates.sh lane --evidence <file>` on the batch tip, then `bash scripts/integration-batch.sh land --evidence <file>`. On a host where the probe exits 2, a code change still needs one package job on the batch tip.
 
 ### Landing a docs-only change today
 

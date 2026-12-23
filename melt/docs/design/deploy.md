@@ -280,7 +280,16 @@ The operator's CCSD policy has two rules for each opted-in role. One allows `Aut
 
 **Refused by name.** `MELT_DB_PASSWORD_FILE` in any workload's `env`. Any of `MELT_DB_CREDENTIALS`, `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER` and `MELT_DB_NAME` in the `env` of a workload with a `database` block, because `melt deploy` sets them. A `credentials` value other than the two modes. An endpoint that is relative, under `/run/secrets`, or whose socket path is longer than 107 bytes. A relative `ccsd_socket`. A broker entry on the native provider with no `volume`, and the other native refusals under "On the native provider". A scaled service with a `database` entry. The opt-in on the legacy launcher. The `databases` refusals are listed under "One broker per role".
 
-**Storing the passwords.** `melt init-host --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...` stores every application role password in CCSD for the workload UID `UID`, as a CCSD administrator. By default each is a Tier 1 vault entry at `/melt/db/<role>` for the broker of provider `melt-pg` (`--provider` names another). With `--ccsd-env-lower-security` each is a static secret at `/melt/db-env/<role>` (ccsd ADR 0012). The vault is created when it does not exist. The only file it writes is the KMS key file, and with `--kms-ccsd-path` it writes none ("Rotating the master key"). Each role is proven before anything is stored, and an unreachable or refusing CCSD stores nothing more and writes no file.
+**Storing the passwords.** `melt init-host --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET...` stores every application role password in CCSD for the workload UID `UID`, as a CCSD administrator. The core it stores them in is the one at `socket` in the project's settings file. A `--ccsd-socket PATH` on the command line wins. With neither, the refusal names both. When the settings hold a `start` list, the command first starts the CCSD roles in it ("The CCSD roles `melt init-host` starts"). By default each is a Tier 1 vault entry at `/melt/db/<role>` for the broker of provider `melt-pg` (`--provider` names another). With `--ccsd-env-lower-security` each is a static secret at `/melt/db-env/<role>` (ccsd ADR 0012). The only file it writes is the KMS key file, and with `--kms-ccsd-path` it writes none ("Rotating the master key").
+
+Before it changes any password, the command checks CCSD: core answers, this caller may use the vault, and core can hold an entry at each role's path. The check changes no entry. It creates the vault when none exists. When it fails, the error says that no password was changed, and Postgres is as it was. It cannot find an `--owner-uid` or a `--provider` that core refuses for a path. Core reports those only at the store.
+
+Each role is then set in Postgres and proven before anything is stored. CCSD can still fail after the check. Then Postgres holds every role's new password, CCSD can hold older ones, and no key file is written. A role whose two passwords differ cannot log in through its broker. The error says so and names the run that repairs it. Fix the cause first, then run the command again:
+
+- With a given phrase: the same phrase, the same `--epoch` and the same other arguments. That run sets and stores the same passwords. The same epoch works with `--kms-ccsd-path` too, because a run records its epoch only after every password is stored.
+- With `--generate`: the lost phrase was never shown, so no run can store its passwords. The same command makes another phrase and new passwords. With `--kms-ccsd-path`, add `--recover-failed-generate`.
+
+The same run repairs a failure in Postgres after its first change, where some roles can hold the new password. That error names only the fault.
 
 **How init-host reaches Postgres** (feature `melt-init-host-through-admin-brokers`, `docs/decisions.md` 2026-11-07, ccsd ADR 0013 step 11). Only as the admin role, through that role's CCSD brokers, one per database it touches: one `--admin-broker <database>=<endpoint>:<socket>` for the admin's own database (`--database`, `postgres` by default) and one for each role's database (`superfield_app`, `superfield_analytics`, `superfield_audit` by default, or the databases a roles file names). The socket number follows the last `:`. It takes no server address, and `--host` and `--port` are refused by name. It never reads the admin password and never imports it into CCSD: standard input holds the recovery phrase alone, or nothing with `--generate`, and anything more is refused unread. A role's password reaches Postgres only as its SCRAM-SHA-256 verifier, and the proof runs through the admin's own broker: `pg_authid` holds exactly that verifier, the role may log in, and it may connect to its own database. Refused by name before any change: a database with no broker, a broker for a database init-host does not touch, a relative endpoint, socket number 0, a socket path over 107 bytes, two databases on one socket, and a broker with nothing listening. Code: `AdminBrokers` in `crates/melt-cli/src/init_host.rs`, and `run_through` in `crates/melt-data/src/init.rs`.
 
@@ -301,7 +310,7 @@ roles:
 
 Each role gets its own database, created when it does not exist, and its rights on every table in it. The tables the admin creates later are included, through default privileges, as with the defaults. Each password is derived from the recovery phrase, proven through the admin broker, and stored in CCSD at `/melt/db/<role>` (or `/melt/db-env/<role>` with the opt-in). The run needs one `--admin-broker` per database the file names plus the admin's own. Refused by name before any Postgres or CCSD change: a file that cannot be read, an unknown field, a `rights` value other than the three, a role declared twice, two roles on one database, the admin's own database or role, an empty list, and an empty name. Per-table grants are not in the file, because init-host runs before the migrations create the tables. A role a previous run made and the file no longer lists is left as it is. This is not `pg_rotation`, which declares a rotated login pair at deploy time ("Rotating a database password"). Code: `parse_roles` in `crates/melt-cli/src/init_host.rs`.
 
-**What the operator still does by hand.** The operator starts CCSD's audit sink and verifier and starts `ccsd` with `--audit-shipper` and the verifier's pinned key, so that core's daemon runs the shipper and core compacts its journal behind the verifier's receipts (ccsd ADR 0024, "Renewals of an open session and the deployed host"; the scaffold guide's step 1). `melt deploy` starts none of them. The operator applies the CCSD policy with `ccsd-ctl policy apply` and binds a session for each workload with `ccsd-ctl session keep` or `session bind`, as CCSD's administrator (feature `ccsd-operator-cli`, ccsd architecture, "The operator's command"). Before `melt deploy`, the operator starts `ccsd-pg-broker` on each endpoint, as the child of `session keep` or with the flags `session bind` printed, or lets CCSD's daemon start it. Started with `--pg-workload FILE`, the daemon starts one broker for each session bound for that workload, and starts it again when it exits (ccsd ADR 0013, "Broker supervision"). A broker the operator starts by hand is not restarted. A session that `ccsd-ctl session bind` binds is never renewed, so it ends after 60 seconds, with or without `--pg-workload`. A broker the operator starts by hand therefore runs under `ccsd-ctl session keep` ("Keeping a hand-bound session", below). A rotation-mode broker that `melt deploy` starts from `pg_rotation:` has a supervisor that renews and rebinds its session (ccsd ADR 0035). CCSD itself renews only a session its fastenv watcher bound (`ccsd --fastenv`, feature `ccsd-daemon-renews-from-fastenv`).
+**What the operator still does by hand.** `melt init-host --cred-only` starts CCSD's roles from the settings file, and the operator starts no CCSD program by hand ("The CCSD roles `melt init-host` starts"). The operator writes that file: the audit sink, the audit verifier and core in its `start` list, with `--audit-shipper` and the verifier's pinned key in core's `args`, so that core's daemon runs the shipper and core compacts its journal behind the verifier's receipts (ccsd ADR 0024, "Renewals of an open session and the deployed host"; the scaffold guide's step 1). `melt deploy` starts none of them. The operator applies the CCSD policy with `ccsd-ctl policy apply` and binds a session for each workload with `ccsd-ctl session keep` or `session bind`, as CCSD's administrator (feature `ccsd-operator-cli`, ccsd architecture, "The operator's command"). Before `melt deploy`, the operator starts `ccsd-pg-broker` on each endpoint, as the child of `session keep` or with the flags `session bind` printed, or lets CCSD's daemon start it. Started with `--pg-workload FILE`, the daemon starts one broker for each session bound for that workload, and starts it again when it exits (ccsd ADR 0013, "Broker supervision"). A broker the operator starts by hand is not restarted. A session that `ccsd-ctl session bind` binds is never renewed, so it ends after 60 seconds, with or without `--pg-workload`. A broker the operator starts by hand therefore runs under `ccsd-ctl session keep` ("Keeping a hand-bound session", below). A rotation-mode broker that `melt deploy` starts from `pg_rotation:` has a supervisor that renews and rebinds its session (ccsd ADR 0035). CCSD itself renews only a session its fastenv watcher bound (`ccsd --fastenv`, feature `ccsd-daemon-renews-from-fastenv`).
 
 **Keeping a hand-bound session**, 30 November 2026 (feature `ccsd-hand-bound-db-session-renewal`, ccsd ADR 0035, items 11 and 12). `session keep` takes the flags of `session bind`, then `--` and the broker command without its two session flags:
 
@@ -633,9 +642,11 @@ Evidence: the `image extend` tests of `crates/melt-cli/tests/image.rs` (a two-la
 
 ## Operator order for a new host
 
-`melt new` writes this order as `deploy/database.yaml`, `deploy/deploy.yaml` and `docs/deploy.md` (`docs/design/new.md`, "The deploy spec").
+`melt new` writes this order as `deploy/database.yaml`, `deploy/deploy.yaml` and `docs/deploy.md`, with the settings files `deploy/cred.yaml` for the serving host and `deploy/cred-seal.yaml` for the control host (`docs/design/new.md`, "The deploy spec").
 
 Every step is a shipped command (feature `ccsd-ctl-imports-admin-password`). No password is a file at any step.
+
+Each `ccsd-ctl` and `ccsd-pg-broker` command below is also `melt cred ctl` and `melt cred pg-broker`, so the host needs no CCSD program beside `melt` ("The `melt cred` command"). The guide `melt new` writes spells them that way.
 
 This order is for a host that serves a release. It runs the one-account model, the default ("The one-account model", below). On the dev path, `melt dev up`, `run` and `hold` do steps 1 to 4 themselves, on a new store at `<root>/ccsd/store` that the run's teardown removes ("The CCSD stage of a dev run"). With `--init-host` they also do steps 5 and 6 ("The two phases of a dev run").
 
@@ -643,7 +654,7 @@ Binaries and images are built on a development or control host, never on a stagi
 
 Every host path of the scaffold's specs and guide is under one directory the operator owns: `--host-dir` of `melt new`, or `$HOME/.local/state/melt/<app>` (`docs/design/new.md`, "The host dir"). The guide's first step makes it. No step needs an administrator for a directory, and Superfield's tools need no root.
 
-**CCSD starts on the remote operator seal** (feature `melt-host-guide-uses-remote-operator-seal`, 12 December 2026; ccsd ADR 0022, profile `operator-seal-remote-ssh`, qualified by `ccsd-operator-seal-remote-over-ssh`). Step 1 keeps CCSD's KEK off the serving host. The operator starts `ccsd-seal-service --dir DIR --socket B_SOCK --allow-uid UID` on the control host, and a supervised `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -R A_SOCK:B_SOCK` from there to the serving host. The serving host's sshd sets `StreamLocalBindUnlink yes`, `StreamLocalBindMask 0177`, `AllowStreamLocalForwarding remote` and `AllowTcpForwarding remote`. `ccsd` starts with `--seal-service A_SOCK --seal-service-uid <the operator's UID on the serving host> --seal-service-key <the service's public key>`. No `ccsd` command of the guide lacks `--seal-service`, and a melt-cli test of `melt new` holds the emitted guide to that. A dropped forward makes CCSD refuse calls that need the key with `Unavailable`, and the same process serves again once ssh reconnects. A host that ran the software seal moves with the guide's "Moving a host to the remote seal": `ccsd-ctl seal migrate A_SOCK`, a restart with the seal flags, then `ccsd-ctl seal erase-retired`, or in team mode `seal request migrate|erase-retired --out-dir DIR`, the approvers' bundle, and the step with `--bundle FILE` (ccsd ADR 0029). The guide's commands run in `ccsd/crates/core/tests/session_keep_process.rs` on one host, with a stand-in for ssh. `melt init-host` and `melt deploy`'s `pg_rotation` call `VaultInit` on whatever seal `ccsd` runs, so they need no change. `tests/init_host_remote_seal.rs` runs `melt init-host` against a `ccsd` on the seal service.
+**CCSD starts on the remote operator seal** (feature `melt-host-guide-uses-remote-operator-seal`, 12 December 2026; ccsd ADR 0022, profile `operator-seal-remote-ssh`, qualified by `ccsd-operator-seal-remote-over-ssh`). Step 1 keeps CCSD's KEK off the serving host. The operator starts `ccsd-seal-service --dir DIR --socket B_SOCK --allow-uid UID` on the control host, by hand or with `melt init-host --cred-only` there, and a supervised `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -R A_SOCK:B_SOCK` from there to the serving host. The serving host's sshd sets `StreamLocalBindUnlink yes`, `StreamLocalBindMask 0177`, `AllowStreamLocalForwarding remote` and `AllowTcpForwarding remote`. `ccsd` starts with `--seal-service A_SOCK --seal-service-uid <the operator's UID on the serving host> --seal-service-key <the service's public key>`. The settings file `melt new` writes names the seal's socket, UID and key, and a melt-cli test of `melt new` holds it to that. A dropped forward makes CCSD refuse calls that need the key with `Unavailable`, and the same process serves again once ssh reconnects. A host that ran the software seal moves with the guide's "Moving a host to the remote seal": `ccsd-ctl seal migrate A_SOCK`, a restart with the seal flags, then `ccsd-ctl seal erase-retired`, or in team mode `seal request migrate|erase-retired --out-dir DIR`, the approvers' bundle, and the step with `--bundle FILE` (ccsd ADR 0029). The guide's commands run in `ccsd/crates/core/tests/session_keep_process.rs` on one host, with a stand-in for ssh. `melt init-host` and `melt deploy`'s `pg_rotation` call `VaultInit` on whatever seal `ccsd` runs, so they need no change. `tests/init_host_remote_seal.rs` runs `melt init-host` against a `ccsd` on the seal service.
 
 **No development-only exception is left** (feature `ccsd-software-seal-retired`, owner decision of 12 December 2026, ccsd ADR 0005 "Owner decision, 12 December 2026"). No supported path starts `ccsd` with the software key beside its store: `ccsd` has no `--dev-software-seal` or `--kek-dir`, and a start with `--store` and no `--seal-service` exits 2. `melt dev` runs a local `ccsd-seal-service` under its run root ("The CCSD stage of a dev run"). The test fixtures that start `ccsd` with a store start a local `ccsd-seal-service` first and pass `--seal-service`, `--seal-service-uid` and `--seal-service-key`: `crates/melt-cli/tests/support_ccsd_proc` (`ccsd_args` takes the seal service), `crates/melt-cli/src/scheduler_ccsd_secrets.rs` and `crates/melt-cli/src/scheduler_wiring.rs` (`dev_ccsd::tests::TestSeal`), `crates/melt-cli/tests/deploy_pg_rotation.rs`, `deploy_redeploy_after_stop.rs`, `deploy_telemetry_readers.rs`, `native_reference_real.rs`, `separate_accounts_deploy_hand_run.rs`, `web_bundle_ccsd.rs`, `crates/melt-cred/tests/ccsd.rs`, and Platform's `tests/common/ccsd.rs` and `tests/db_password_rotation.rs`. A repository test in ccsd fails on any `ccsd` start with `--store` and no `--seal-service` in melt, Platform and ccsd test code.
 
@@ -668,12 +679,12 @@ Unix account separation is an opt-in, not a default and not a target for every n
 - CCSD's broker is designed to run under a UID of its own (ccsd ADR 0013). No hand-run command keeps such a broker's session: a `session bind` session ends after 60 seconds.
 - Not covered: a root deploy. `ccsd-ctl` refuses root as a secret's owner and as a session's principal, and the broker refuses to run as root.
 
-1. Start CCSD with a store, the operator as its administrator and as the Postgres broker of provider `melt-pg`.
+1. Write the settings file with the operator in `users.allow` and `users.admin`, and as the Postgres broker of provider `melt-pg` in `users.pg_brokers`. Then run `melt init-host --cred-only`. It starts CCSD on a new store and keeps it running ("The CCSD roles `melt init-host` starts"). The control host that holds the remote seal runs the same command first, with a `start` list of `seal-service` alone. The operator starts the ssh forward before core starts, because core refuses to start without its seal.
 2. Import the Postgres admin password with `ccsd-ctl vault import --path /melt/db/postgres --owner-uid <operator UID> --tier 1 --provider melt-pg`. The value is read once, from a prompt with echo off or from standard input, so a generator can pipe it in and nobody sees it.
 3. Apply the CCSD policy with `ccsd-ctl policy apply`: the operator's UID may reach `/melt/db/app_rw` through a broker, which the server uses, and `/melt/db/postgres` through a broker, and may have a SCRAM verifier of `/melt/db/postgres` (delivery mode `scram-verifier`). The rule on `/melt/db/postgres` is for the admin brokers, the `seed` job's included, and for the session `melt deploy` prepares for `initdb`. Both rules keep `destinations: ["127.0.0.1:5432"]`, so CCSD limits where the admin brokers may connect. The session of `initdb` names the `destination` of the job's `scram_verifier`. CCSD applies every rule that matches a request, so each `destinations` list that matches must hold that value. A session that names another is refused with `Policy(Destination)`. One that names none is refused with `Policy(MissingValue)`. `ccsd/crates/core/tests/scram_verifier_activation.rs` applies the guide's policy as written and prepares that session with melt's CCSD client.
 4. Start the admin role's `ccsd-pg-broker` on the `postgres` database under `ccsd-ctl session keep`, as the operator, for the health check ("Database passwords", "Keeping a hand-bound session"). It binds the session and keeps it. Leave it running.
 5. `melt deploy` a spec with the database alone. `initdb` gets CCSD's verifier of the admin password through `scram_verifier`, and the `pg` health check logs in through the broker of step 4. On the native provider the database's data volume is registered once, to the database service, and `initdb` runs before it ("A setup job writes its service's volume").
-6. Start one admin broker per database `melt init-host` touches, each under its own `ccsd-ctl session keep`, then run `melt init-host --ccsd-socket PATH --owner-uid <operator UID> --admin-broker DB=ENDPOINT:SOCKET...` against that database. It creates the application roles through those brokers (the three defaults, or those `--roles FILE` declares), and stores every role password in CCSD. Name one place for the KMS master keys. `--out DIR` writes the key file (`kms/master.keys`), and a later epoch also takes `--previous-keys FILE` and carries every older master key version forward. `--kms-ccsd-path PATH`, which requires `--epoch`, stores every version in CCSD instead and writes no file ("Rotating the master key"). It reads no admin password.
+6. Start one admin broker per database `melt init-host` touches, each under its own `ccsd-ctl session keep`, then run `melt init-host --owner-uid <operator UID> --admin-broker DB=ENDPOINT:SOCKET...` against that database. It takes core's socket from the settings file. It creates the application roles through those brokers (the three defaults, or those `--roles FILE` declares), and stores every role password in CCSD. Name one place for the KMS master keys. `--out DIR` writes the key file (`kms/master.keys`), and a later epoch also takes `--previous-keys FILE` and carries every older master key version forward. `--kms-ccsd-path PATH`, which requires `--epoch`, stores every version in CCSD instead and writes no file ("Rotating the master key"). It reads no admin password.
 7. Start `ccsd-pg-broker` on the endpoint of each workload with a `database` block, each under its own `ccsd-ctl session keep` with the operator's UID, and leave it running, so a job that connects minutes later still gets in ("Database passwords", "Keeping a hand-bound session"). The init-host brokers of step 6 stay serving while their commands run. The operator may stop them once init-host is done: nothing else uses them, and each renewal takes room in CCSD's journal.
 8. `melt deploy` the full spec. A job with `after: <database>` seeds the schema as the admin role through its own broker, once the database is healthy in the same run. Each service reaches Postgres through its own broker endpoint. The database is unchanged, so it is left alone.
 
@@ -714,6 +725,59 @@ Limits. Not proven, and not built:
 - A root deploy. `ccsd-ctl` refuses root as a session's principal and the broker refuses to run as root.
 - Separate accounts do not make a host fit for production alone. The risks of the one-account model that this removes are the workload's reach into CCSD's policy, secrets, sessions and files. The unprivileged tier's confinement remains an aid and not a boundary against a hostile image (`docs/design/runtime-unprivileged.md`).
 - An administrator's account that holds `CAP_SETUID` can become any account, so its compromise is CCSD's. That account runs only `melt deploy` and CCSD.
+
+### The CCSD roles under their own users
+
+Feature `melt-init-host-starts-ccsd-roles-as-their-own-users`. Code: `crates/melt-cli/src/init_host/cred_user.rs`. `melt init-host` starts a CCSD role as the user the settings file gives it ("The CCSD roles `melt init-host` starts"). It is an opt-in per role. With none of the keys below every role runs as the calling user, and nothing here applies.
+
+The user of a role is the first of these:
+
+1. `user` of the role's `start` entry, a UID or `UID:GID`. A UID alone gets its primary group from the host's user database.
+2. For `core`, `users.core`. For `seal-service`, `users.service`.
+3. The calling user.
+
+A host whose settings file already gives `users.core` or `users.service` another UID than the caller's is changed by this. `--cred-only` ran that role as the caller before. It now starts the role as that user, or refuses. Root must then own the settings file ("What the operator makes", below).
+
+```yaml
+users: { core: 991, service: 992, allow: [1000], admin: [1000] }
+seal: { socket: /srv/ccsd/seal/s.sock, uid: 992, dir: /srv/ccsd/key }
+start:
+  - role: seal-service
+    user: "992:991"
+    args: ["--socket-gid", "991"]
+  - role: core
+```
+
+A role whose user is given starts through `melt_runtime::as_account`. Before CCSD's code runs, the process sets `no_new_privs`, drops every supplementary group, sets its real, effective and saved UID and GID, and drops every capability. A caller that names its own UID and holds no `CAP_SETGID` cannot drop its groups, so the role keeps them. A role under another user starts in `/`, so its `args` need absolute paths. Because core holds no capability, it starts a child role only as its own user.
+
+**What the operator makes.** Melt makes no user, no directory for another user, and changes no owner. For a role under another user:
+
+- The directory of `socket` and the one above `store` belong to core's user. The directory of `seal.socket` and `seal.dir` belong to the seal service's user.
+- Root owns the settings file, and the role's user can read it. A role reads only a file of its own user or root's.
+- The role's user can run the `melt` file.
+- CCSD's sockets open to their own user alone. The seal service's socket opens to core's group with `--socket-gid`. The service gives its socket that group only when it runs with it, so its `user` names the group, as in the example, and its socket directory lets the group through. Core's socket opens to other accounts when the operator changes its mode after core starts.
+
+`state` stays the caller's. The keeper opens a role's log there and hands it to the role.
+
+**The refusals.** `--cred-only` checks every role before it makes a directory or starts a process, and the keeper checks again when it starts. Each refusal exits 2 and names the role. No role is ever started as the caller in place of the user it was given. Refused are:
+
+- root as the user or the group, and the id 4294967295, which the kernel reads as "no change";
+- a UID the host's user database does not hold. The caller's own UID is not looked up;
+- another user or group while the calling account lacks `CAP_SETUID` or `CAP_SETGID`;
+- a settings file that root does not own, for a role under another user;
+- one of the directories above that is missing, is a link, or belongs to another user than the role's;
+- a role that runs already under another user than the settings now give. Run `--cred-stop` first.
+
+`--cred-stop` signals a role under another user, which needs `CAP_KILL` on the calling account. Without it the stop exits 2, names the role, and ends nothing, the keeper included.
+
+Melt checks no rule of CCSD's about users. `users.allow`, `users.admin`, `users.service` and `seal.uid` reach core as flags, and a set CCSD does not accept is CCSD's own refusal at start.
+
+Limits:
+
+- The calling account that holds `CAP_SETUID` can become any account, core's among them. So this separates core from the workloads and the brokers, and not from the account that runs `melt init-host`.
+- Melt finds a running role by its command line in `/proc`. A `/proc` that hides other users' processes (`hidepid`) hides such a role from Melt.
+
+Evidence, advisory. CI has one account. `tests/init_host_cred.rs` starts roles with the user set to the test's own UID, and proves each refusal with true facts or injected ones. That the kernel gives each role its own account is not shown: the hand run for it, `tests/init_host_cred_users_hand_run.sh`, is written and has not run (`ci/not-run-in-ci.tsv`).
 
 ### Separate accounts on the fastenv provider
 
@@ -987,7 +1051,7 @@ volumes:
 - A read-only job entry is never handed over (`volumes_of` is not needed for it), because it writes nothing.
 - The mount is a bind of a registered volume's data directory. The provider still mounts no host directory.
 
-**The CCSD socket pattern.** A service reaches a host CCSD through a socket inside a shared volume. The operator registers a volume over a directory with `fastenv register-volume --shared-readonly`, starts ccsd with `--socket <that directory>/ccsd.sock`, and the workload mounts the volume read-only. Connecting to a Unix socket on a read-only mount works. The same form lets a scaled worker read a CA certificate that another service's volume holds. CCSD decides by the caller's UID, and on the native provider that is the fastenv server's host UID for every workload. A workload that mounts such a volume can therefore ask that daemon for everything its policy allows that UID. When the scheduler runs as that UID and takes a scaled service's secrets from the same daemon, those secrets are among it ("Secrets of a scaled service", "The socket stays outside every workload"). Melt does not check this.
+**The CCSD socket pattern.** A service reaches a host CCSD through a socket inside a shared volume. The operator registers a volume over a directory with `fastenv register-volume --shared-readonly`, names `<that directory>/ccsd.sock` as `socket` in the settings file `melt init-host --cred-only` starts CCSD from ("The CCSD roles `melt init-host` starts"), and the workload mounts the volume read-only. Connecting to a Unix socket on a read-only mount works. The same form lets a scaled worker read a CA certificate that another service's volume holds. CCSD decides by the caller's UID, and on the native provider that is the fastenv server's host UID for every workload. A workload that mounts such a volume can therefore ask that daemon for everything its policy allows that UID. When the scheduler runs as that UID and takes a scaled service's secrets from the same daemon, those secrets are among it ("Secrets of a scaled service", "The socket stays outside every workload"). Melt does not check this.
 
 Tests: `native_deploy::tests::a_read_only_volume_entry_maps_to_a_read_only_mount_and_the_plain_form_stays_writable`; `volume_read_only_attach_from_another_scope_needs_shared_readonly_and_never_writes` in `crates/fastenv/tests/runtime_admission.rs`; the file read, the socket connect and the refused write in `crates/fastenv/tests/read_only_mount_real.rs` on a grant host (advisory).
 
@@ -1430,7 +1494,7 @@ Features `melt-cred-command-passes-through-to-ccsd` and `melt-cred-fills-project
 
 `melt dev` and `melt deploy` start each CCSD role this way, as the running `melt` program with `cred --no-settings ROLE` (feature `melt-dev-starts-ccsd-from-the-melt-program`, "The CCSD stage of a dev run" and "Rotating a database password").
 
-Not built yet: `melt init-host` starts no CCSD role.
+`melt init-host` starts the CCSD roles of a host this way too, with the settings file ("The CCSD roles `melt init-host` starts").
 
 Tests: `tests/cred_pass_through.rs` runs each role beside CCSD's own program, and a real core and seal service under `melt cred`. `tests/cred_settings.rs` covers the next section.
 
@@ -1458,8 +1522,8 @@ YAML. Every key is optional.
 | `store` | core's store directory, an absolute path |
 | `store_id` | the store's id, 32 hex digits in quotes |
 | `profile` | `development` or `hardened` |
-| `users.core` | the UID core runs as |
-| `users.service` | the UID of CCSD's service user |
+| `users.core` | the UID core runs as. `melt init-host` starts core as it |
+| `users.service` | the UID of CCSD's service user. `melt init-host` starts the seal service as it |
 | `users.allow` | a list of UIDs |
 | `users.admin` | a list of UIDs |
 | `users.pg_brokers` | a list of `uid` and `provider` pairs |
@@ -1467,6 +1531,8 @@ YAML. Every key is optional.
 | `seal.uid` | the UID core accepts behind that socket |
 | `seal.key` | the seal service's public key, 64 hex digits in quotes |
 | `seal.dir` | the seal service's key directory, an absolute path. Only the host that runs the seal service sets it |
+| `state` | the directory of the records of the roles `melt init-host` starts, an absolute path |
+| `start` | the roles this host runs, in start order ("The CCSD roles `melt init-host` starts") |
 
 ```yaml
 socket: /run/ccsd/core.sock
@@ -1482,7 +1548,7 @@ users:
 
 The file holds no secret and has no key for one. It must be a regular file, not a link. Its owner must be the calling user or root, and group and other must not be able to write it, because another user could otherwise point a command at a false core.
 
-Melt refuses a named file that does not exist, a file that does not parse, an unknown key, a path that is not absolute, a UID that is not a number, a profile word CCSD does not have, and a wrong owner or mode. It exits 2 before any CCSD code runs, with a line that starts `melt cred:` and names the file and the key. This holds for every role, those that get nothing filled among them. Melt checks nothing else about a value.
+Melt refuses a named file that does not exist, a file that does not parse, an unknown key, a path that is not absolute, a UID that is not a number, a `store_id` or `seal.key` with a character that is no hex digit, a profile word CCSD does not have, and a wrong owner or mode. It exits 2 before any CCSD code runs, with a line that starts `melt cred:` and names the file and the key. This holds for every role, those that get nothing filled among them. Melt checks nothing else about a value.
 
 ### What is filled
 
@@ -1518,7 +1584,63 @@ The filled flags come first. The user's arguments follow as one unbroken run. A 
 - With the role's `-bin` flag or any of its `-arg` flags in the user's arguments, nothing is filled for that role.
 - A role that is not configured gets nothing, because `ccsd` refuses a program for it.
 
-Not built yet: `melt init-host`, `melt dev`, `melt deploy` and `melt web-bundle sign` do not read this file, and `melt new` writes none.
+`melt cred` fills nothing from `state` and `start`. Only `melt init-host` uses them.
+
+Not built yet: `melt dev`, `melt deploy` and `melt web-bundle sign` do not read this file. `melt new` writes one for each host (`docs/design/new.md`, "The deploy spec").
+
+## The CCSD roles `melt init-host` starts
+
+Feature `melt-init-host-starts-ccsd-roles`. Code: `crates/melt-cli/src/init_host/cred_stage.rs`. Owner decision of 21 December 2026 in `docs/decisions.md`, "`melt-cred` is a pass-through of CCSD, and Melt ships CCSD".
+
+`melt init-host` sets up and starts the CCSD roles the settings file lists. Each role is a process of the `melt` program, started as `melt cred --settings FILE ROLE`, so it fills its flags from the same file. By default every role runs as the user who runs the command ("The one-account model"). The settings can give a role a user of its own ("The CCSD roles under their own users").
+
+| Command | What it does |
+| --- | --- |
+| `melt init-host --cred-only [--settings FILE]` | Starts each listed role that does not run, waits for it and prints one line per role. It reads nothing from standard input |
+| `melt init-host --cred-status [--settings FILE]` | Prints one line per role: `running` with its pid and its UID, `stopped`, or `failed` with the reason. It exits 0 only when every role is ready and the keeper runs |
+| `melt init-host --cred-stop [--settings FILE]` | Ends the keeper, then the roles in reverse order |
+
+A full `melt init-host` first does what `--cred-only` does when the settings hold a `start` list. It checks its own flags before that, and reads the recovery phrase after it.
+
+**The settings.** The file is the one of "Project settings for `melt cred`". Two keys are for this command.
+
+- `state` is an absolute directory. It holds each role's pid, log and last status, the keeper's pid and log, the store id (`store-id`) and the seal key (`seal-key`).
+- `start` is the list of the roles this host runs, in start order. Each entry has `role`, a role of `melt cred`. It may have `args`, a list of texts passed after the role unchanged, which win over the settings as any argument does. It may have `ready`, a text to wait for in the role's output. It may have `user`, the UID or `UID:GID` the role runs as. A role is listed once.
+
+```yaml
+state: /srv/app/ccsd/state
+start:
+  - role: seal-service
+  - role: core
+    args: ["--responder", "1000"]
+```
+
+A serving host lists `audit-sink`, `audit-verifier` and `core`. A control host that holds the seal lists `seal-service` alone. A host that keeps its seal local lists `seal-service` before `core`. Paths in `args` are best absolute: a role runs in the directory the command ran in.
+
+`--cred-only` needs `state` and `start`, and `socket` when `core` is listed. It refuses a value that still holds `FILL-IN-`, the mark of a value `melt new` left for the operator. It exits 2 and names the key, or the role and its flag, before it makes a directory or starts a role.
+
+**Setting up.** Melt makes these directories when they are missing, with mode 0700: `state`, the directory of `socket` and the one above `store` when `core` is listed, and the directory of `seal.socket` when `seal-service` is listed. A directory that exists is never changed. For a role under another user Melt makes none of them. Melt makes no user, no mount and no unit, and runs nothing as root.
+
+**Starting.** The command starts one detached keeper, the hidden word `melt init-host cred-keep FILE`, as `melt deploy` starts `pg-supervise`. The keeper starts the roles in order. Each gets an empty environment, `/dev/null` as standard input, a process group of its own and `<state>/<role>.log` for its output.
+
+- A role starts only once each role before it is ready. `core` and `seal-service` are ready when they say they listen, and `audit-sink`, `audit-verifier` and `checkpoint-store` when they print `ready`. Another role is ready when it prints its entry's `ready` text, or at once when it has none. The command waits up to 60 seconds for each role, then exits 1 and names the role and its log. The keeper goes on trying.
+- **The store.** On the first start of `core`, with no `store_id` in the settings, the keeper adds `--create-store` and records the id core prints. Every later start passes that id as `--store-id`. A `store_id` in the settings that is not the recorded one is refused by name, and so is `--create-store` in `args`. So Melt never creates a store a second time, and a store that is gone is CCSD's own refusal.
+- **The seal key.** When `seal-service` is listed and the settings hold no `seal.key`, the keeper records the public key the service prints and passes it to `core` as `--seal-service-key`.
+- A role that runs is left alone and printed as `already running`. A recorded pid counts only when that process has the role's command line. So the same command is the startup path after a host restart: the host's start-up runs `melt init-host --cred-only` and then `melt deploy resume`. Melt installs no boot unit.
+
+**Keeping.** The keeper starts a role that ended again, after 1 second and then twice as long each time up to 30 seconds. A role that exits 2 before it is ready is a start CCSD refused. The keeper does not try it again and starts no role after it. `--cred-only` then exits 1 with the reason, and `--cred-status` prints `failed`. Run `--cred-only` again once the cause is mended. `core` supervises its own children. The roles outlive the keeper, and the next `--cred-only` starts a new keeper that takes them over.
+
+After an unclean stop CCSD opens its store only with a `--responder`, and starts in `ReconcileRequired`. Without one in core's `args` the restart is refused and core stays `failed`. The keeper confirms nothing: the operator runs `melt cred ctl reconcile confirm`.
+
+**Stopping.** `--cred-stop` sends each role `SIGTERM`. It waits 30 seconds for `core`, which closes its store, and 5 seconds for another role. Then it sends `SIGKILL`. The store, the logs, the store id and the seal key stay. Stop the roles before you take one out of the `start` list or move the file, because Melt finds a role by both.
+
+**The phrase.** The roles start before the recovery phrase is read. No started process gets a byte of standard input, a variable or an argument that is not from the settings.
+
+**What stays with the operator:** the settings file, the ssh forward of a remote seal, importing the admin password, applying the policy, keeping sessions, and the brokers. Each is a `melt cred` command or a `melt deploy` action.
+
+Not built: a boot unit.
+
+Tests, advisory, one host and one UID: `tests/init_host_cred.rs` runs the `melt` program, a real core and a real seal service, and for the full run a real Postgres and brokers. No host restart is run, and the audit roles are not started. `tests/new_cred_settings.rs` starts them, with core, from the settings `melt new` writes.
 
 ## Node registry
 

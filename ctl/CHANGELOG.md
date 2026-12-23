@@ -4,26 +4,14 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 
 ## Unreleased
 
-- Plan groups organize work only (`forgectl-groups-are-not-releases`, owner
-  concern of 15 December 2026). `forgectl release-tag` is removed: clap
-  answers `unrecognized subcommand 'release-tag'`. flowd refuses a `release-tag`
-  gate request as an unknown command, and the wire value `RELEASE_TAG = 6`
-  stays reserved in `flowd.proto`. Each repo names and cuts its own releases.
-- `forgectl backup` pushes no tags by default. It pushes the tags reachable
-  from trunk that match the new `release_tag_patterns` list in
-  `.forgectl.yaml`, such as `['v*', 'melt/v*']`. A `<group>/v*` tag is not
-  pushed unless a pattern names it. An older forgectl refuses a
-  `.forgectl.yaml` that sets the key, so install this release before a repo
-  sets it.
-
-- `batch-record` accepts a `gate-lane` line as evidence for a batch tip
-  (`forgectl-landing-accepts-lane-proof`, owner decision of 21 December 2026).
-  A `lane=code` pass clears any change. A `lane=docs` pass clears only a change
-  that trunk's `docs` globs and trunk's `scripts/ci-scope.sh` both call docs;
-  otherwise it is refused as `batch-lane-mismatch`, or `batch-lane-no-scope`
-  when trunk has no picker. `show-batch` and `check-merge-ready --batch` print
-  the lane. A `gate-packages` line is handled as before.
-
+- `forge-rustc-cache` never sets the time of a hardlinked file
+  (`rustc-cache-restore-changes-files-a-linker-reads`). A cache hit in one
+  build dir no longer stops a wild link in another with "was changed while we
+  were running". The smallest output of each crate, usually its `.rmeta`, is
+  now a private copy with a new time, so a restored build dir takes more disk
+  than before. Store entries keep their format. The fix works once every build
+  on the host runs the new wrapper, so install it before you drop
+  `FORGE_RUSTC_CACHE_RESTORE=copy`.
 - `build-output register --worktree <path> <dir>` records who owns a build
   dir: the plan feature of the worktree's branch, or the worktree itself when
   no feature has the branch. A dir that has a record keeps it. A
@@ -35,6 +23,40 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
 - A build dir that a process has mounted, such as a container at `/target`,
   counts as in use. A dir that cannot be removed whole loses what can go: the
   release names the paths left, keeps the record and goes on.
+
+## 0.26.0
+
+- `show` and `show-plan` print no `RELEASE DUE` line for a completed plan
+  group, their `--json` output has no `release_due` list, and `merge-feature`
+  prints no `release:` reminder (`forgectl-no-release-due-for-groups`, owner
+  decision of 15 December 2026).
+- The `replan` and `spec` skills and the plugin README say who runs
+  `force-close`: `--merged` is for work already on trunk, and `--wontfix` is
+  the owner's alone.
+- Plan groups organize work only (`forgectl-groups-are-not-releases`, owner
+  concern of 15 December 2026). `forgectl release-tag` is removed: clap
+  answers `unrecognized subcommand 'release-tag'`. flowd refuses a `release-tag`
+  gate request as an unknown command, and the wire value `RELEASE_TAG = 6`
+  stays reserved in `flowd.proto`. Each repo names and cuts its own releases.
+- `forgectl backup` pushes no tags by default. It pushes the tags reachable
+  from trunk that match the new `release_tag_patterns` list in
+  `.forgectl.yaml`, such as `['v*', 'melt/v*']`. A `<group>/v*` tag is not
+  pushed unless a pattern names it. An older forgectl refuses a
+  `.forgectl.yaml` that sets the key, so install this release before a repo
+  sets it.
+- `batch-record` accepts a `gate-lane` line as evidence for a batch tip
+  (`forgectl-landing-accepts-lane-proof`, owner decision of 21 December 2026).
+  A `lane=code` pass clears any change. A `lane=docs` pass clears only a change
+  that trunk's `docs` globs and trunk's `scripts/ci-scope.sh` both call docs;
+  otherwise it is refused as `batch-lane-mismatch`, or `batch-lane-no-scope`
+  when trunk has no picker. `show-batch` and `check-merge-ready --batch` print
+  the lane. A `gate-packages` line is handled as before.
+- The forgectl plugin is 0.33.41. Its new hook refuses software CI on a
+  docs-only change (`ci-docs-lane-without-cargo-and-docs-only-refusals`). It
+  takes force once this plugin version is installed.
+- The example dashboard loads archive months, CI evidence and feature details
+  on demand, through the new `forgectl dashboard-view <view> [<id>]` command,
+  which prints compact JSON.
 
 ## 0.25.0
 

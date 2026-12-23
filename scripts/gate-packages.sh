@@ -44,7 +44,8 @@
 #     a run that was refused, empty or killed. CI_RERUN_FAILED_ONLY=off starts every binary of the job.
 #   - On another tree a binary is reused when nothing it depends on changed: the files of its package's dependency
 #     closure as trunk's ci/affected-packages.py draws it, the files they embed or declare, the global inputs, the image
-#     and the skip args. A binary whose inputs cannot be told starts. CI_CLOSURE_SELECT=off reuses only this tree's.
+#     and the skip args. A binary whose inputs cannot be told starts, and so does one its package lists under
+#     [package.metadata.ci] uncached. CI_CLOSURE_SELECT=off reuses only this tree's.
 #   - CI_FULL=1 starts every binary and reuses nothing.
 # With cargo test the job still makes one run for the non-ctl packages and one for ctl's. A run names only the packages
 # that hold a binary to start. It adds target filters (--lib, --bin, --test, --doc) when they start no binary that has a

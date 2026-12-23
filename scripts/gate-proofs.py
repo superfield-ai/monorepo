@@ -36,6 +36,11 @@ proof in the tree's store, and one in ~/tmp/monorepo-gate-proofs/closure-<toolch
 that is known. A started binary that earned none loses the proof it had. A run that was killed, or whose log and exit
 code disagree, proves nothing. A binary that ran and held no test to execute gets a `.none` record. That is no proof
 and is never counted as reused. It only says that starting the binary again on the same inputs tests nothing.
+
+A fingerprint sees files. A test that reads the network, an environment variable or a container has an input it does not
+see. The package lists the test's target under `[package.metadata.ci] uncached`, and that binary uses no record of
+another tree. A package with a workspace build script in its closure has no fingerprint, because what the script runs
+or reads is not seen.
 """
 
 import argparse
@@ -48,6 +53,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 SUMMARY = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 
@@ -252,8 +258,29 @@ def trunk_selector(trunk, tmp, meta_path):
     return selector + config, module, closures, module.docs_globs(config)
 
 
+def uncached_of(ci, name):
+    """The test targets a package lists under `[package.metadata.ci] uncached`. An error when that is no list of names."""
+    listed = ci.get("uncached", [])
+    if not isinstance(listed, list) or not all(isinstance(x, str) for x in listed):
+        raise ValueError(f"{name} declares uncached = {listed!r}, which is no list of test targets")
+    return listed
+
+
+def uncached_targets(meta, trunk):
+    """{package: the targets it lists as uncached}, in the change or on trunk. A branch adds a name and removes none."""
+    out = {}
+    for p in meta["packages"]:
+        out.setdefault(p["name"], set()).update(uncached_of((p.get("metadata") or {}).get("ci") or {}, p["name"]))
+    for hit in git("grep", "-lI", "-e", "uncached", trunk, "--", "*Cargo.toml", ok=(0, 1)).splitlines():
+        package = tomllib.loads(git("show", hit)).get("package") or {}
+        name = package.get("name", "")
+        out.setdefault(name, set()).update(uncached_of((package.get("metadata") or {}).get("ci") or {}, name))
+    return out
+
+
 def fingerprint_packages(meta, meta_path, trunk, wanted, environment):
-    """{package: {"fingerprint": hex} or {"unknown": why}} for the tree at HEAD, for every wanted package.
+    """{package: {"fingerprint": hex, "uncached": [targets]} or {"unknown": why}} for the tree at HEAD, for every
+    wanted package.
 
     The hash covers the files of every package in the closure trunk's selector draws, the files their Rust sources embed,
     the `reads` and `scans` paths they declare, the global inputs, and `environment`. `builds` names packages, so it is
@@ -296,8 +323,11 @@ def fingerprint_packages(meta, meta_path, trunk, wanted, environment):
                     unplaced.setdefault(owner, f"{path}:{number} embeds {target}, which is no file of the tree")
         for path in sorted(upward & set(manifest)):
             unplaced.setdefault(owner_of.get(path), f"{path}:{manifest[path]} may walk up from CARGO_MANIFEST_DIR")
+        uncached = uncached_targets(meta, trunk)
         declared = {}
         for p in meta["packages"]:
+            if any("custom-build" in t.get("kind", []) for t in p.get("targets", [])):
+                unplaced.setdefault(p["name"], f"{p['name']} has a build script, and what it runs or reads is not seen")
             ci = (p.get("metadata") or {}).get("ci") or {}
             for path in list(ci.get("reads", [])) + list(ci.get("scans", [])):
                 prefix = path.rstrip("/")
@@ -321,7 +351,7 @@ def fingerprint_packages(meta, meta_path, trunk, wanted, environment):
             for m in members:
                 parts += [m, digest(owned.get(m, [])), digest(sorted(embeds.get(m, ()))),
                           digest(sorted(set(declared.get(m, ()))))]
-            out[name] = {"fingerprint": digest(parts)}
+            out[name] = {"fingerprint": digest(parts), "uncached": sorted(uncached.get(name, ()))}
         return out
 
 
@@ -435,7 +465,8 @@ def target_filters(packages, by_package):
 def cmd_plan(a):
     """Write the runs of one lane to OUT: <run>.json (what the run starts), <run>.args, and for nextest `filter`.
 
-    Prints one `reused: ...` line per binary the lane does not start, and `reused=<n>` last.
+    Prints one `reused: ...` line per binary the lane does not start, one line per binary that starts because its package
+    lists it as uncached, and `reused=<n>` last.
     """
     with open(a.meta, encoding="utf-8") as f:
         meta = json.load(f)
@@ -454,10 +485,14 @@ def cmd_plan(a):
                 "examples": any("example" in t.get("kind", []) for t in p.get("targets", []))}
     everything = []
     for n in names:
-        base = (fingerprints.get(n) or {}).get("fingerprint")
+        known = fingerprints.get(n) or {}
+        base = known.get("fingerprint")
         for b in by_package[n]["binaries"]:
             b["fingerprint"] = digest([base, b["check"]]) if base else ""
-            b["state"], b["record"] = find_record(a.root, plan, b, stores)
+            b["uncached"] = b["target"] in known.get("uncached", [])
+            b["state"], b["record"] = find_record(a.root, plan, b, [s for s in stores if s == "tree" or not b["uncached"]])
+            if b["uncached"] and b["state"] == "open" and "closure" in stores:
+                print(f"starts on every new tree: {b['check']}: {n} lists {b['target']} under [package.metadata.ci] uncached")
             everything.append(b)
     # Nothing is left out on the word of `.none` records alone: a lane with no pass runs whole.
     if not any(b["state"] == "proven" for b in everything):
@@ -697,7 +732,9 @@ def cmd_write_binaries(a):
                   ("tree", plan["tree"]), ("toolchain", plan["toolchain"]), ("runner", plan["runner"]),
                   ("env", plan["env"]), ("fingerprint", b["fingerprint"]), ("sha", plan["sha"]),
                   ("source_log", a.log), ("source_time", a.time), ("executed", str(passed.get(b["check"], 0)))]
-        for path in record_paths(a.root, plan, b, suffix).values():
+        for store, path in record_paths(a.root, plan, b, suffix).items():
+            if store == "closure" and b.get("uncached"):
+                continue
             os.makedirs(os.path.dirname(path), exist_ok=True)
             put(path, "".join(f"{k}={v}\n" for k, v in fields))
     note = "" if verdict else " (the log and the exit code do not add up to a finished run)"

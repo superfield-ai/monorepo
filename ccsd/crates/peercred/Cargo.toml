@@ -4,5 +4,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[package.metadata.ci]
+# The tests make their folders under std::env::temp_dir(), which reads TMPDIR.
+uncached = ["ccsd_peercred"]
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"

@@ -6,7 +6,12 @@ license.workspace = true
 
 [package.metadata.ci]
 # `tests/scram_verifier_activation.rs` embeds the deploy guide `melt new` writes and applies its policy.
-scans = ["melt/crates/melt-cli/templates/deploy-guide.md"]
+# `tests/session_keep_process.rs` embeds the guide and its two settings files, and runs their commands.
+scans = [
+    "melt/crates/melt-cli/templates/deploy-guide.md",
+    "melt/crates/melt-cli/templates/cred.yaml",
+    "melt/crates/melt-cli/templates/cred-seal.yaml",
+]
 
 [[bin]]
 name = "ccsd"
