@@ -314,6 +314,10 @@ pub const ADVICE: &[Advice] = &[
     a("invalid_limit", "limit is a whole number over 0.", &[h("wait.retry", "send it again without limit")], None),
     a("invalid_cursor", "after is a cursor a list returned as next.", &[h("wait.retry", "send it again without after")], None),
     a("forge_stale_cursor", "The list changed under the cursor.", &[h("wait.retry", "read the list again from its start, without after")], None),
+    // ---- A run and the one slot of its project ----
+    a("already_terminal", "The request has its result, and a cancel does not change it. For a CI run the cancel was still passed on: flowd runs one attempt of a project at a time, and it may hold this run's attempt with an unknown outcome, so that later runs of the project stay queued with a waiting text. flowd ends such an attempt once its runtime is confirmed gone, by itself or when asked like this. It never counts the attempt as passed.",
+      &[h("requests.get", "the run that waits: it starts once waiting is gone"), h("wait.retry", "send this cancel again in a minute if waiting stays")],
+      Some("Whoever runs this server, when waiting stays for many minutes: the runtime of the old attempt does not end, and only the host can end it. Nothing you call changes that.")),
     // ---- Money ----
     a("payment_required", "The organization's balance does not cover this request. The reply names the billing page.",
       &[h("billing.ledger", "read the balance and what is owed")],

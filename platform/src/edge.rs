@@ -435,6 +435,88 @@ fn trace_of(req: &Request) -> TraceContext {
     TraceContext::parse(&req.ctx.trace.traceparent()).unwrap_or_else(TraceContext::new_root)
 }
 
+// Plan: forge prototype plan, owner instruction of 23 December 2026: the demo moved from a quick tunnel's address to a
+//       fixed name, and the old address still reaches the edge.
+// Intent: a caller on a host that is not the public origin learns the origin, and gets no half-working answer. A
+//         signed challenge, a pairing URL and the browser's cookie all name the one origin, so nothing an agent or a
+//         browser does through another host can finish there.
+// Approach: the outermost layer. A request whose `Host` (or HTTP/2 authority) is neither the public origin's host nor
+//           loopback is answered `421 wrong_origin` with the origin, the same path at the origin, and the guide's
+//           URL: JSON under the `next` rule, or a small page for a browser. `/health` answers on every host, for
+//           probes. A request with no host passes. Nothing redirects, because a redirected write would be replayed.
+// Status: prototype, compile only, untested.
+fn one_origin_layer(origin: &str) -> Middleware {
+    let origin = origin.trim_end_matches('/').to_string();
+    let public_host = origin
+        .split_once("://")
+        .map_or(origin.as_str(), |(_, rest)| rest)
+        .to_ascii_lowercase();
+    Arc::new(move |req: Request, next: Next| {
+        let host = req
+            .head
+            .headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| req.head.uri.authority().map(|a| a.as_str()))
+            .map(str::to_ascii_lowercase);
+        let Some(host) = host else {
+            return next.run(req);
+        };
+        let name = host
+            .strip_prefix('[')
+            .and_then(|h| h.split_once(']').map(|(name, _)| name))
+            .unwrap_or_else(|| host.rsplit_once(':').map_or(host.as_str(), |(name, _)| name));
+        let local = matches!(name, "127.0.0.1" | "localhost" | "::1");
+        if local || host == public_host || req.path() == "/health" {
+            return next.run(req);
+        }
+        let here = format!("{origin}{}", req.path());
+        let wants_page = req
+            .head
+            .headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/html"));
+        let res = if wants_page {
+            html(
+                StatusCode::MISDIRECTED_REQUEST,
+                format!(
+                    "<!doctype html><meta charset=\"utf-8\"><title>Superfield moved</title>\
+                     <h1>This address moved</h1>\
+                     <p>Superfield now answers at <a href=\"{origin}/\">{origin}</a>. The address you opened no \
+                     longer works.</p>\
+                     <p>The same page there: <a href=\"{here}\">{here}</a></p>\
+                     <p>Your browser's key belongs to the old address and does not move. Open \
+                     <a href=\"{origin}/\">{origin}/</a>, copy the pairing URL it shows, and give it to your agent. \
+                     The agent connects this browser to your organization with the key it already holds. Nothing \
+                     of your organization is lost.</p>"
+                ),
+            )
+        } else {
+            let doc = serde_json::json!({
+                "error": "wrong_origin",
+                "meaning": format!("This server's one public origin is {origin}. The host you called is not it, so nothing is answered here. Your agent key, your organization and its data are unchanged: only the address moved. A session token made through the old address still works at the origin until it expires."),
+                "origin": origin,
+                "same_call_at": here,
+                "guide": format!("{origin}/v1/guide"),
+                "next": [
+                    { "method": "GET", "path": format!("{origin}/v1/guide"), "summary": "Read the guide at the origin. With your token it shows your progress and the exact next calls. Its section coming_back lists every way back by what you still hold.", "when": "first" },
+                    { "method": req.method().as_str(), "path": here, "summary": "Send this same call to the origin. Use the origin for every call, for Git remotes and for every URL you give a person.", "when": "then" },
+                    { "method": "POST", "path": format!("{origin}/v1/sessions/challenges"), "summary": "Log in at the origin with the agent key you stored. Do not register again: that makes a new, empty organization.", "when": "your token is refused" },
+                ],
+            });
+            let mut res = http::Response::new(full(doc.to_string()));
+            *res.status_mut() = StatusCode::MISDIRECTED_REQUEST;
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            );
+            res
+        };
+        Box::pin(async move { res })
+    })
+}
+
 /// Refuse at start a `PLATFORM_PUBLIC_ORIGIN` that `origin_check` would refuse, with a message that names the
 /// variable.
 pub fn check_public_origin(origin: &str) -> Result<(), String> {
@@ -467,7 +549,9 @@ pub fn server(
 ) -> Result<melt_http::Server, melt_http::InvalidOrigin> {
     let origin = melt_http::origin_check(&api.origin)?;
     let forge = api.forge;
+    let one_origin = one_origin_layer(&api.origin);
     Ok(melt_http::Server::new(router(api))
+        .layer(one_origin)
         .layer(origin)
         .layer(melt_http::rate_limit_paths(
             Arc::new(open_limiter),

@@ -553,8 +553,18 @@ impl AttemptEngine {
         }
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = state.reservations.get(project_id) {
+            // An attempt whose outcome is unknown holds the slot until its runtime is confirmed gone. Waiting alone
+            // may never free it, so the refusal names the call that asks for it.
+            let unknown = self
+                .load(*existing)
+                .is_ok_and(|r| r.state() == AttemptState::Unknown);
+            let how = if unknown {
+                "; its outcome is unknown, and CancelExecution of that attempt ends it once its runtime is confirmed gone"
+            } else {
+                ""
+            };
             return Err(ProtocolError::ResourceExhausted(format!(
-                "one execution slot per project: attempt {} still holds the {} slot; retry with backoff",
+                "one execution slot per project: attempt {} still holds the {} slot; retry with backoff{how}",
                 existing, project_id
             )));
         }
@@ -1853,6 +1863,19 @@ impl ExecutionBackend for AttemptEngine {
         };
         let now = (self.clock)();
         let mut record = self.load(execution_id)?;
+        if record.state() == AttemptState::Unknown {
+            // The one call that ends an attempt whose outcome is unknown: the supervisor is asked to end the
+            // runtime again, and the attempt ends only when the runtime is confirmed gone.
+            let settled = self.resolve_unknown(&mut record, true, now)?;
+            if !settled.is_terminal() || settled == AttemptState::Unknown {
+                return Err(ProtocolError::Unavailable(format!(
+                    "attempt {execution_id} stays unknown: its runtime cannot be confirmed gone, so it keeps the \
+                     project's slot. Cancel again later. If the runtime never ends, the operator of the flowd host \
+                     must end it"
+                )));
+            }
+            return Ok(record.status);
+        }
         if record.state().is_terminal() {
             return Ok(record.status);
         }

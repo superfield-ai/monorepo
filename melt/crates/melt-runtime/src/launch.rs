@@ -1448,19 +1448,26 @@ impl Container {
             })
     }
 
-    /// Stop the container: `SIGTERM` to PID 1, then after `grace` `cgroup.kill` (or `SIGKILL`). Reaps PID 1 and
+    /// Stop the container: `SIGTERM` to PID 1 ([`Container::stop_with`] sends the image's own stop signal), then after `grace` `cgroup.kill` (or `SIGKILL`). Reaps PID 1 and
     /// removes the cgroup and the container directory.
     pub fn stop(&self, grace: Duration) -> Result<Exit> {
-        let exit = self.end(grace)?;
+        self.stop_with(libc::SIGTERM, grace)
+    }
+
+    /// [`Container::stop`] with the signal the image asks for in place of `SIGTERM` (its `StopSignal`). Postgres
+    /// names `SIGINT`: on `SIGTERM` it waits for every client to leave, which a pooled client never does, so the
+    /// grace ran out, the kill followed, and the next start ran crash recovery.
+    pub fn stop_with(&self, signal: i32, grace: Duration) -> Result<Exit> {
+        let exit = self.end(signal, grace)?;
         self.cleanup()?;
         Ok(exit)
     }
 
-    fn end(&self, grace: Duration) -> Result<Exit> {
+    fn end(&self, signal: i32, grace: Duration) -> Result<Exit> {
         if let Some(e) = self.try_wait()? {
             return Ok(e);
         }
-        let _ = sys::pidfd_send_signal(&self.pidfd, libc::SIGTERM);
+        let _ = sys::pidfd_send_signal(&self.pidfd, signal);
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Some(e) = self.try_wait()? {
@@ -1636,7 +1643,7 @@ impl Drop for Container {
     fn drop(&mut self) {
         let cleaned = *self.cleaned.lock().unwrap_or_else(|p| p.into_inner());
         if !cleaned {
-            let _ = self.end(Duration::ZERO);
+            let _ = self.end(libc::SIGTERM, Duration::ZERO);
             let _ = self.cleanup();
         }
     }

@@ -336,6 +336,23 @@ impl Dispatcher {
         cancellation::audit_outcomes(c, self.audit.as_deref())
     }
 
+    /// Pass a cancel on to the executor for a CI request that already has its result. The result does not change.
+    /// The executor asks flowd to end the attempt the run left, when flowd has not reported it ended.
+    pub fn cancel_leftover(&self, c: &mut Connection, request_id: &str) -> Result<(), String> {
+        let r = c
+            .query(
+                "select d.operation_id from service_request_dispatches d
+                 join service_requests r on r.request_id = d.request_id
+                 where d.request_id = $1::uuid and r.kind = 'ci' and d.submit_outcome is not null",
+                &[Some(request_id)],
+            )
+            .map_err(|e| e.to_string())?;
+        match r.rows.first().and_then(|row| row[0].clone()) {
+            Some(operation) => self.executor.cancel(&operation),
+            None => Ok(()),
+        }
+    }
+
     /// Visit every record that has work: create records for queued requests that lack one, then step each pending
     /// record, each claim whose lease expired, and each submitted operation. Answers how many it visited.
     pub fn sweep(&self, c: &mut Connection) -> Result<usize, Answer> {
@@ -667,10 +684,17 @@ impl Dispatcher {
         }
         match report.status.as_str() {
             "queued" | "running" => {
+                // An operation that has not started may say what it waits for. The request's document shows it as
+                // `waiting` (`requests.rs`), so a run behind a held slot is not a silent queue.
+                let waiting = report
+                    .summary
+                    .as_deref()
+                    .filter(|s| report.status == "queued" && s.starts_with("waiting "))
+                    .map(requests::scrub_secrets_and_paths);
                 c.query(
-                    "update service_request_dispatches set last_error = null, updated_at = now()
+                    "update service_request_dispatches set last_error = $2, updated_at = now()
                      where dispatch_id = $1::uuid and status = 'submitted'",
-                    &[Some(&d.dispatch_id)],
+                    &[Some(d.dispatch_id.as_str()), waiting.as_deref()],
                 )
                 .map_err(dave::pg)?;
                 Ok(())
