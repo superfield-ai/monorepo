@@ -560,14 +560,6 @@ fn the_socket_comes_from_the_settings() {
         );
     }
 
-    // A path given on the command line wins. Nothing listens there.
-    let other = site.path("other.sock").display().to_string();
-    let o = full("host2", &["--ccsd-socket", &other]);
-    let (out, err) = text(&o);
-    assert_ne!(o.status.code(), Some(0), "{out}{err}");
-    assert!(err.contains(&other), "{err}");
-    drop(admin);
-
     // The core the settings name holds each password: a broker of the role logs in with it.
     for (role, db) in ROLES {
         let ep = Dir::new("ihc-role");
@@ -579,6 +571,15 @@ fn the_socket_comes_from_the_settings() {
             broker.log()
         );
     }
+
+    // A path given on the command line wins. Nothing listens there. The run sets new passwords in
+    // Postgres before it stores them, so it comes after the logins.
+    let other = site.path("other.sock").display().to_string();
+    let o = full("host2", &["--ccsd-socket", &other]);
+    let (out, err) = text(&o);
+    assert_ne!(o.status.code(), Some(0), "{out}{err}");
+    assert!(err.contains(&other), "{err}");
+    drop(admin);
 
     // With neither, the refusal names both.
     site.init_ok(&["--cred-stop"]);
