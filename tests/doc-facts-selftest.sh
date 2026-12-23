@@ -75,7 +75,7 @@ while read -r p; do
   [ -e "$R/$p" ] && continue
   mkdir -p "$R/$(dirname "$p")"
   : >"$R/$p"
-done < <(grep -oE '(^|[ (])(ci|scripts|tests|crates|anomaly|blueprint|ctl)/[A-Za-z0-9_/.-]+\.(sh|py|ts)' "$ROOT/scripts/ci-gates.sh" | tr -d ' (' | sort -u)
+done < <(grep -oE '(^|[ (])(ci|scripts|tests|crates|anomaly|blueprint|ctl|ccsd)/[A-Za-z0-9_/.-]+\.(sh|py|ts)' "$ROOT/scripts/ci-gates.sh" | tr -d ' (' | sort -u)
 g() { git -C "$R" "$@"; }
 g init -q -b main
 g config user.name t

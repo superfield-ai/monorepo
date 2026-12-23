@@ -1,8 +1,9 @@
 //! Release artifact manifest, SBOM and verifier (feature
 //! `ccsd-m5-reproducible-artifacts`, ADR 0028).
 //!
-//! A release directory is flat: the ccsd binaries, the SBOM and two files this
-//! module writes. `MANIFEST` lists `sha256 HEX NAME` for every other file,
+//! A release directory is flat: the ccsd binaries, the `melt` program that also
+//! contains them (`melt cred`), one SBOM for each of the two closures and two
+//! files this module writes. `MANIFEST` lists `sha256 HEX NAME` for every other file,
 //! sorted by name, and names the signer. `MANIFEST.sig` holds the Ed25519
 //! signature over the exact `MANIFEST` bytes, as hex. Ed25519 is `ring`, the
 //! same library as the receipt verifier (ADR 0021). The SBOM is CycloneDX 1.5
@@ -12,7 +13,7 @@
 //! `verify` refuses by name, in this order: a wrong signer, a manifest or
 //! signature that was changed, a file the manifest lists that is missing, a
 //! file whose digest differs, a file the manifest does not list, and a
-//! manifest that does not list the SBOM or a ccsd binary. Not proven here:
+//! manifest that does not list an SBOM, a ccsd binary or `melt`. Not proven here:
 //! trust in the public key. The caller supplies it. Release trust roots, TUF
 //! and update distribution are deferred (`ccsd/docs/plan.md`).
 
@@ -39,6 +40,19 @@ pub const BINARIES: &[&str] = &[
     "ccsd-ctl",
     "ccsd-approver",
 ];
+
+/// The `melt` program and the SBOM of its whole closure, CCSD's crates included
+/// (ADR 0028, the amendment). `melt` is no `[[bin]]` of `ccsd-core`, so it is
+/// not in [`BINARIES`].
+pub const MELT_FILES: &[&str] = &["melt", "melt.cdx.json"];
+
+/// Every file a release set holds, by name.
+fn required() -> impl Iterator<Item = &'static str> {
+    [SBOM]
+        .into_iter()
+        .chain(BINARIES.iter().copied())
+        .chain(MELT_FILES.iter().copied())
+}
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -118,23 +132,31 @@ pub fn read_secret_file(path: &Path) -> Result<String, String> {
 pub fn sign(dir: &Path, key_text: &str) -> Result<usize, String> {
     let pair = load_key(key_text)?;
     let files = digests(dir)?;
-    for need in std::iter::once(&SBOM).chain(BINARIES) {
-        if !files.contains_key(*need) {
+    for need in required() {
+        if !files.contains_key(need) {
             return Err(format!(
                 "cannot sign: {need} is missing from {}",
                 dir.display()
             ));
         }
     }
+    write_manifest(dir, &pair, &files)?;
+    Ok(files.len())
+}
+
+fn write_manifest(
+    dir: &Path,
+    pair: &Ed25519KeyPair,
+    files: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let mut text = format!("{HEADER}\nsigner {}\n", hex(pair.public_key().as_ref()));
-    for (name, d) in &files {
+    for (name, d) in files {
         text.push_str(&format!("sha256 {d} {name}\n"));
     }
     let sig = pair.sign(text.as_bytes());
     std::fs::write(dir.join(MANIFEST), &text).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(SIGNATURE), format!("{}\n", hex(sig.as_ref())))
-        .map_err(|e| e.to_string())?;
-    Ok(files.len())
+        .map_err(|e| e.to_string())
 }
 
 /// Checks `dir` against `MANIFEST` and `MANIFEST.sig` under the trusted
@@ -194,8 +216,8 @@ pub fn verify(dir: &Path, public_key_hex: &str) -> Result<usize, String> {
     if let Some(extra) = actual.keys().find(|n| !listed.contains_key(*n)) {
         return Err(format!("unlisted file {extra}: not in {MANIFEST}"));
     }
-    for need in std::iter::once(&SBOM).chain(BINARIES) {
-        if !listed.contains_key(*need) {
+    for need in required() {
+        if !listed.contains_key(need) {
             return Err(format!("{MANIFEST} does not list {need}"));
         }
     }
@@ -203,10 +225,17 @@ pub fn verify(dir: &Path, public_key_hex: &str) -> Result<usize, String> {
 }
 
 /// A CycloneDX 1.5 SBOM from the text of `Cargo.lock`. `only` limits it to
-/// the `name version` pairs of a dependency closure (`cargo tree` output).
+/// the `name version` pairs of a dependency closure (`cargo tree` output), and
+/// a pair `Cargo.lock` does not hold is refused by name. `component` is the
+/// name and version of the program the SBOM is for, `ccsd` when `None`.
 /// Nothing in it varies by time, host or directory.
-pub fn sbom(lock: &str, only: Option<&str>) -> Result<String, String> {
-    let keep: Option<std::collections::BTreeSet<(String, String)>> = only.map(|t| {
+pub fn sbom(
+    lock: &str,
+    only: Option<&str>,
+    component: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let (program, program_version) = component.unwrap_or(("ccsd", env!("CARGO_PKG_VERSION")));
+    let mut keep: Option<std::collections::BTreeSet<(String, String)>> = only.map(|t| {
         t.lines()
             .filter_map(|l| {
                 let mut p = l.split_whitespace();
@@ -229,8 +258,8 @@ pub fn sbom(lock: &str, only: Option<&str>) -> Result<String, String> {
         let (Some(name), Some(version)) = (field("name"), field("version")) else {
             return Err("Cargo.lock has a package with no name or version".into());
         };
-        if let Some(k) = &keep {
-            if !k.contains(&(name.to_string(), version.to_string())) {
+        if let Some(k) = &mut keep {
+            if !k.remove(&(name.to_string(), version.to_string())) {
                 continue;
             }
         }
@@ -245,6 +274,9 @@ pub fn sbom(lock: &str, only: Option<&str>) -> Result<String, String> {
         }
         comps.push(c);
     }
+    if let Some((name, version)) = keep.iter().flatten().next() {
+        return Err(format!("Cargo.lock has no package {name} {version}"));
+    }
     if comps.is_empty() {
         return Err("the SBOM would list no component".into());
     }
@@ -252,7 +284,7 @@ pub fn sbom(lock: &str, only: Option<&str>) -> Result<String, String> {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
         "version": 1,
-        "metadata": {"component": {"type": "application", "name": "ccsd", "version": env!("CARGO_PKG_VERSION")}},
+        "metadata": {"component": {"type": "application", "name": program, "version": program_version}},
         "components": comps,
     });
     serde_json::to_string_pretty(&doc)
@@ -269,6 +301,8 @@ mod tests {
             std::fs::write(dir.join(b), format!("binary {b}")).unwrap();
         }
         std::fs::write(dir.join(SBOM), "{}").unwrap();
+        std::fs::write(dir.join("melt"), "binary melt").unwrap();
+        std::fs::write(dir.join("melt.cdx.json"), "{}").unwrap();
     }
 
     #[test]
@@ -297,7 +331,7 @@ mod tests {
         let (_, other) = generate_key().unwrap();
         sign(d.path(), &key).unwrap();
         let p = hex(&public);
-        assert_eq!(verify(d.path(), &p), Ok(BINARIES.len() + 1));
+        assert_eq!(verify(d.path(), &p), Ok(BINARIES.len() + 3));
         assert!(verify(d.path(), &hex(&other))
             .unwrap_err()
             .contains("wrong signer"));
@@ -343,23 +377,82 @@ mod tests {
         assert!(read_secret_file(d.path()).unwrap_err().contains("regular"));
     }
 
+    /// Every name a set needs, written out: `melt`, both SBOM files and the nine.
+    fn needed() -> Vec<&'static str> {
+        let mut n = BINARIES.to_vec();
+        n.extend(["ccsd.cdx.json", "melt", "melt.cdx.json"]);
+        n
+    }
+
     #[test]
-    fn signing_refuses_a_set_without_the_sbom() {
-        let d = tempfile::tempdir().unwrap();
-        release(d.path());
-        std::fs::remove_file(d.path().join(SBOM)).unwrap();
+    fn signing_refuses_a_set_without_a_required_file_by_name() {
         let (key, _) = generate_key().unwrap();
-        assert!(sign(d.path(), &key).unwrap_err().contains(SBOM));
+        for name in needed() {
+            let d = tempfile::tempdir().unwrap();
+            release(d.path());
+            std::fs::remove_file(d.path().join(name)).unwrap();
+            let e = sign(d.path(), &key).unwrap_err();
+            assert!(
+                e.starts_with(&format!("cannot sign: {name} is missing from ")),
+                "{e}"
+            );
+        }
+    }
+
+    /// The signer refuses such a set, so the manifest is signed here directly.
+    #[test]
+    fn a_signed_manifest_that_does_not_list_a_required_file_is_refused_by_name() {
+        let (key, public) = generate_key().unwrap();
+        let pair = load_key(&key).unwrap();
+        for name in needed() {
+            let d = tempfile::tempdir().unwrap();
+            release(d.path());
+            std::fs::remove_file(d.path().join(name)).unwrap();
+            write_manifest(d.path(), &pair, &digests(d.path()).unwrap()).unwrap();
+            assert_eq!(
+                verify(d.path(), &hex(&public)),
+                Err(format!("MANIFEST does not list {name}"))
+            );
+        }
     }
 
     #[test]
     fn the_sbom_is_deterministic_and_limited_to_the_closure() {
         let lock = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nchecksum = \"ab\"\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\n";
-        let all = sbom(lock, None).unwrap();
-        assert_eq!(all, sbom(lock, None).unwrap());
+        let all = sbom(lock, None, None).unwrap();
+        assert_eq!(all, sbom(lock, None, None).unwrap());
         assert!(all.contains("pkg:cargo/a@1.0.0") && all.contains("pkg:cargo/b@2.0.0"));
-        let one = sbom(lock, Some("a v1.0.0\n")).unwrap();
+        let one = sbom(lock, Some("a v1.0.0\n"), None).unwrap();
         assert!(one.contains("pkg:cargo/a@1.0.0") && !one.contains("pkg:cargo/b@"));
-        assert!(sbom(lock, Some("zzz v9\n")).is_err());
+        assert!(sbom(lock, Some("zzz v9\n"), None).is_err());
+        assert_eq!(
+            sbom(lock, Some("a v1.0.0\nzzz v9\n"), None),
+            Err("Cargo.lock has no package zzz 9".into())
+        );
+    }
+
+    #[test]
+    fn the_sbom_names_the_program_it_is_for() {
+        let lock = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\n";
+        let make = |c| sbom(lock, Some("b v2.0.0 (/some/dir)\n"), c).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&make(Some(("melt", "0.5.0")))).unwrap();
+        assert_eq!(
+            doc["metadata"]["component"],
+            serde_json::json!({"type": "application", "name": "melt", "version": "0.5.0"})
+        );
+        let names: Vec<_> = doc["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["b"]);
+        assert_eq!(make(Some(("melt", "0.5.0"))), make(Some(("melt", "0.5.0"))));
+        let doc: serde_json::Value = serde_json::from_str(&make(None)).unwrap();
+        assert_eq!(doc["metadata"]["component"]["name"], "ccsd");
+        assert_eq!(
+            doc["metadata"]["component"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
     }
 }
