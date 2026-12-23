@@ -36,9 +36,10 @@ use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -117,6 +118,51 @@ struct Live {
     child: Option<Child>,
     /// When the checkout's trunk was last brought in step.
     trunk_synced: Option<Instant>,
+}
+
+/// Start `command` so that the kernel ends it when this worker ends, however the worker ends.
+///
+/// Found on the demo, 23 December 2026: a plan service outlived its worker, so the worker's container never emptied and
+/// the next deploy could not replace it. `PR_SET_PDEATHSIG` fires when the thread that spawned the child ends, and a
+/// forge call runs on a pool thread that ends when it is idle. So one thread that never ends spawns every plan service.
+fn spawn_tied_to_worker(command: Command) -> std::io::Result<Child> {
+    type Ask = (Command, mpsc::Sender<std::io::Result<Child>>);
+    static STARTER: OnceLock<Mutex<mpsc::Sender<Ask>>> = OnceLock::new();
+    let starter = STARTER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Ask>();
+        std::thread::Builder::new()
+            .name("plan-starter".to_string())
+            .spawn(move || {
+                let worker = std::process::id();
+                for (mut command, answer) in rx {
+                    // SAFETY: the hook makes only async-signal-safe system calls, prctl and getppid, and allocates
+                    // nothing.
+                    unsafe {
+                        command.pre_exec(move || {
+                            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            // The worker may have died before the signal was armed. Then the service must not run.
+                            if libc::getppid() as u32 != worker {
+                                return Err(std::io::Error::other("the worker is gone"));
+                            }
+                            Ok(())
+                        });
+                    }
+                    let _ = answer.send(command.spawn());
+                }
+            })
+            .expect("the plan starter thread starts");
+        Mutex::new(tx)
+    });
+    let gone = || std::io::Error::other("the plan starter thread is gone");
+    let (answer, got) = mpsc::channel();
+    starter
+        .lock()
+        .map_err(|_| gone())?
+        .send((command, answer))
+        .map_err(|_| gone())?;
+    got.recv().map_err(|_| gone())?
 }
 
 /// The plan services this worker started.
@@ -452,7 +498,7 @@ impl ProjectPlans {
             .map_err(said)?;
         let mut command = Command::new(&self.settings.program);
         self.env(&dir, &mut command);
-        let mut child = command
+        command
             .arg("--listen")
             .arg(format!("127.0.0.1:{}", record.port))
             .arg("--project")
@@ -466,9 +512,8 @@ impl ProjectPlans {
             .args(["--share-records", "--remote", "superfield"])
             .current_dir(dir.join("checkout"))
             .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .map_err(said)?;
+            .stderr(Stdio::from(log));
+        let mut child = spawn_tied_to_worker(command).map_err(said)?;
         let begun = Instant::now();
         while !listening(record.port) {
             if !matches!(child.try_wait(), Ok(None)) {
