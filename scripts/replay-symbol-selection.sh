@@ -178,9 +178,9 @@ replay() { # <sha>
   fi
   ended=$(date +%s%N)
   cd "$repo"
-  python3 - "$work" "$sha" "$error" "$(((ended - started) / 100000000))" "$wt" "$(git log -1 --format=%s "$sha")" <<'PY'
+  python3 - "$work" "$sha" "$error" "$(((ended - started) / 100000000))" "$wt" <<'PY'
 import json, os, re, sys
-work, sha, error, tenths, wt, subject = sys.argv[1:]
+work, sha, error, tenths, wt = sys.argv[1:]
 
 
 def lines(name):
@@ -192,7 +192,7 @@ def lines(name):
 
 
 row = {"sha": sha, "level_two": "unknown", "outcome": "error", "reason": error, "tests": None, "doctests": False,
-       "seconds": int(tenths) / 10, "catch_up": bool(re.match(r"Merge (main\b|branch 'main')", subject))}
+       "seconds": int(tenths) / 10}
 packages, answer, chosen = lines("packages"), lines("level"), []
 if os.path.exists(os.path.join(work, "level")):
     chosen = packages if answer == ["ALL"] else [p for p in answer if p in packages]
@@ -232,7 +232,7 @@ done
 
 if [ -z "$only" ]; then out=${out:-$state/symbol-replay.md}; else out=""; fi
 python3 - "$state" "$out" "$against" "${merges[@]}" <<'PY'
-import collections, datetime, json, os, re, sys
+import collections, datetime, json, os, re, subprocess, sys
 state, out, against, merges = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 
 # The cause of a reason: the text of sharp's own messages (crates/sharp/src/symbol_graph.rs) and of this script.
@@ -265,6 +265,8 @@ rows = []
 for sha in merges:
     with open(os.path.join(state, "rows", sha + ".json"), encoding="utf-8") as f:
         r = json.load(f)
+    subject = subprocess.run(["git", "log", "-1", "--format=%s", sha], capture_output=True, text=True, check=True).stdout
+    r["catch_up"] = bool(re.match(r"[Mm]erge (main\b|branch 'main')", subject))
     r["cause"] = "" if r["outcome"] == "narrowed" else next((c for p, c in CAUSES if re.match(p, r["reason"])), "other")
     rows.append(r)
 

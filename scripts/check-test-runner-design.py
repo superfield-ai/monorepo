@@ -211,7 +211,7 @@ def check_replay(text):
             bad(f"{sha}: the time is '{r['Seconds']}'")
         if narrowed != (r["Reason"] == "none") or narrowed != (r["Cause"] == "none") or not r["Reason"].strip("` "):
             bad(f"{sha}: a merge that is not narrowed needs a cause and a reason, and a narrowed one has none")
-        if sha in subjects and (r["Catch-up"] == "yes") != bool(re.match(r"Merge (main\b|branch 'main')", subjects[sha])):
+        if sha in subjects and (r["Catch-up"] == "yes") != bool(re.match(r"[Mm]erge (main\b|branch 'main')", subjects[sha])):
             bad(f"{sha}: the catch-up mark does not fit its subject")
     n = collections.Counter(r["Outcome"] for r in rows)
     own = [r for r in rows if r["Catch-up"] == "no"]
