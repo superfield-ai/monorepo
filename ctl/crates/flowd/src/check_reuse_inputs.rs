@@ -47,6 +47,13 @@ const MAX_PATHS: usize = 200;
 /// The one gap every record has: nobody declares to the runtime that a step needs no clock.
 const AMBIENT_GAP: &str = "ambient_input_not_observed";
 
+/// The gap a record has because flowd mounts the project's Git clone read-only into every step, so that the
+/// checkout's `.git` link resolves. FastEnv cannot call a mount that is not empty pinned. flowd made that mount and
+/// knows what it is, so this one gap does not void a record: a step that uses Git opens the checkout's `.git`
+/// first, which the record shows and which is not a file of the commit. A step that reads the clone by its host
+/// path, without that open, is not seen. Every record of a run says so under `not_pinned`.
+const CLONE_MOUNT_GAP: &str = "outside_source_not_observed";
+
 /// The reason every check of a registered version runs, whatever is predicted for it.
 pub(crate) const NOT_THE_PINNED_GATE: &str =
     "a registered workflow version is not the operator's pinned gate, so no reuse of it can be enforced";
@@ -178,6 +185,11 @@ impl AttemptEngine {
                 project.image
             ));
         }
+        not_pinned.push(
+            "the project's Git clone is mounted read-only into every step: the step read record shows an open of \
+             the checkout's `.git`, and not a read of the clone by its host path"
+                .to_string(),
+        );
         let stamp = &self.build_stamp;
         if !(stamp.len() >= 7 && stamp.bytes().all(|b| b.is_ascii_hexdigit())) {
             not_pinned.push(format!("flowd's own build `{stamp}` names no exact commit"));
@@ -422,7 +434,12 @@ impl AttemptEngine {
                     .cloned()
                     .collect();
                 let mut why = Vec::new();
-                let gaps: Vec<&String> = reads.gaps.iter().filter(|g| *g != AMBIENT_GAP).collect();
+                // With a known environment the run has no cache mount, no secret and no network, so the one mount
+                // that is not empty is flowd's own read-only clone.
+                let known = |g: &&String| {
+                    *g == AMBIENT_GAP || (*g == CLONE_MOUNT_GAP && shadow.environment.is_some())
+                };
+                let gaps: Vec<&String> = reads.gaps.iter().filter(|g| !known(g)).collect();
                 if !gaps.is_empty() {
                     let names: Vec<&str> = gaps.iter().map(|g| g.as_str()).collect();
                     why.push(format!("the record has gaps: {}", names.join(", ")));
