@@ -727,6 +727,8 @@ The user of a role is the first of these:
 2. For `core`, `users.core`. For `seal-service`, `users.service`.
 3. The calling user.
 
+A host whose settings file already gives `users.core` or `users.service` another UID than the caller's is changed by this. `--cred-only` ran that role as the caller before. It now starts the role as that user, or refuses. Root must then own the settings file ("What the operator makes", below).
+
 ```yaml
 users: { core: 991, service: 992, allow: [1000], admin: [1000] }
 seal: { socket: /srv/ccsd/seal/s.sock, uid: 992, dir: /srv/ccsd/key }

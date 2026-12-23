@@ -23,7 +23,7 @@ To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add
 - `melt dev` needs no CCSD program on `PATH`. It starts each CCSD role as the running `melt` program, `melt cred --no-settings ROLE`. The refusal `ccsd: <program> is not on PATH` is gone.
 - `melt deploy` starts the broker of a `pg_rotation` or `telemetry_readers` entry with no `broker_bin` as `melt cred --no-settings pg-broker`. It no longer looks for `ccsd-pg-broker` beside `melt` or on `PATH`. An entry that names `broker_bin` is unchanged.
 - `melt init-host --cred-only` starts the CCSD roles listed under `start` in `deploy/cred.yaml` and keeps them running. `--cred-status` and `--cred-stop` go with it. `--ccsd-socket` is optional for `melt init-host` when the file holds `socket`.
-- `melt init-host` starts a CCSD role as the `user` of its `start` entry, core as `users.core` and the seal service as `users.service`. It refuses by name a user it cannot start the role as. `--cred-status` prints each role's UID. With none of the three keys every role runs as the caller, as before.
+- `melt init-host` starts a CCSD role as the `user` of its `start` entry, core as `users.core` and the seal service as `users.service`. It refuses by name a user it cannot start the role as. `--cred-status` prints each role's UID. With none of the three keys every role runs as the caller, as before. **Existing hosts:** if `users.core` or `users.service` already names another UID than the caller's, `melt init-host --cred-only` now starts that role as that user or refuses, where it ran the role as the caller before. Root must then own the settings file (`docs/design/deploy.md`, "The CCSD roles under their own users").
 
 ## melt/v0.5.0
 
