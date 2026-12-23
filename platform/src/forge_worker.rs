@@ -944,6 +944,8 @@ impl Forge {
                         let mut doc = json!({
                             "name": c.name, "trunk": short(&c.trunk_oid), "candidate": short(&c.candidate_oid),
                             "tickets": c.tickets, "ctl_recorded_verdict": c.verdict, "landed": c.landed,
+                            // Who merged the tickets into this commit: `sharp` or `plain-git`. The commit says it too.
+                            "composed_by": Some(c.composer.as_str()).filter(|c| !c.is_empty()),
                             // A stored receipt for this very commit under the project's landing workflow. `queue.land`
                             // verifies it again, and refuses one that is no longer fresh.
                             "green_by_receipt": stored,

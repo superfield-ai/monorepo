@@ -45,6 +45,9 @@ pub struct QueuedCandidate {
     /// `green`, `red` or `untested`, as ctl last recorded it. A display copy: it proves nothing here.
     pub verdict: String,
     pub landed: bool,
+    /// What merged the tickets, as ctl recorded it: `plain-git` or `sharp`. Empty when the plan service did not say.
+    #[serde(default)]
+    pub composer: String,
 }
 
 /// What a composition did.

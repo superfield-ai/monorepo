@@ -663,6 +663,14 @@ pub struct HostedCandidate {
     /// `green`, `red` or `untested`, as recorded. An admission asks flowd again.
     pub verdict: String,
     pub landed: bool,
+    /// What merged the tickets: `plain-git` or `sharp`. A reader that does not know the field ignores it, and an older
+    /// service that does not send it means plain git.
+    #[serde(default = "plain_git")]
+    pub composer: String,
+}
+
+fn plain_git() -> String {
+    crate::batches::PLAIN_GIT.to_string()
 }
 
 /// One conflict that waits for the ticket's agent.
@@ -1139,5 +1147,9 @@ pub fn candidate_of(db: &Database, name: &str) -> Option<HostedCandidate> {
         tickets: batch.member_ids(),
         verdict: batch.verdict_label().to_string(),
         landed: batch.state == crate::batches::BatchState::Landed,
+        composer: batch
+            .composer
+            .clone()
+            .unwrap_or_else(plain_git),
     })
 }
