@@ -234,10 +234,29 @@ output its own inode and the time now, and links the rest. For a library
 that is the `.rmeta`, which no linker reads. A unit with one output
 (`cargo check` metadata, a proc macro) is copied whole.
 
-The cost, from 1410 entries of the host store on 23 December 2026: the
-smallest outputs hold 32 percent of the bytes, so 68 percent stay linked.
-Linking everything when the stored time is already new enough was rejected:
-96 percent of those bytes belong to crates downstream of a build script.
+A library that depends on a library is compared with the `.rmeta` alone
+(`only_requires_rmeta`). Everything else is compared with the newest output.
+Both hold when the private file is the only new one.
+
+Bytes written by a restore, measured 23 December 2026 with `forge-agent`
+(debug, a temporary store on ext4, every library a hit):
+
+| build | restored | before | now | copy only when needed (computed) |
+| --- | --- | --- | --- | --- |
+| `cargo build` | 294.6 MB | 0.4 MB | 75.3 MB | 63.8 MB |
+| `cargo check` | 86.7 MB | 0.4 MB | 59.9 MB | 59.3 MB |
+
+Two cheaper choices were rejected:
+
+- Give the new time to the dep-info file. Cargo does not count the `.d` file
+  as an output, so its time changes nothing.
+- Copy only when the stored time is older than a dependency's. Most crates
+  are downstream of a build script, so this saves 11.5 MB of 75.3 MB in a
+  build and almost nothing in a check. The wrapper would have to repeat
+  cargo's dependency rules, and an error there makes a crate stale in every
+  build. `cargo check` also sets the time of each `.rmeta` it asked for
+  (`rustc` in cargo's `compiler/mod.rs`), so a linked one would change in
+  every other build dir even if the wrapper never touched it.
 
 ### Compression
 

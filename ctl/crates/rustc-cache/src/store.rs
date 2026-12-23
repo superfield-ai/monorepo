@@ -341,7 +341,13 @@ pub fn restore_copy(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result
 /// newest of a crate's outputs and wants it no older than its dependencies'
 /// outputs, among them a build script's, which every build dir writes new.
 /// The smallest output costs the least disk: for a library the `.rmeta`,
-/// which no linker reads. Cargo does not compare the dep-info file.
+/// which no linker reads.
+///
+/// Nothing cheaper holds up (cargo 1.98.1, `check_filesystem`). The dep-info
+/// file cannot carry the time: cargo does not count it as an output. Copying
+/// only when the stored time is too old still copies every crate downstream
+/// of a build script, and `cargo check` sets the time of its `.rmeta` itself,
+/// so a linked one would never be safe there. `rustc-cache.md` has the sizes.
 pub fn time_carrier<'a>(entry: &Path, outputs: &'a [String]) -> Option<&'a str> {
     outputs
         .iter()
