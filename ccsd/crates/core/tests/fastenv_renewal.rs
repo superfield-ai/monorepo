@@ -427,7 +427,7 @@ fn core(tag: &str, fe: Option<&Fastenv>) -> Core {
     let sup = Arc::new(
         Supervisor::start(
             socket.clone(),
-            PathBuf::from(env!("CARGO_BIN_EXE_ccsd-pg-broker")),
+            PathBuf::from(env!("CARGO_BIN_EXE_ccsd-pg-broker")).into(),
             vec![WorkloadBroker {
                 workload: "app".into(),
                 workload_uid: me(),

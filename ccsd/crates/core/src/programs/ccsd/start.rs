@@ -5,13 +5,14 @@
 //! taken over first, in `stop.rs`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::binding::BindingIntent;
-use crate::broker_supervisor::{launch_path, Programs, Supervisor, Target, WorkloadBroker};
+use crate::broker_supervisor::{
+    launch_path, ChildCommand, Programs, Supervisor, Target, WorkloadBroker,
+};
 use crate::daemon::{BoundSession, Daemon};
 use crate::fastenv_watch;
 use crate::http_adapter::HttpAdapter;
@@ -40,7 +41,7 @@ pub(super) fn refusal_name(r: &Refusal) -> String {
 /// Builds the runtime the flags describe, or the reason it cannot start.
 fn open_runtime(
     mut s: StoreArgs,
-) -> Result<(Runtime, Vec<WorkloadBroker>, Option<PathBuf>), String> {
+) -> Result<(Runtime, Vec<WorkloadBroker>, Option<ChildCommand>), String> {
     let workloads = std::mem::take(&mut s.workloads);
     let bin = s.broker_bin.take();
     s.fastenv.clear();
@@ -270,16 +271,16 @@ fn open_store(s: StoreArgs) -> Result<Runtime, String> {
 }
 
 /// The broker, proxy and monitor programs next to this executable.
-fn default_broker_bin() -> Result<PathBuf, String> {
-    sibling_bin("ccsd-pg-broker", "--pg-broker-bin")
+fn default_broker_bin() -> Result<ChildCommand, String> {
+    sibling_bin("ccsd-pg-broker", "--pg-broker-bin").map(ChildCommand::from)
 }
 
-fn default_proxy_bin() -> Result<PathBuf, String> {
-    sibling_bin("ccsd-proxy", "--proxy-bin")
+fn default_proxy_bin() -> Result<ChildCommand, String> {
+    sibling_bin("ccsd-proxy", "--proxy-bin").map(ChildCommand::from)
 }
 
-fn default_monitor_bin() -> Result<PathBuf, String> {
-    sibling_bin("ccsd-monitor", "--monitor-bin")
+fn default_monitor_bin() -> Result<ChildCommand, String> {
+    sibling_bin("ccsd-monitor", "--monitor-bin").map(ChildCommand::from)
 }
 
 /// Serves until a signal or a fatal accept error. A transient accept error, such
@@ -385,7 +386,7 @@ pub(crate) fn run(args: Args) -> ExitCode {
     }
     // Every supervised proxy must be startable under its broker UID before the
     // store is touched: never as root, never as another UID.
-    let mut proxy_plan: Option<(Vec<ProxyWorkload>, PathBuf)> = None;
+    let mut proxy_plan: Option<(Vec<ProxyWorkload>, ChildCommand)> = None;
     if let Some(s) = args
         .store
         .as_ref()
@@ -406,7 +407,7 @@ pub(crate) fn run(args: Args) -> ExitCode {
         }
     }
     // Every supervised monitor must be startable before the store is touched.
-    let mut monitor_plan: Option<(Vec<MonitorSpec>, PathBuf, Duration)> = None;
+    let mut monitor_plan: Option<(Vec<MonitorSpec>, ChildCommand, Duration)> = None;
     if let Some(s) = args.store.as_ref().filter(|s| !s.monitors.is_empty()) {
         for m in &s.monitors {
             if let Err(why) = monitor_launch_path(m.uid, m.gid) {

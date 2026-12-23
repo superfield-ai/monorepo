@@ -264,11 +264,32 @@ impl Target {
     }
 }
 
-/// The programs the supervisor starts.
+/// How a child role is started: a program, and the fixed arguments put before
+/// the role's own. A role built into another program is that program plus
+/// leading words, such as `melt cred pg-broker` (feature
+/// `ccsd-core-starts-child-roles-from-a-command`). The program is run by its
+/// path. Each leading argument is passed as written, and no shell reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChildCommand {
+    pub program: PathBuf,
+    pub leading: Vec<OsString>,
+}
+
+/// A program with no leading argument.
+impl From<PathBuf> for ChildCommand {
+    fn from(program: PathBuf) -> Self {
+        Self {
+            program,
+            leading: Vec::new(),
+        }
+    }
+}
+
+/// The commands the supervisor starts.
 #[derive(Debug, Clone, Default)]
 pub struct Programs {
-    pub pg_broker: PathBuf,
-    pub proxy: PathBuf,
+    pub pg_broker: ChildCommand,
+    pub proxy: ChildCommand,
 }
 
 /// How the daemon starts a broker under its broker UID.
@@ -374,11 +395,6 @@ pub(crate) struct Defeat {
     pub no_restart: bool,
 }
 
-/// Test-only: arguments put before the broker's own, so a test runs a stand-in
-/// broker such as `/bin/sh -c SCRIPT NAME`.
-#[cfg(test)]
-pub(crate) type Prefix = Vec<OsString>;
-
 /// What one workload's broker is doing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
@@ -413,8 +429,6 @@ struct Inner {
     slots: Vec<Slot>,
     #[cfg(test)]
     defeat: Defeat,
-    #[cfg(test)]
-    prefix: Prefix,
 }
 
 /// Starts and supervises one broker per configured workload.
@@ -429,7 +443,7 @@ impl Supervisor {
     /// a session is bound for its workload.
     pub fn start(
         core_socket: PathBuf,
-        program: PathBuf,
+        program: ChildCommand,
         workloads: Vec<WorkloadBroker>,
         log: Log,
     ) -> Result<Self, (String, LaunchRefusal)> {
@@ -437,7 +451,7 @@ impl Supervisor {
             core_socket,
             Programs {
                 pg_broker: program,
-                proxy: PathBuf::new(),
+                proxy: ChildCommand::default(),
             },
             workloads.into_iter().map(Target::Pg).collect(),
             log,
@@ -458,16 +472,13 @@ impl Supervisor {
             log,
             #[cfg(test)]
             Defeat::default(),
-            #[cfg(test)]
-            Vec::new(),
         )
     }
 
     #[cfg(test)]
     pub(crate) fn start_for_test(
         core_socket: PathBuf,
-        program: PathBuf,
-        prefix: Prefix,
+        program: ChildCommand,
         workloads: Vec<WorkloadBroker>,
         log: Log,
         defeat: Defeat,
@@ -481,15 +492,13 @@ impl Supervisor {
             workloads.into_iter().map(Target::Pg).collect(),
             log,
             defeat,
-            prefix,
         )
     }
 
     #[cfg(test)]
     pub(crate) fn start_targets_for_test(
         core_socket: PathBuf,
-        program: PathBuf,
-        prefix: Prefix,
+        program: ChildCommand,
         targets: Vec<Target>,
         log: Log,
         defeat: Defeat,
@@ -503,7 +512,6 @@ impl Supervisor {
             targets,
             log,
             defeat,
-            prefix,
         )
     }
 
@@ -513,7 +521,6 @@ impl Supervisor {
         workloads: Vec<Target>,
         log: Log,
         #[cfg(test)] defeat: Defeat,
-        #[cfg(test)] prefix: Prefix,
     ) -> Result<Self, (String, LaunchRefusal)> {
         let mut slots = Vec::with_capacity(workloads.len());
         for w in workloads {
@@ -534,8 +541,6 @@ impl Supervisor {
             slots,
             #[cfg(test)]
             defeat,
-            #[cfg(test)]
-            prefix,
         });
         let mut threads = Vec::new();
         for i in 0..inner.slots.len() {
@@ -618,14 +623,13 @@ fn spawn_broker(
     session: &[u8; 16],
     inc: &[u8; 16],
 ) -> std::io::Result<Child> {
-    let program = match &slot.cfg {
+    let command = match &slot.cfg {
         Target::Pg(_) => &inner.programs.pg_broker,
         Target::Proxy(_) => &inner.programs.proxy,
     };
-    let mut cmd = Command::new(program);
-    #[cfg(test)]
-    cmd.args(&inner.prefix);
-    cmd.args(slot.cfg.args(&inner.core_socket, session, inc))
+    let mut cmd = Command::new(&command.program);
+    cmd.args(&command.leading)
+        .args(slot.cfg.args(&inner.core_socket, session, inc))
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())

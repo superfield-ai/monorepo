@@ -744,3 +744,166 @@ fn seal_choice_start_line_names_the_backend_profile() {
         "{line}"
     );
 }
+
+// ---- leading arguments of a child role's command ----------------------------
+// (feature `ccsd-core-starts-child-roles-from-a-command`)
+
+/// Each role's `-bin` flag and its leading argument flag.
+const CHILD_FLAGS: [(&str, &str); 4] = [
+    ("--pg-broker-bin", "--pg-broker-arg"),
+    ("--proxy-bin", "--proxy-arg"),
+    ("--monitor-bin", "--monitor-arg"),
+    ("--audit-shipper-bin", "--audit-shipper-arg"),
+];
+
+/// A store start that configures one child of every role, plus `extra`.
+fn with_children(extra: &[&str]) -> Result<Args, String> {
+    let d = tempfile::tempdir().unwrap();
+    let pg = workload_json(d.path(), "pg.json", app(1000));
+    let proxy = workload_json(
+        d.path(),
+        "proxy.json",
+        serde_json::json!({
+            "workload": "web", "workload_uid": 1000, "broker_uid": 1000,
+            "listen": "127.0.0.1:18080", "ca_out": "/c/ca.pem",
+            "upstream_ca": "/c/up.pem", "path": "/app/key", "adapter": "a",
+            "auth_header": "authorization", "methods": ["GET"],
+            "allowed_destinations": ["h:443"],
+        }),
+    );
+    let monitor = workload_json(
+        d.path(),
+        "monitor.json",
+        serde_json::json!({
+            "source": "agent-log", "uid": 1000, "kind": "file",
+            "path": "/l/agent.log", "fingerprint_key_file": "/l/key",
+        }),
+    );
+    let shipper = workload_json(
+        d.path(),
+        "shipper.json",
+        serde_json::json!({ "uid": 1000, "sink_socket": "/s" }),
+    );
+    let mut a = vec![
+        "--store",
+        "d",
+        "--create-store",
+        "--pg-broker",
+        "1000=pg-app",
+        "--pg-workload",
+        &pg,
+        "--proxy-workload",
+        &proxy,
+        "--monitor",
+        &monitor,
+        "--audit-shipper",
+        &shipper,
+    ];
+    a.extend_from_slice(extra);
+    with(&a)
+}
+
+#[test]
+fn leading_arguments_are_taken_in_order_and_as_written_for_each_role() {
+    let mut a = Vec::new();
+    for (bin, arg) in CHILD_FLAGS {
+        // Before and after the `-bin` flag, one that looks like a flag and one
+        // a shell would split.
+        a.extend([arg, "cred", bin, "/opt/melt", arg, "--store", arg, "a b;$c"]);
+    }
+    let s = with_children(&a).unwrap().store.unwrap();
+    let want = ChildCommand {
+        program: "/opt/melt".into(),
+        leading: ["cred", "--store", "a b;$c"].map(OsString::from).to_vec(),
+    };
+    assert_eq!(s.broker_bin.as_ref(), Some(&want));
+    assert_eq!(s.proxy_bin.as_ref(), Some(&want));
+    assert_eq!(s.monitor_bin.as_ref(), Some(&want));
+    // The hardened install check gets exactly the program.
+    assert_eq!(s.audit.program(), Some("/opt/melt".into()));
+}
+
+#[test]
+fn a_program_alone_has_no_leading_argument_and_none_is_the_default() {
+    let mut a = Vec::new();
+    for (bin, _) in CHILD_FLAGS {
+        a.extend([bin, "/opt/child"]);
+    }
+    let s = with_children(&a).unwrap().store.unwrap();
+    let want = ChildCommand::from(PathBuf::from("/opt/child"));
+    assert!(want.leading.is_empty());
+    assert_eq!(s.broker_bin.as_ref(), Some(&want));
+    assert_eq!(s.proxy_bin.as_ref(), Some(&want));
+    assert_eq!(s.monitor_bin.as_ref(), Some(&want));
+    assert_eq!(s.audit.program(), Some("/opt/child".into()));
+    let s = with_children(&[]).unwrap().store.unwrap();
+    assert_eq!(
+        (s.broker_bin, s.proxy_bin, s.monitor_bin),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn a_leading_argument_without_its_program_flag_is_refused_naming_both() {
+    for (bin, arg) in CHILD_FLAGS {
+        // With every other role's program given, so only its own counts.
+        let mut a = vec![arg, "cred"];
+        for (other, _) in CHILD_FLAGS.iter().filter(|(b, _)| *b != bin) {
+            a.extend([*other, "/opt/child"]);
+        }
+        let e = with_children(&a).err().expect(arg);
+        assert!(e.contains(&format!("{arg} needs {bin}")), "{e}");
+        // Without a store the flag is named, like every store flag.
+        let e = err(&[arg, "cred"]);
+        assert!(e.contains(&format!("{arg} needs --store")), "{e}");
+    }
+}
+
+#[test]
+fn an_empty_leading_argument_is_refused_by_name() {
+    for (bin, arg) in CHILD_FLAGS {
+        let e = with_children(&[bin, "/opt/melt", arg, ""])
+            .err()
+            .expect(arg);
+        assert!(e.starts_with(arg) && e.contains("not empty"), "{e}");
+        let e = bare_err(&["--store", "d", "--create-store", arg]);
+        assert!(e.contains(&format!("{arg} needs a value")), "{e}");
+    }
+}
+
+#[test]
+fn leading_arguments_need_the_role_itself_like_their_program_flag() {
+    let store = ["--store", "d", "--create-store"];
+    for (bin, arg, needs) in [
+        ("--proxy-bin", "--proxy-arg", "needs a --proxy-workload"),
+        ("--monitor-bin", "--monitor-arg", "needs a --monitor"),
+        (
+            "--audit-shipper-bin",
+            "--audit-shipper-arg",
+            "need --audit-shipper",
+        ),
+    ] {
+        let mut a = store.to_vec();
+        a.extend([bin, "/opt/melt", arg, "cred"]);
+        let e = err(&a);
+        assert!(e.contains(bin) && e.contains(needs), "{e}");
+    }
+    // Neither the shipper nor its program: still refused.
+    let mut a = store.to_vec();
+    a.extend(["--audit-shipper-arg", "cred"]);
+    let e = err(&a);
+    assert!(
+        e.contains("--audit-shipper-arg needs --audit-shipper-bin"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_usage_names_every_leading_argument_flag() {
+    for (bin, arg) in CHILD_FLAGS {
+        assert!(
+            USAGE.contains(&format!("[{bin} PATH [{arg} ARG ...]]")),
+            "{arg}"
+        );
+    }
+}

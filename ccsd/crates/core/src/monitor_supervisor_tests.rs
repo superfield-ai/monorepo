@@ -39,8 +39,10 @@ fn run(script: &str, backoff: Duration, defeat: Defeat) -> Harness {
     let d = Arc::clone(&downs);
     let sup = MonitorSupervisor::start_for_test(
         "/nonexistent.sock".into(),
-        "/bin/sh".into(),
-        vec!["-c".into(), script.into(), "monitor".into()],
+        ChildCommand {
+            program: "/bin/sh".into(),
+            leading: vec!["-c".into(), script.into(), "monitor".into()],
+        },
         vec![spec("agent-log")],
         backoff,
         Arc::new(move |s: &MonitorSpec| {
@@ -141,7 +143,7 @@ fn a_monitor_uid_the_daemon_cannot_start_refuses_by_name() {
     s.uid = 1;
     let err = MonitorSupervisor::start(
         "/s".into(),
-        "/bin/true".into(),
+        PathBuf::from("/bin/true").into(),
         vec![s],
         Duration::from_millis(10),
         Arc::new(|_| {}),

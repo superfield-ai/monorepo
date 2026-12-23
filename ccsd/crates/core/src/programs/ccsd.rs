@@ -6,11 +6,14 @@
 //!      [--store DIR (--store-id HEX32 | --create-store)
 //!       --seal-service SOCKET [--seal-service-uid UID] [--seal-service-key HEX64]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
-//!       [--http-adapter FILE ...] [--pg-workload FILE ...] [--pg-broker-bin PATH]
+//!       [--http-adapter FILE ...] [--pg-workload FILE ...]
+//!       [--pg-broker-bin PATH [--pg-broker-arg ARG ...]]
 //!       [--proxy-workload FILE ...] [--rotation-provider PROVIDER ...]
-//!       [--proxy-bin PATH] [--fastenv FILE]
-//!       [--monitor FILE ...] [--monitor-bin PATH] [--monitor-restart-ms MS]
-//!       [--audit-shipper FILE [--audit-shipper-bin PATH] [--receipt-issuer-key HEX32:HEX64 ...]]
+//!       [--proxy-bin PATH [--proxy-arg ARG ...]] [--fastenv FILE]
+//!       [--monitor FILE ...] [--monitor-bin PATH [--monitor-arg ARG ...]]
+//!       [--monitor-restart-ms MS]
+//!       [--audit-shipper FILE [--audit-shipper-bin PATH [--audit-shipper-arg ARG ...]]
+//!        [--receipt-issuer-key HEX32:HEX64 ...]]
 //!       [--mcp-peer UID ...]]
 //!      [--typed-sign FILE]
 //! ccsd --socket PATH --allow-uid UID ... --store DIR --store-id HEX32
@@ -138,6 +141,15 @@
 //!   30000, at least 50) under typed policy. See `ccsd-ctl rotation schedules`.
 //! * `--pg-broker-bin PATH` is the broker program. The default is
 //!   `ccsd-pg-broker` next to this executable.
+//! * `--pg-broker-arg ARG`, `--proxy-arg ARG`, `--monitor-arg ARG` and
+//!   `--audit-shipper-arg ARG` each add one leading argument to that role's
+//!   child, for a role built into another program. Repeatable. The child's
+//!   argument list is the program of the role's `-bin` flag, the leading
+//!   arguments in the order given, and then the role's own arguments. So
+//!   `--pg-broker-bin /usr/local/bin/melt --pg-broker-arg cred
+//!   --pg-broker-arg pg-broker` starts `melt cred pg-broker --core-socket ...`.
+//!   Each ARG is passed as written: nothing splits it and no shell runs. An
+//!   empty ARG, or one without the role's `-bin` flag, is refused at start.
 //! * `--proxy-workload FILE` configures one workload whose `ccsd-proxy` this
 //!   daemon starts and supervises, one per bound session, as `--pg-workload`
 //!   does for the broker (ADR 0009; `crate::broker_supervisor`,
@@ -170,8 +182,9 @@
 //!   `ccsd-monitor` next to this executable.
 //! * `--audit-shipper FILE` starts and supervises `ccsd-audit-shipper` under the
 //!   UID in FILE (JSON: `uid`, `gid`, `sink_socket`, `verifier_socket`,
-//!   `poll_ms`; ADR 0024). `--receipt-issuer-key KEYID:PUBKEY` pins a receipt
-//!   issuer. With one, only a verified signed receipt advances the
+//!   `poll_ms`; ADR 0024). `--audit-shipper-bin PATH` is the shipper program.
+//!   The default is `ccsd-audit-shipper` next to this executable.
+//!   `--receipt-issuer-key KEYID:PUBKEY` pins a receipt issuer. With one, only a verified signed receipt advances the
 //!   acknowledged sequence, and `--profile hardened` needs one. Without one the
 //!   shipper's own acknowledgement is trusted, declared in the audit stream.
 //!   After 60 s without a valid receipt new grants and proxy use are refused.
@@ -206,11 +219,12 @@
 //! during startup is logged with its phase and ends the same clean way.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::broker_supervisor::{valid_workload_name, WorkloadBroker};
+use crate::broker_supervisor::{valid_workload_name, ChildCommand, WorkloadBroker};
 use crate::daemon::{Config, DEFAULT_FRAME_DEADLINE};
 use crate::http_adapter::{http_adapter_from_file, HttpAdapter};
 use crate::monitor_supervisor::{spec_from_file, MonitorSpec, RESTART_BACKOFF_MIN};
@@ -222,7 +236,7 @@ use crate::rotation_timer::{
 #[cfg(test)]
 use crate::runtime::Config as RuntimeConfig;
 use crate::runtime::{RotationSchedule, STATIC_RELEASE_PROVIDER};
-use crate::shipper::AuditShipArgs;
+use crate::shipper::{leading_arg, leading_needs_bin, AuditShipArgs};
 use serde::Deserialize;
 mod args;
 use args::*;
@@ -232,7 +246,7 @@ mod stop;
 use start::fill_brokers;
 
 /// The `ccsd` program. See [the contract](crate::programs).
-pub fn ccsd(args: Vec<std::ffi::OsString>) -> ExitCode {
+pub fn ccsd(args: Vec<OsString>) -> ExitCode {
     let args = match parse_args(super::utf8_args(args)) {
         Ok(args) => args,
         Err(e) => {
