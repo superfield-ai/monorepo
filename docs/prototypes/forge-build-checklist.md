@@ -21,6 +21,8 @@ The API, its worker and the pages are off until `PLATFORM_FORGE_CONFIG` names a 
 - [x] **CI runs:** start runs and list their results (`platform-forge-ci-lists`)
 - [ ] **Green results:** accept flowd's signed receipt, then land the candidate (`platform-forge-serial-queue`)
   - Left: a protected flowd to sign the receipt, on a host. Platform's side is written: it verifies the receipt, asks ctl to admit, then moves trunk.
+  - For the prototype only, and off by default: Platform and ctl each take a developer install's receipt from the one key an operator names (`prototype_only_accept_unprotected_flowd_receipt`, `--prototype-only-landing-unprotected-key`, owner decisions 12 and 14). Compile only, untested.
+  - Not run on the demo: no run was green and nothing landed. The Docker daemon of the development host started no container on 23 December 2026, in two waits of 15 minutes, and Docker is flowd's only sandbox.
   - Platform and ctl each take a closed-account receipt from the one key an operator names (`PLATFORM_CI_CLOSED_ACCOUNT_KEY`, `--landing-closed-account-key`), and from none by default.
   - One run serves both checks when a project has `one_run` and its plan service has `--landing-workflow`. ctl then reads the attempt from flowd and verifies the receipt itself. `attempt_readers` in flowd's policy lets ctl's own session read it. Without both, ctl asks flowd's v1 ledger and a candidate has to run twice.
   - A landing that was cut off between ctl's trunk and the remote's is finished with `queue.finish_landing`, also after the receipt's 24 hours. With `parks_failed_runs` a ticket whose run failed leaves the head of the line. A ticket that depends on it waits in its place, and the ones behind that one continue.
