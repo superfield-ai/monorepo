@@ -72,6 +72,9 @@ const ADMIN_DATABASE: &str = "postgres";
 const INIT_BROKER_SOCKET: u16 = 1;
 /// The line `ccsd-seal-service` prints with its public key, which core pins as `--seal-service-key`.
 const SEAL_KEY_LINE: &str = "ccsd-seal-service: public key ";
+/// How each of the two says it listens.
+pub(crate) const SEAL_READY: &str = "ccsd-seal-service: listening on ";
+pub(crate) const CCSD_READY: &str = "ccsd: listening on ";
 /// The scope of every session and rule of the admin role.
 const SCOPE: &str = "connect";
 /// A database password is a Tier 1 vault entry (ccsd ADR 0008).
@@ -81,16 +84,16 @@ const SESSION_SECS: u64 = 60;
 /// How long one call on the daemon's socket may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `ccsd` may take to listen, and a broker.
-const START_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const START_WAIT: Duration = Duration::from_secs(60);
 /// How long `ccsd` may take to adopt its watcher token.
 const ADOPT_WAIT: Duration = Duration::from_secs(30);
 /// How long the brokers may take to end after `SIGTERM`.
-const BROKER_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const BROKER_GRACE: Duration = Duration::from_secs(5);
 /// How long `ccsd` may take to close its store after `SIGTERM`.
-const CCSD_GRACE: Duration = Duration::from_secs(30);
+pub(crate) const CCSD_GRACE: Duration = Duration::from_secs(30);
 /// How long a process may take to leave after `SIGKILL`.
-const KILL_GRACE: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(50);
+pub(crate) const KILL_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const POLL: Duration = Duration::from_millis(50);
 /// The line `ccsd` prints once it has closed its store.
 const CLOSED_LINE: &str = "ccsd: store closed cleanly";
 
@@ -775,20 +778,15 @@ impl CcsdGuard {
             socket.as_os_str(),
         ];
         let child = melt_cred_role("seal-service")
-            .and_then(|melt| daemon(melt, &args, &log, libc::SIGTERM))
+            .and_then(|melt| daemon(melt, &args, &log, Some(libc::SIGTERM)))
             .map_err(part)?;
         say(format_args!(
             "started ccsd-seal-service (pid {})",
             child.id()
         ));
         let child = self.seal.insert(child);
-        let text =
-            wait_line(child, &log, "ccsd-seal-service: listening on ", START_WAIT).map_err(part)?;
-        let key = text
-            .lines()
-            .find_map(|l| l.strip_prefix(SEAL_KEY_LINE))
-            .map(str::trim)
-            .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+        let text = wait_line(child, &log, SEAL_READY, START_WAIT).map_err(part)?;
+        let key = printed_seal_key(&text)
             .ok_or_else(|| part(format!("it printed no public key: {}", tail(&log))))?;
         Ok(vec![
             "--seal-service".into(),
@@ -849,16 +847,12 @@ impl CcsdGuard {
             args.extend([OsStr::new("--fastenv"), enrollment.as_os_str()]);
         }
         let child = melt_cred_role("core")
-            .and_then(|melt| daemon(melt, &args, &self.log, libc::SIGTERM))
+            .and_then(|melt| daemon(melt, &args, &self.log, Some(libc::SIGTERM)))
             .map_err(part)?;
         say(format_args!("started ccsd (pid {})", child.id()));
         let child = self.ccsd.insert(child);
-        let log = wait_line(child, &self.log, "ccsd: listening on ", START_WAIT).map_err(part)?;
-        let id = log
-            .lines()
-            .find(|l| l.contains("created store "))
-            .and_then(|l| l.split_whitespace().next_back())
-            .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        let log = wait_line(child, &self.log, CCSD_READY, START_WAIT).map_err(part)?;
+        let id = printed_store_id(&log)
             .ok_or_else(|| part(format!("ccsd printed no store id: {}", tail(&self.log))))?;
         Ok(id.to_owned())
     }
@@ -1047,7 +1041,7 @@ impl CcsdGuard {
             self.brokers.len() + 1
         ));
         let child = melt_cred_role("pg-broker")
-            .and_then(|melt| daemon(melt, &args, &log, libc::SIGTERM))
+            .and_then(|melt| daemon(melt, &args, &log, Some(libc::SIGTERM)))
             .map_err(part)?;
         let pid = child.id();
         self.brokers.push(Broker {
@@ -1303,8 +1297,28 @@ impl Drop for Renewer {
 
 // ---- files and processes -------------------------------------------------------------------------
 
-/// Make `dir` and each missing parent, mode 0700.
-fn make_dir(dir: &Path) -> Result<(), String> {
+/// The public key `ccsd-seal-service` printed in `text`.
+pub(crate) fn printed_seal_key(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(SEAL_KEY_LINE))
+        .map(str::trim)
+        .filter(|key| is_hex(key, 64))
+}
+
+/// The id of the store `ccsd` last said in `text` it created.
+pub(crate) fn printed_store_id(text: &str) -> Option<&str> {
+    text.lines()
+        .rfind(|l| l.starts_with("ccsd: created store "))
+        .and_then(|l| l.split_whitespace().next_back())
+        .filter(|id| is_hex(id, 32))
+}
+
+pub(crate) fn is_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Make `dir` and each missing parent, mode 0700. A directory that exists stays as it is.
+pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1313,7 +1327,7 @@ fn make_dir(dir: &Path) -> Result<(), String> {
 }
 
 /// Write `text` to `path`, mode 0600, replacing an earlier file in one rename.
-fn write_private(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension("new");
     let _ = fs::remove_file(&tmp);
     fs::OpenOptions::new()
@@ -1326,12 +1340,12 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn read(log: &Path) -> String {
+pub(crate) fn read(log: &Path) -> String {
     String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned()
 }
 
 /// The last lines of a log, for an error that would otherwise go with `<root>/ccsd`.
-fn tail(log: &Path) -> String {
+pub(crate) fn tail(log: &Path) -> String {
     let text = read(log);
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(12)..].join("\n")
@@ -1350,12 +1364,13 @@ fn melt_cred_role(role: &'static str) -> Result<Command, String> {
 }
 
 /// Start `cmd`, a long-running CCSD program, on `args` with an empty environment and its output in `log`. It runs in a
-/// process group of its own, so a terminal's signal reaches `melt dev` alone, and gets `death` when `melt dev` is gone.
-fn daemon(
+/// process group of its own, so a terminal's signal reaches the starter alone. It gets `death`, if any, when its starter
+/// is gone.
+pub(crate) fn daemon(
     mut cmd: Command,
     args: &[&OsStr],
     log: &Path,
-    death: libc::c_int,
+    death: Option<libc::c_int>,
 ) -> Result<Child, String> {
     let out = fs::OpenOptions::new()
         .create(true)
@@ -1372,12 +1387,14 @@ fn daemon(
         .stdout(out)
         .stderr(err)
         .process_group(0);
-    // SAFETY: prctl is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(move || {
-            libc::prctl(libc::PR_SET_PDEATHSIG, death);
-            Ok(())
-        });
+    if let Some(death) = death {
+        // SAFETY: prctl is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, death);
+                Ok(())
+            });
+        }
     }
     spawn(&mut cmd)
 }

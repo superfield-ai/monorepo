@@ -1,8 +1,10 @@
 //! First-boot setup of a host (blueprint ENV-C-026, C-027, C-028, DEPLOY-D on init). One recovery phrase becomes every
 //! secret the app needs. Nothing else is stored, so the phrase is the root of trust and losing it means re-initialising.
 //!
-//! The phrase is read by this process and used in this process. It is never put in argv or the environment, and no child
-//! process is started, so there is nothing to leak it to. Each database role password is 32 bytes from HKDF-SHA256 over
+//! The phrase is read by this process and used in this process. It is never put in argv or the environment. The only
+//! processes a run starts are the keeper of the CCSD roles and, from it, the roles the settings file lists
+//! ([`cred_stage`]). They start before standard input is read, with an empty environment, `/dev/null` as standard input
+//! and arguments from the settings alone, so the phrase reaches none of them. Each database role password is 32 bytes from HKDF-SHA256 over
 //! the phrase's entropy, bound to a purpose and an epoch. A new epoch rotates everything at once. The phrase, the
 //! entropy, and every derived value are wiped when dropped.
 //!
@@ -42,6 +44,9 @@
 //! so encrypts. Above epoch 1 the file form requires the flag. The file is loaded and checked before Postgres or CCSD
 //! is touched, and the new file is written atomically through `melt_cred::keyfile::write_atomic`
 //! (`docs/design/deploy.md`, "Rotating the master key").
+
+pub mod cred_stage;
+mod cred_user;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -1231,9 +1236,11 @@ impl From<InitHostError> for Failure {
     }
 }
 
-/// The command line: `melt init-host (--out DIR | --kms-ccsd-path PATH) --ccsd-socket PATH --owner-uid UID
-/// --admin-broker DB=ENDPOINT:SOCKET... [--roles FILE] [--provider NAME] [--ccsd-env-lower-security] [--user U]
+/// The command line of the database part: `melt init-host [--settings FILE] (--out DIR | --kms-ccsd-path PATH)
+/// [--ccsd-socket PATH] --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [--roles FILE] [--provider NAME] [--ccsd-env-lower-security] [--user U]
 /// [--database D] [--epoch N] [--previous-keys FILE] [--generate] [--recover-failed-generate]`.
+/// `--settings` names the project's CCSD settings file, `deploy/cred.yaml` when it exists. The CCSD roles it lists under
+/// `start` are started first ([`cred_stage`]). Its `socket` is core's socket unless `--ccsd-socket` names one.
 /// `--roles` declares the app's roles. Without it init-host creates the blueprint's three.
 /// `--out` is where the KMS key file is written, and `--previous-keys` names the key file of the epoch before, required
 /// above epoch 1. `--kms-ccsd-path` stores the master keys in CCSD at PATH for `--owner-uid` instead: it writes no
@@ -1242,9 +1249,12 @@ impl From<InitHostError> for Failure {
 /// `--generate`, for a run whose new phrase was never shown, where CCSD holds nothing at PATH.
 /// One `--admin-broker` names the admin role's CCSD broker for each database init-host touches: the admin's own
 /// database and each role's. The phrase comes from standard input, and never from an argument or the environment.
-/// Standard input holds nothing else, and nothing at all with `--generate`: no admin password is read. Returns what to
-/// print. With `--generate` that is the new phrase, shown once, after everything succeeded.
-pub fn cli(args: &[String], input: &str) -> Result<String, Failure> {
+/// Standard input holds nothing else, and nothing at all with `--generate`: no admin password is read. `input` reads it,
+/// and is called once every flag is checked and every role to start runs. Returns what to print. With `--generate` that is the new phrase, shown once, after everything succeeded.
+pub fn cli(
+    args: &[String],
+    input: impl FnOnce() -> std::io::Result<String>,
+) -> Result<String, Failure> {
     let (mut out, mut generate) = (None::<String>, false);
     let mut brokers: BTreeMap<String, BrokerEndpoint> = BTreeMap::new();
     let (mut user, mut database, mut epoch) =
@@ -1253,6 +1263,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, Failure> {
         (None::<String>, None::<u32>, None::<String>, false);
     let (mut roles, mut previous_keys) = (None::<PathBuf>, None::<PathBuf>);
     let (mut kms_target, mut recover) = (None::<String>, false);
+    let mut settings = None::<PathBuf>;
     // Each flag given, and the first given twice. One broker per database is given with one --admin-broker each.
     let (mut given, mut repeated) = (BTreeSet::<&str>::new(), None::<&str>);
     let mut it = args.iter();
@@ -1283,6 +1294,7 @@ pub fn cli(args: &[String], input: &str) -> Result<String, Failure> {
             "--user" => user = value("--user")?,
             "--database" => database = value("--database")?,
             "--out" => out = Some(value("--out")?),
+            "--settings" => settings = Some(PathBuf::from(value("--settings")?)),
             "--ccsd-socket" => socket = Some(value("--ccsd-socket")?),
             "--provider" => provider = Some(value("--provider")?),
             "--roles" => roles = Some(PathBuf::from(value("--roles")?)),
@@ -1337,9 +1349,13 @@ pub fn cli(args: &[String], input: &str) -> Result<String, Failure> {
     if kms_target.is_some() && generate && epoch > 1 {
         return Err("--generate is refused with --kms-ccsd-path above epoch 1: a new phrase holds no earlier key version, so its keyring would replace every older key with a wrong one. Give the phrase of the epochs before on standard input".into());
     }
-    let socket = socket.ok_or(
-        "--ccsd-socket is required: every database password is stored in CCSD, never in a file",
-    )?;
+    let (settings_file, settings) = cred_stage::settings(settings)?;
+    let socket = socket.or_else(|| settings.socket.clone()).ok_or_else(|| {
+        format!(
+            "--ccsd-socket is required, or the key `socket` in {}: every database password is stored in CCSD, never in a file",
+            settings_file.display()
+        )
+    })?;
     if !Path::new(&socket).is_absolute() {
         return Err("--ccsd-socket must be an absolute path".into());
     }
@@ -1361,6 +1377,10 @@ pub fn cli(args: &[String], input: &str) -> Result<String, Failure> {
     if brokers.is_empty() {
         return Err("--admin-broker is required: init-host reaches Postgres only through the admin role's CCSD broker for each database it touches, and reads no admin password".into());
     }
+    if !settings.start.is_empty() {
+        cred_stage::Stage::new(settings, &settings_file)?.start()?;
+    }
+    let input = input().map_err(|_| "could not read standard input")?;
     let mut lines = input.lines();
     let phrase = if generate {
         None
@@ -1450,6 +1470,11 @@ mod ccsd_support;
 mod tests {
     use super::*;
     use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+
+    /// [`super::cli`] with `input` on standard input.
+    fn cli(args: &[String], input: &str) -> Result<String, Failure> {
+        super::cli(args, || Ok(input.to_string()))
+    }
     use std::os::unix::fs::PermissionsExt;
 
     use super::ccsd_support::{
