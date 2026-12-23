@@ -27,6 +27,7 @@ To cut a release: pick a trunk commit and read its melt crate version X.Y.Z. Add
 - `melt new` writes the CCSD settings files `deploy/cred.yaml` and `deploy/cred-seal.yaml`. The app's `docs/deploy.md` installs `melt` alone and spells every CCSD command as `melt cred`. An app made earlier gets both files with `melt new --adopt`, which leaves its guide unchanged.
 - `melt init-host` checks CCSD before it changes any Postgres password. A CCSD that does not answer, refuses the caller the vault, or can hold nothing at a role's path now fails the run with no password changed. If a password store fails later, the error says that Postgres and CCSD can differ and names the run that repairs it. **Known limit:** the check cannot find an `--owner-uid` or a `--provider` that CCSD refuses for a path, so such a run still fails after the passwords changed (`docs/design/deploy.md`, "Storing the passwords").
 - `melt cred` refuses a `store_id` or `seal.key` that is not hex digits. `melt init-host --cred-only` refuses a settings file that still holds a `FILL-IN-` value.
+- `melt dev check-clean` names a leftover socket by the path its file has now. It printed the path the socket was bound at, which for a CCSD socket is a private directory that no longer exists. A socket whose file it cannot find is still reported, with `(its file was moved or removed)`.
 
 ## melt/v0.5.0
 

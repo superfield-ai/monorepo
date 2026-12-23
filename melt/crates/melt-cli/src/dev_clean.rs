@@ -19,6 +19,9 @@ use std::process::ExitCode;
 
 use crate::dev_leak::{ended, Report};
 
+#[path = "dev_clean_sockets.rs"]
+mod sockets;
+
 /// The file that marks a directory as the runtime root of a dev run.
 pub const MARKER: &str = ".melt-dev-run";
 
@@ -117,16 +120,20 @@ impl Roots {
     }
 }
 
-/// The paths of the bound unix sockets a `/proc/net/unix` table lists: what follows the seventh field of a line.
-fn socket_paths(table: &[u8]) -> impl Iterator<Item = &[u8]> {
+/// The inode number and the path of each bound unix socket a `/proc/net/unix` table lists: the seventh field of a line
+/// and what follows it. The path is the one the socket was bound at, wherever its file is now.
+fn bound_sockets(table: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
     table.split(|b| *b == b'\n').skip(1).filter_map(|line| {
-        let mut rest = line;
+        let (mut rest, mut field) = (line, line);
         for _ in 0..7 {
             let start = rest.iter().position(|b| *b != b' ')?;
             let length = rest[start..].iter().position(|b| *b == b' ')?;
+            field = &rest[start..start + length];
             rest = &rest[start + length..];
         }
-        rest.strip_prefix(b" ").filter(|path| !path.is_empty())
+        let inode = std::str::from_utf8(field).ok()?.parse().ok()?;
+        let path = rest.strip_prefix(b" ").filter(|path| !path.is_empty())?;
+        Some((inode, path))
     })
 }
 
@@ -269,7 +276,8 @@ fn check_processes(host: &Host, roots: &Roots, findings: &mut Findings) {
     }
 }
 
-/// Report each unix socket bound under a run root.
+/// Report each unix socket bound under a run root, by the path its file has now. When that is not found, the line has
+/// the path it was bound at and says so.
 fn check_sockets(host: &Host, roots: &Roots, findings: &mut Findings) {
     let table = host.proc_dir.join("net/unix");
     let bytes = match fs::read(&table) {
@@ -279,12 +287,42 @@ fn check_sockets(host: &Host, roots: &Roots, findings: &mut Findings) {
             return;
         }
     };
-    let left: BTreeSet<&[u8]> = socket_paths(&bytes)
-        .filter(|path| !roots.named_in(path).is_empty())
+    let left: Vec<(u64, &Path, BTreeSet<PathBuf>)> = bound_sockets(&bytes)
+        .map(|(inode, path)| (inode, path, roots.named_in(path)))
+        .filter(|(_, _, named)| !named.is_empty())
+        .map(|(inode, path, named)| (inode, Path::new(OsStr::from_bytes(path)), named))
         .collect();
-    for path in left {
-        let path = Path::new(OsStr::from_bytes(path));
-        findings.left(format!("leftover socket {}", shown(path)));
+    if left.is_empty() {
+        return;
+    }
+    // Without the kernel's answer a renamed socket is reported by the path it was bound at.
+    let files = sockets::files().unwrap_or_default();
+    let mut lines = BTreeSet::new();
+    let (mut moved, mut wanted, mut search) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    for (inode, bound, named) in left {
+        let file = files.get(&inode).copied();
+        if sockets::is_at(bound, file) {
+            lines.insert(format!("leftover socket {}", shown(bound)));
+            continue;
+        }
+        moved.push((bound, file));
+        if let Some(file) = file {
+            wanted.insert(file);
+            search.extend(named);
+        }
+    }
+    let found = sockets::find(search, &wanted);
+    for (bound, file) in moved {
+        lines.insert(match file.and_then(|file| found.get(&file)) {
+            Some(now) => format!("leftover socket {}", shown(now)),
+            None => format!(
+                "leftover socket {} (its file was moved or removed)",
+                shown(bound)
+            ),
+        });
+    }
+    for line in lines {
+        findings.left(line);
     }
 }
 
