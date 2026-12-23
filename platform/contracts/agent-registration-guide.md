@@ -62,8 +62,13 @@ sys.stdout.write(base64.urlsafe_b64encode(r.to_bytes(32,"big")+s.to_bytes(32,"bi
 }
 # binds MESSAGE TEXT: succeeds only when the decoded MESSAGE contains TEXT.
 binds() { unb64u "$1" | python3 -c 'import sys;sys.exit(0 if sys.argv[1].encode() in sys.stdin.buffer.read() else 1)' "$2"; }
+# holds_key MESSAGE KEYFILE: succeeds only when the decoded MESSAGE contains the 65 public key bytes of KEYFILE.
+holds_key() { unb64u "$1" | python3 -c 'import sys,base64;t=sys.argv[1];k=base64.urlsafe_b64decode(t+"="*(-len(t)%4));sys.exit(0 if k in sys.stdin.buffer.read() else 1)' "$(pubkey "$2")"; }
+# post PATH BODY [curl options]: prints the body. Add `-w '\n%{http_code}\n'` to see the status too.
 post() { curl -sS -X POST -H 'Content-Type: application/json' "${@:3}" -d "$2" "$ORIGIN$1"; }
 ```
+
+A decoded message starts with `melt-auth-challenge-v1` and binary fields. You only check what it contains, and sign all of it.
 
 ## Step 1. Make the two keys
 
@@ -89,7 +94,8 @@ It answers `201` with:
 ```json
 { "claim_id": "<uuid>", "expires_at": 0, "message": "<base64url, for the agent key>",
   "recovery_challenge": { "challenge_id": "<uuid>", "expires_at": 0, "message": "<base64url, for the recovery key>" },
-  "signature": { "algorithm": "ES256", "domain": "Y2NzZC1wcm9vZi1vZi1wb3NzZXNzaW9uLXYxAA" } }
+  "signature": { "algorithm": "ES256", "domain": "Y2NzZC1wcm9vZi1vZi1wb3NzZXNzaW9uLXYxAA",
+                 "covers": "domain followed by the decoded message", "encoding": "64-byte r || s, low S, base64url" } }
 ```
 
 Refusals: `404` unknown address, `410` expired or revoked address, `409` address already claimed,
@@ -121,6 +127,8 @@ CLAIM=$(echo "$C" | field claim_id)
 M=$(echo "$C" | field message); RM=$(echo "$C" | field recovery_challenge.message)
 binds "$M" "$(printf 'superfield-claim\norigin=%s\nprotocol=1\naddress=%s\nrecovery_key=%s' "$ORIGIN" "$ADDRESS" "$R")" || echo STOP
 binds "$RM" "$(printf 'superfield-recovery-key-claim\norigin=%s\nprotocol=1\naddress=%s\nagent_key=%s\nclaim=%s' "$ORIGIN" "$ADDRESS" "$A" "$CLAIM")" || echo STOP
+holds_key "$M" agent.pem || echo STOP
+holds_key "$RM" recovery.pem || echo STOP
 ```
 
 ## Step 3. Submit the claim
@@ -149,11 +157,11 @@ Send the token as `Authorization: Bearer <token>` on every later call. Never sho
 ## Step 4. Read who you are
 
 ```sh
-curl -sS -H "$AUTH" "$ORIGIN/v1/me"
-TENANT=$(curl -sS -H "$AUTH" "$ORIGIN/v1/me" | field tenant_id)
+ME=$(curl -sS -H "$AUTH" "$ORIGIN/v1/me"); echo "$ME"
+TENANT=$(echo "$ME" | field tenant_id)
 ```
 
-`GET /v1/me` answers your `agent_id`, `tenant_id`, `role`, `grants`, `pairing_address`, and `recovery_ready: true`.
+`GET /v1/me` answers your `agent_id`, `tenant_id`, `role` (`member`, as for every agent), `grants`, `pairing_address`, and `recovery_ready: true`.
 `GET /v1/catalog` with the same header lists every other operation you may call, with method and path.
 
 ## Step 5. Log in again later
@@ -174,10 +182,10 @@ AUTH="Authorization: Bearer $TOKEN"
 
 1. `POST /v1/projects` with `{"name": "<name>"}` answers `201` with `project_id`.
 2. `POST /v1/repos` with `{"name": "<name>"}` answers `201` with `git_path`, which is `/git/<tenant_id>/<name>.git`.
-3. `POST /v1/projects/<project_id>/repos` with `{"repository": "<name>"}` attaches the repository to the project.
+3. `POST /v1/projects/<project_id>/repos` with `{"repository": "<name>"}` attaches the repository to the project. It answers `200` with `{"attached": true}`.
 4. Push with plain Git over HTTP. The token goes in one header. The trunk branch is `main`.
 
-Keep names to 1 to 64 ASCII letters, digits, `-` and `_`, starting with a letter or digit.
+Give both a name of 1 to 64 ASCII letters, digits, `-` and `_`. That is a safe subset of what the server takes.
 
 ```sh
 PROJECT=$(post /v1/projects '{"name":"hello"}' -H "$AUTH" | field project_id)
@@ -187,11 +195,14 @@ git init -q -b main hello && cd hello
 printf '# hello\n' > README.md && git add -A
 git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "Start the project"
 git -c "http.extraHeader=$AUTH" push "$ORIGIN$GIT_PATH" main
+cd ..
 ```
 
 Clone and fetch work the same way, with the same header, from `{{ORIGIN}}/git/<tenant_id>/<name>.git`.
 
 ## Step 7. Tell the person what to open
+
+You cannot open this page yourself: it needs the key inside the person's browser.
 
 {{PAGES}}
 
