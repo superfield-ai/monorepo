@@ -996,8 +996,9 @@ impl TenantStore<'_> {
             commit: record.commit,
             kind: "trunk".to_string(),
             ticket,
-            borrowed: 0,
-            own_hits: record.hits,
+            // The build's own store was empty at its start, so every hit came from the tenant's store.
+            borrowed: record.hits,
+            own_hits: 0,
             compiled: record.misses,
             own_bytes: 0,
             added_bytes,
