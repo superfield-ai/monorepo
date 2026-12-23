@@ -3395,14 +3395,21 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
         "an output of the run holds the first administrator's password"
     );
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let refused = line_at(
+        &failed.stderr,
+        "dev: refused: pg_rotation app_rw: the administrator's broker at ",
+    );
     assert!(
         failed
             .stderr
-            .contains("pg_rotation app_rw: cannot log in as postgres through its broker at "),
+            .lines()
+            .nth(refused)
+            .is_some_and(|l| l.contains(" cannot reach its Postgres ")),
         "{failed:?}"
     );
     line_at(&failed.stderr, "dev: error: melt deploy exited 2");
-    assert!(!failed.stderr.contains("database.yaml"), "{failed:?}");
+    let first_spec = format!("dev: deploying {}", root.join("database.yaml").display());
+    assert!(!failed.stderr.contains(&first_spec), "{failed:?}");
     assert!(!root.exists(), "{} remains", root.display());
     assert_eq!(pgrep(&root), "", "processes name the root");
     assert_eq!(ccsd_processes(&root), Vec::<String>::new());
