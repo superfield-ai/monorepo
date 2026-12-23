@@ -813,8 +813,8 @@ pub(super) fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String>
 }
 
 /// What `ccsd-pg-broker` answers when it cannot connect to its upstream (`ccsd/crates/core/src/pg_broker.rs`,
-/// `open_upstream`). melt links no ccsd crate, so `tests/deploy_redeploy_after_stop.rs` holds the two together
-/// against the shipped broker.
+/// `open_upstream`). Only `src/cred.rs` uses `ccsd-core`, so `tests/deploy_redeploy_after_stop.rs` holds the two
+/// together against the shipped broker.
 const UPSTREAM_UNREACHABLE: &str = "ccsd broker: upstream unreachable";
 
 /// The refusal when the database itself is not there. Provisioning runs before `melt deploy` starts any service, so a

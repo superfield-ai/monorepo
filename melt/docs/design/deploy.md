@@ -1398,6 +1398,38 @@ Upstream images (feature `melt-deploy-imports-upstream-images-into-node-registry
 
 Grant-tier run, 7 November 2026 (feature `melt-native-snapshot-grant-tier-run`). Advisory developer-host evidence, never protected-runner proof. `tests/native_snapshot_real.rs`, run by `melt/scripts/native-real-env.sh snapshot`, deploys a database service and a migration on the throwaway server with the installed `fastenv-ns`. The snapshot before the migration, `melt deploy restore` and `melt deploy backup` with its check into `melt_verify` all passed, each tool a job from the database's image with the snapshot volume and the broker volume mounted, reaching testpg only through real CCSD brokers. The tool jobs wrote the 0700 label directories on a registered volume. Core allowed every broker connection, 8 in all, because the job's host UID read through `SO_PEERCRED` across fastenv-ns was the session's principal. The defeat run gives the brokers' sessions to another UID, and the dump is refused before the migration runs. The database service there runs the image's `melt-pg-anchor`, a Postgres that answers the health check and holds no data. The data the snapshot takes is testpg's. The run found that the server keeps a scope after its incarnation is removed, so each tool job after the first is now a `replace` of the one before (`melt-runtime` `NativeJobs::start`, defeat run `JobDefeat::CreateOverEndedJob`). Not run: a native Postgres holding the data the snapshot takes, and a protected runner. That run predates the real server's node registry pull (feature `fastenv-serve-pulls-layout-from-node-registry`), so it pulled no layout.
 
+## The `melt cred` command
+
+Feature `melt-cred-command-passes-through-to-ccsd`. Code: `crates/melt-cli/src/cred.rs`. Owner decision of 21 December 2026 in `docs/decisions.md`, "`melt-cred` is a pass-through of CCSD, and Melt ships CCSD".
+
+`melt cred ROLE [ARGS...]` runs CCSD's program of that role inside the `melt` program. There is no CCSD program to build or install apart from `melt`, and one Melt version is one CCSD version.
+
+| Role | CCSD program |
+| --- | --- |
+| `core` | `ccsd` |
+| `ctl` | `ccsd-ctl` |
+| `approver` | `ccsd-approver` |
+| `seal-service` | `ccsd-seal-service` |
+| `pg-broker` | `ccsd-pg-broker` |
+| `provider-broker` | `ccsd-provider-broker` |
+| `proxy` | `ccsd-proxy` |
+| `monitor` | `ccsd-monitor` |
+| `mcp` | `ccsd-mcp` |
+| `audit-shipper` | `ccsd-audit-shipper` |
+| `audit-sink` | `ccsd-audit-sink` |
+| `audit-verifier` | `ccsd-audit-verifier` |
+| `checkpoint-store` | `ccsd-checkpoint-store` |
+
+- **Melt keeps no second spelling of a CCSD command.** `melt cred ctl policy check FILE` is `ccsd-ctl policy check FILE`. Every argument after the role reaches the CCSD program in the same order and with the same bytes. Melt adds none and reads none, so a command CCSD adds later works with no change in Melt. Read CCSD's own documents for what each program takes.
+- The program runs in the `melt` process itself, not in a child. Standard input, standard output, standard error, the environment, the working directory, the user and the signals are its own. Its exit status is `melt`'s, and its messages keep its name, such as `ccsd-ctl:`.
+- Melt reads no standard input, prints nothing and opens no file before the call. A secret typed or piped to `melt cred ctl` reaches only CCSD's code.
+- `melt cred --help` prints the role table and exits 0. `melt cred` with no role, or with a word that is no role, prints it on standard error and exits 2. `--help` after a role is an argument like any other: CCSD's program answers it, today with its usage error.
+- The process and user boundary is unchanged. `melt cred core` is CCSD core in a process of its own, and a workload never runs it. Only the `melt` program links `ccsd-core` and `ccsd-audit`. No library of Melt and no application links them (`tests/cred_link_boundary.rs`).
+
+Not built yet: `melt cred` fills in none of the project's settings, and `melt dev`, `melt deploy` and `melt init-host` start the CCSD programs they started before. `melt cred core` starts a child such as the Postgres broker from a CCSD program beside the `melt` file, or from the path its own flag names (`--pg-broker-bin`, `--proxy-bin`, `--monitor-bin`, `--audit-shipper-bin`), as `ccsd` does.
+
+Tests: `tests/cred_pass_through.rs` runs each role beside CCSD's own program, and a real core and seal service under `melt cred`.
+
 ## Node registry
 
 Feature `melt-registry-serve-accepts-digest-push`. Code: `crates/melt-cli/src/registry_serve.rs`, over `melt-runtime`'s `ImageStore` and `melt-http`'s server.

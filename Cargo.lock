@@ -4813,6 +4813,7 @@ dependencies = [
  "aho-corasick",
  "argon2",
  "base64 0.23.1",
+ "ccsd-audit",
  "ccsd-core",
  "ccsd-protocol",
  "fastenv",
