@@ -25,6 +25,10 @@ fn default_config_path() -> Result<PathBuf, String> {
 }
 
 fn main() -> ExitCode {
+    // Only the closed-account install makes a link of this name (`forge_flowd::git_apart`).
+    if forge_flowd::git_apart::called_as_git() {
+        return forge_flowd::git_apart::relay();
+    }
     // `flowd-tenant-isolation-and-merge-lock-leak`: a parent's `flock(1)` lock
     // is an inherited descriptor. flowd serves several consumers and outlives
     // the process that started it, so it must hold nothing it did not open.
@@ -96,6 +100,17 @@ fn main() -> ExitCode {
             }
             Err(message) => {
                 eprintln!("flowd receipt-key: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // `flowd git-helper`: git for the closed-account profile, in a unit with no Docker group (`daemon.md` §9.5).
+    if args.first().map(|s| s.as_str()) == Some("git-helper") {
+        return match forge_flowd::git_apart::serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("flowd git-helper: {message}");
                 ExitCode::FAILURE
             }
         };

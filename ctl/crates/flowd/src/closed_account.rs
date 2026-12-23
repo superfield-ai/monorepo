@@ -5,8 +5,9 @@
 //! 25 November 2026.
 //! Intent: the receipt key stays out of reach of the code it judges, on a host whose one product account is closed.
 //! Approach: flowd runs as that account. Nobody logs in as it, and only root's units start processes as it. Root owns
-//! the program, the config and the key. systemd opens the key and hands flowd the descriptor. flowd then checks the
-//! host by name ([`qualify`]) and refuses to start when one check fails. [`ProtectionGuard`] repeats the checks that
+//! the program, the config and the key. systemd opens the key and hands flowd the descriptor. flowd holds the Docker
+//! group, so no git runs in its unit: a helper with no such group runs it ([`crate::git_apart`]). flowd checks the host
+//! by name ([`qualify`]) and refuses to start when one check fails. [`ProtectionGuard`] repeats the checks that
 //! can change while it runs. What this protects against, and what it does not, is `docs/technical/daemon.md` §9.5.
 //! Status: implemented, compile only, untested. Off until `config.yaml` holds a `closed_account` block. A receipt says
 //! `protected-closed-account` ([`RECEIPT_PROFILE`]) when the guard's verdict held to the signature, and `developer` when
@@ -17,6 +18,7 @@
 
 use crate::config::FlowdConfig;
 use crate::execution::{confined_run, AttemptStepRuntime, StepRun};
+use crate::git_apart::GIT_UNIT;
 use crate::profile::{HostView, PathStat, ProfileCheck, RealHost};
 use crate::profile_limits::RuntimeCapabilities;
 use crate::receipt::ReceiptKey;
@@ -45,7 +47,8 @@ pub const KEY_FILE: &str = "keys/receipt.key";
 
 const FLOWD_UNIT: &str = "flowd.service";
 const WATCHDOG_UNIT: &str = "flowd-watchdog.service";
-const UNIT_PATH_ENV: &str = "/usr/bin:/bin";
+/// [`crate::git_apart::LINK_DIR`] comes first, so `git` is the link that hands the call to the helper.
+const UNIT_PATH_ENV: &str = "/usr/local/libexec/flowd:/usr/bin:/bin";
 /// `/proc/<pid>/ns` of the host's first pid and user namespaces (`PROC_PID_INIT_INO`, `PROC_USER_INIT_INO`).
 const INIT_NAMESPACES: [(&str, &str); 2] =
     [("pid", "pid:[4026531836]"), ("user", "user:[4026531837]")];
@@ -67,7 +70,7 @@ const DOCKER_ANSWER: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClosedAccountConfig {
-    /// The system units that may run processes as the account, `flowd.service` among them.
+    /// The system units that may run processes as the account, `flowd.service` and `flowd-git.service` among them.
     pub trusted_units: Vec<String>,
 }
 
@@ -95,8 +98,10 @@ pub fn validate_config(config: &FlowdConfig) -> Result<(), String> {
             ));
         }
     }
-    if !closed.trusted_units.iter().any(|u| u == FLOWD_UNIT) {
-        return refuse(format!("`trusted_units` must name {FLOWD_UNIT}"));
+    for needed in [FLOWD_UNIT, GIT_UNIT] {
+        if !closed.trusted_units.iter().any(|u| u == needed) {
+            return refuse(format!("`trusted_units` must name {needed}"));
+        }
     }
     if config
         .profile
@@ -269,6 +274,11 @@ pub fn qualify(
         check("runtime_closed", runtime_closed(&me, config, &host)),
         check("key_custody", key_custody(key, &etc, &host)),
         check("process_sealed", process_sealed(key.started_dumpable)),
+        check("ptrace_closed", ptrace_closed()),
+        check(
+            "git_apart",
+            crate::git_apart::check(me.docker_gid, |path| root_custody(path, &host)),
+        ),
         check("program_custody", program_custody(&host)),
         check("config_custody", root_custody(config_path, &host)),
         check(
@@ -445,6 +455,18 @@ fn process_sealed(started_dumpable: libc::c_int) -> Result<(), String> {
     still_sealed()
 }
 
+/// A `docker` that flowd or the watchdog starts holds the Docker group, and its program is readable, so nothing seals
+/// it. Without this limit of the kernel's any process of the account could enter it.
+fn ptrace_closed() -> Result<(), String> {
+    let path = "/proc/sys/kernel/yama/ptrace_scope";
+    match read(path)?.trim().parse::<u8>() {
+        Ok(scope) if scope >= 1 => Ok(()),
+        _ => Err(format!(
+            "{path} must be 1 or more, or a process of the account could take the docker group from a running client"
+        )),
+    }
+}
+
 fn still_sealed() -> Result<(), String> {
     let mut core = libc::rlimit {
         rlim_cur: 1,
@@ -468,14 +490,18 @@ fn still_sealed() -> Result<(), String> {
 
 fn program_custody(host: &dyn HostView) -> Result<(), String> {
     let program = std::fs::read_link("/proc/self/exe").map_err(|e| e.to_string())?;
-    root_custody(&program, host)?;
-    match host.stat(&program) {
-        Some(stat) if stat.mode & 0o044 == 0 => Ok(()),
-        _ => Err(format!(
-            "{} must be unreadable for others (0711)",
-            program.display()
-        )),
+    // The watchdog holds the Docker group too. The kernel seals a program its account cannot read.
+    let watchdog = program.with_file_name("flowd-watchdog");
+    for program in [program, watchdog] {
+        root_custody(&program, host)?;
+        if host.stat(&program).is_none_or(|s| s.mode & 0o044 != 0) {
+            return Err(format!(
+                "{} must be unreadable for others (0711)",
+                program.display()
+            ));
+        }
     }
+    Ok(())
 }
 
 /// `path` and every directory above it belong to root, and nobody else can write or replace one.

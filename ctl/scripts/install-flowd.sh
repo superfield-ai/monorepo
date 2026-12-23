@@ -201,6 +201,7 @@ if [[ "$PROFILE" == "closed-account" ]]; then
     C_LOG=/var/log/flowd
     C_UNITS=/etc/systemd/system
     C_BIN=/usr/local/bin
+    C_LIBEXEC=/usr/local/libexec/flowd
     C_MARK="${C_ETC}/closed-account"
     C_KEY="${C_ETC}/keys/receipt.key"
     C_STATE=("${C_LIB}" "${C_LIB}/cache" "${C_LIB}/repos" "${C_LIB}/context" "${C_LIB}/durable" "${C_LIB}/watchdog" "${C_LOG}" "${C_LOG}/ci")
@@ -209,7 +210,9 @@ if [[ "$PROFILE" == "closed-account" ]]; then
         echo "plan: profile closed-account"
         echo "plan: user ${ACCOUNT} (must exist and be closed; no user or group is created or changed)"
         echo "plan: binary ${C_BIN}/flowd root:root 0711"
-        echo "plan: binary ${C_BIN}/flowd-watchdog root:root 0755"
+        echo "plan: binary ${C_BIN}/flowd-watchdog root:root 0711"
+        echo "plan: dir ${C_LIBEXEC} root:root 0755"
+        echo "plan: link ${C_LIBEXEC}/git -> ${C_BIN}/flowd (flowd's git runs in flowd-git.service)"
         for d in "${C_ETC}" "${C_ETC}/home" "${C_ETC}/docker"; do
             echo "plan: dir ${d} root:<group of ${ACCOUNT}> 0750"
         done
@@ -223,6 +226,7 @@ if [[ "$PROFILE" == "closed-account" ]]; then
         done
         echo "plan: unit ${C_UNITS}/flowd.service root:root 0644"
         echo "plan: unit ${C_UNITS}/flowd-watchdog.service root:root 0644"
+        echo "plan: unit ${C_UNITS}/flowd-git.service root:root 0644"
         exit 0
     fi
 
@@ -240,7 +244,7 @@ if [[ "$PROFILE" == "closed-account" ]]; then
     for unit in "${TRUST_UNITS[@]}"; do
         [[ "$unit" =~ ^[A-Za-z0-9_.-]+\.service$ ]] || die "--trust-unit '${unit}' is not a plain *.service name"
     done
-    for tool in systemctl docker getent passwd ps find; do
+    for tool in systemctl docker git setpriv getent passwd ps find; do
         command -v "$tool" >/dev/null 2>&1 || die "${tool} is missing, and this install needs it"
     done
     SYSTEMD_VERSION="$(systemctl --version | sed -n '1s/^systemd \([0-9]*\).*/\1/p')"
@@ -249,6 +253,10 @@ if [[ "$PROFILE" == "closed-account" ]]; then
     for built in "$BINARY" "$WATCHDOG_SRC"; do
         [[ -x "$built" ]] || die "no built binary at '${built}'"
     done
+
+    PTRACE_SCOPE="$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || true)"
+    [[ "$PTRACE_SCOPE" =~ ^[1-3]$ ]] \
+        || die "kernel.yama.ptrace_scope is '${PTRACE_SCOPE:-absent}'; it must be 1 or more, or a process of ${ACCOUNT} could take the docker group from a running client"
 
     # What is open is named and never changed.
     case "$(basename "$A_SHELL")" in
@@ -305,7 +313,7 @@ if [[ "$PROFILE" == "closed-account" ]]; then
         fi
     done
 
-    UNITS=(flowd.service flowd-watchdog.service "${TRUST_UNITS[@]}")
+    UNITS=(flowd.service flowd-watchdog.service flowd-git.service "${TRUST_UNITS[@]}")
     while read -r pid; do
         [[ -n "$pid" ]] || continue
         cgroup="$(sed -n 's/^0:://p' "/proc/${pid}/cgroup" 2>/dev/null)" || continue
@@ -331,7 +339,8 @@ if [[ "$PROFILE" == "closed-account" ]]; then
                 die "${d} already holds data this profile did not lay down"
             fi
         done
-        for unit in flowd.service flowd-watchdog.service; do
+        [[ ! -e "$C_LIBEXEC" ]] || die "${C_LIBEXEC} belongs to another install"
+        for unit in flowd.service flowd-watchdog.service flowd-git.service; do
             [[ ! -e "${C_UNITS}/${unit}" ]] || die "${C_UNITS}/${unit} belongs to another install"
         done
     fi
@@ -341,9 +350,20 @@ if [[ "$PROFILE" == "closed-account" ]]; then
     chown root:root "$C_MARK"
     chmod 0644 "$C_MARK"
     install -d -o root -g root -m 0700 "${C_ETC}/keys"
-    install -d -o "$A_UID" -g "$A_GID" -m 0700 "${C_STATE[@]}"
+    # Root makes only the two whose parent is root's. The account may have put a link where another one belongs, and
+    # root would follow it, so the account makes those itself.
+    install -d -o "$A_UID" -g "$A_GID" -m 0700 "$C_LIB" "$C_LOG"
+    for d in "${C_STATE[@]}"; do
+        [[ ! -L "$d" ]] || die "${d} is a link"
+        [[ -d "$d" ]] || setpriv --reuid "$A_UID" --regid "$A_GID" --clear-groups install -d -m 0700 "$d"
+    done
     install -o root -g root -m 0711 "$BINARY" "${C_BIN}/flowd"
-    install -o root -g root -m 0755 "$WATCHDOG_SRC" "${C_BIN}/flowd-watchdog"
+    # Unreadable for the account, as flowd is, so the kernel lets no process of the account look into it.
+    install -o root -g root -m 0711 "$WATCHDOG_SRC" "${C_BIN}/flowd-watchdog"
+    # A clone in ${C_LIB}/repos is the account's to write, and git obeys it. So flowd, which holds the docker group,
+    # runs no git: this link hands each call to flowd-git.service, which does not hold it.
+    install -d -o root -g root -m 0755 "$C_LIBEXEC"
+    ln -sfn "${C_BIN}/flowd" "${C_LIBEXEC}/git"
 
     if [[ ! -e "${C_ETC}/config.yaml" ]]; then
         {
@@ -373,8 +393,8 @@ EOF
     cat > "${C_UNITS}/flowd.service" <<UNIT
 [Unit]
 Description=flowd, closed-account profile (docs/technical/daemon.md §9.5)
-Requires=docker.service
-After=docker.service
+Requires=docker.service flowd-git.service
+After=docker.service flowd-git.service
 
 [Service]
 User=${ACCOUNT}
@@ -384,7 +404,8 @@ SupplementaryGroups=docker
 # Root opens the key. flowd gets the descriptor and cannot open the path.
 OpenFile=${C_KEY}:flowd-receipt-key:read-only
 ExecStart=${C_BIN}/flowd --config ${C_ETC}/config.yaml
-Environment=PATH=/usr/bin:/bin HOME=${C_ETC}/home DOCKER_CONFIG=${C_ETC}/docker GIT_CONFIG_GLOBAL=/dev/null
+# ${C_LIBEXEC} comes first. It holds only the link that sends git to flowd-git.service.
+Environment=PATH=${C_LIBEXEC}:/usr/bin:/bin HOME=${C_ETC}/home DOCKER_CONFIG=${C_ETC}/docker GIT_CONFIG_GLOBAL=/dev/null
 LimitCORE=0
 UMask=0077
 NoNewPrivileges=yes
@@ -433,8 +454,38 @@ TimeoutStopSec=15
 [Install]
 WantedBy=multi-user.target flowd.service
 UNIT
-    chown root:root "${C_UNITS}/flowd.service" "${C_UNITS}/flowd-watchdog.service"
-    chmod 0644 "${C_UNITS}/flowd.service" "${C_UNITS}/flowd-watchdog.service"
+    cat > "${C_UNITS}/flowd-git.service" <<UNIT
+[Unit]
+Description=git for flowd, with no docker group (docs/technical/daemon.md §9.5)
+
+[Service]
+User=${ACCOUNT}
+Group=${A_GROUP:-$A_GID}
+# Never add a group here: git runs what a folder of the account tells it to.
+ExecStart=${C_BIN}/flowd git-helper
+Environment=PATH=/usr/bin:/bin HOME=${C_ETC}/home GIT_CONFIG_GLOBAL=/dev/null
+InaccessiblePaths=-/run/docker.sock
+RuntimeDirectory=flowd
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=${C_LIB}
+Restart=always
+RestartSec=1
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    for unit in flowd.service flowd-watchdog.service flowd-git.service; do
+        chown root:root "${C_UNITS}/${unit}"
+        chmod 0644 "${C_UNITS}/${unit}"
+    done
 
     cat <<EOF
 install-flowd.sh: installed (profile: closed-account, account ${ACCOUNT}). Nothing was started.
@@ -445,10 +496,14 @@ Next steps, as root:
   1. In ${C_ETC}/config.yaml set endpoint:, tls_cert:, tls_key: and installation:.
      The TLS key is readable by ${ACCOUNT}. The receipt key is not.
   2. ${C_BIN}/flowd bootstrap operator --privileged --config ${C_ETC}/config.yaml --out /root/flowd-operator.token
-  3. systemctl daemon-reload && systemctl enable --now flowd-watchdog flowd
+  3. systemctl daemon-reload && systemctl enable --now flowd-git flowd-watchdog flowd
      flowd names every failed check and does not start when one fails.
 
-Its receipts say "developer" for now, so Platform makes no run green from them (daemon.md §9.5).
+Its receipts name "protected-closed-account" while every check holds, and "developer" once one does not (daemon.md §9.5).
+Platform and ctl refuse both by default. Naming this key's id in PLATFORM_CI_CLOSED_ACCOUNT_KEY (Platform) and in
+--landing-closed-account-key (forgectl-hosted-plan) makes the first kind count for a landing. The owner has not yet said
+whether a closed account may stand for a protected install, so name it nowhere before that answer.
+When flowd logs that the profile is lost, make a new key and take the old id out of both settings (daemon.md §9.5).
 EOF
     exit 0
 fi

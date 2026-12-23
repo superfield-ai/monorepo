@@ -46,6 +46,7 @@ pub(crate) mod gate_trunk;
 mod gate_trunk_tests;
 #[cfg(test)]
 mod gate_trust_tests;
+pub mod git_apart;
 pub mod grants_inventory;
 pub mod ledger;
 pub mod merge;
