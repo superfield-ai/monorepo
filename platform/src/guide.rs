@@ -374,6 +374,13 @@ fn member_state(
         None => 0,
     };
     let not_yet = "Comes after the steps above.";
+    // A project whose plan this server started itself has no flowd, so it has no workflows, no CI of a registered
+    // workflow and no queue landing (`forge/project_plans.rs`). The guide says so and names what the agent does instead.
+    let own_plan = match (forge, &project_ref) {
+        (Some(forge), Some(project)) => forge.starts_project_plans() && !forge.names(project),
+        _ => false,
+    };
+    const NO_FLOWD: &str = "Not available in this project. This server started the project's plan by itself, and such a project has no CI runner behind its plan. Tickets and the queue's line work.";
     match (&plan, &project_ref) {
         (Some(Ok(plan)), Some(project)) => {
             let tickets = plan.open_tickets(project);
@@ -392,6 +399,7 @@ fn member_state(
                 Err(e) => wizard_step("queue", "Enter the ticket in the merge queue", None, blocked(e, &known, on), &[], &known, on),
             });
             steps.push(match &workflows {
+                _ if own_plan => json!({ "step": "workflow", "title": "Register a workflow", "state": "not available", "detail": NO_FLOWD, "next": [] }),
                 Ok(list) => wizard_step("workflow", "Register a workflow", Some(!list.workflows.is_empty()),
                     json!({ "registered": list.workflows.len() }),
                     &[h("workflows.register", "file is the flow file's text: name, and steps with an id and a run each")], &known, on),
@@ -414,16 +422,24 @@ fn member_state(
         "select count(*)::text from service_requests where tenant_id = $1::uuid and kind = 'ci'", &[Some(&tenant)])?;
     let green = count(&mut c,
         "select count(*)::text from service_requests where tenant_id = $1::uuid and kind = 'ci' and status = 'succeeded'", &[Some(&tenant)])?;
-    steps.push(if facts.executor {
+    steps.push(if own_plan {
+        json!({ "step": "ci_run", "title": "Run CI on a commit", "state": "not available", "detail": NO_FLOWD, "next": [] })
+    } else if facts.executor {
         wizard_step("ci_run", "Run CI on a commit", Some(runs > 0),
             json!({ "runs": runs, "succeeded": green }),
             &[h("projects.enable_service", "enable ci on the project first: service is ci"), h("ci.submit", "repository, commit_sha and, for a registered workflow, workflow_version"), h("ci.runs", "the project's runs")], &known, on)
     } else {
         json!({ "step": "ci_run", "title": "Run CI on a commit", "state": "not available", "detail": "This server has no CI executor.", "next": [] })
     });
-    steps.push(wizard_step("landing", "Land a ticket", Some(landed > 0),
+    steps.push(if own_plan {
+        let mut step = wizard_step("landing", "Land a ticket", None,
+            json!({ "how": "The queue cannot land here, because a landing needs a passing CI run. The branch main of this project takes your push. So merge the ticket's branch into main yourself and push main. Leave the line first, if the ticket is in it. The ticket's record then stays open: tickets.close answers close_refused here, because the plan closes a ticket through the CI runner this project does not have. Tried on the demo, 23 December 2026." }),
+            &[h("queue.leave", "take the ticket out of the line"), h("git.push", "merge the branch into main and push main")], &known, on);
+        step["state"] = "not available".into();
+        step
+    } else { wizard_step("landing", "Land a ticket", Some(landed > 0),
         json!({ "landings": landed, "how": "queue.candidate lists the runs of a ticket's candidate. A run with lands true lands it with queue.land." }),
-        &[h("queue.candidate", "read the candidate and its runs"), h("queue.land", "candidate_oid and the request_id of a run with lands true")], &known, on));
+        &[h("queue.candidate", "read the candidate and its runs"), h("queue.land", "candidate_oid and the request_id of a run with lands true")], &known, on) });
     let paired = count(&mut c,
         "select count(*)::text from agents where agent_id = $1::uuid and retired_at is null and pairing_address is not null", &[Some(agent)])?;
     steps.push(wizard_step("browser_paired", "Show the person the pages", Some(paired > 0 && project_id.is_some()),
@@ -650,13 +666,13 @@ fn not_available(facts: &Facts) -> Vec<String> {
         "No second organization for one browser: one browser belongs to one organization.".into(),
     ];
     if facts.forge {
-        out.push("No workflow, CI run of a registered workflow or landing in a project that started its own plan: such a project has no flowd. Its tickets and its queue's line work, and main is yours to push.".into());
+        out.push("No workflow, CI run of a registered workflow, landing or ticket close in a project that started its own plan: such a project has no flowd. Its tickets and its queue's line work, and main is yours to push.".into());
         out.push("No protected flowd on this server: a landing here, where one is possible, is marked unprotected.".into());
     } else {
         out.push("No tickets, merge queue, workflows or project pages: the forge is off on this server.".into());
     }
     if !facts.build_store {
-        out.push("No build cache.".into());
+        out.push("No build cache: the two cache calls in the catalog answer a refusal here.".into());
     }
     if !facts.dave {
         out.push("No Dave: no model provider is configured, so the conversation routes refuse.".into());

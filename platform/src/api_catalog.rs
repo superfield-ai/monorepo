@@ -925,6 +925,31 @@ pub(crate) fn describe(id: &str, forge: bool) -> Option<Value> {
     found.map(|d| op_json(d, forge))
 }
 
+/// The member operation that `method` and `path` call, with the values its path names, such as `project_id`. Only the
+/// operations of the table above are looked at: a forge reply says its own next steps in the worker.
+pub(crate) fn member_operation(method: &str, path: &str) -> Option<(&'static str, Vec<(&'static str, String)>)> {
+    let asked: Vec<&str> = path.split('/').collect();
+    OPERATIONS
+        .iter()
+        .filter(|d| matches!(d.audience, Audience::Member) && d.method == method)
+        .find_map(|d| {
+            let shape: Vec<&'static str> = d.path.split('/').collect();
+            if shape.len() != asked.len() {
+                return None;
+            }
+            let mut named = Vec::new();
+            for (want, got) in shape.iter().zip(&asked) {
+                match want.strip_prefix('{').and_then(|w| w.strip_suffix('}')) {
+                    Some(name) if !got.is_empty() => named.push((name, got.to_string())),
+                    Some(_) => return None,
+                    None if want == got => {}
+                    None => return None,
+                }
+            }
+            Some((d.id, named))
+        })
+}
+
 // ---- The pinned Chord vocabulary ----
 
 struct ChordPin {

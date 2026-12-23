@@ -161,6 +161,50 @@ fn authorized(req: &Request, token: &str) -> bool {
 ///   through the `Authenticator`: not expired, not revoked, not delegated, and not a twin's. A revoked token gets
 ///   the same 401 as a forged one. A revocation store the edge cannot reach answers 503. The handler then checks
 ///   its scope.
+/// Add `next` and `guide` to the successful JSON replies of the calls `next::after_edge_success` names (forge prototype
+/// plan, owner decision 16). It does nothing while the forge is off, so no reply of the product changes. A reply it
+/// cannot read whole, or that is no JSON object, passes as it is.
+fn next_steps_layer(forge: bool) -> Middleware {
+    Arc::new(move |req: Request, next: Next| {
+        if !forge || crate::api_catalog::member_operation(req.method().as_str(), req.path()).is_none() {
+            return next.run(req);
+        }
+        let (method, path) = (req.method().as_str().to_string(), req.path().to_string());
+        Box::pin(async move {
+            let res = next.run(req).await;
+            let is_json = res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/json"));
+            if !res.status().is_success() || !is_json {
+                return res;
+            }
+            let (mut parts, body) = res.into_parts();
+            let bytes = match body.collect().await {
+                Ok(collected) => collected.to_bytes(),
+                Err(_) => {
+                    return text(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "the reply could not be read to add its next steps",
+                    )
+                }
+            };
+            let advised = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|doc| crate::next::after_edge_success(&method, &path, &doc));
+            let out = match advised {
+                Some(doc) => {
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    doc.to_string().into_bytes().into()
+                }
+                None => bytes,
+            };
+            http::Response::from_parts(parts, full(out))
+        })
+    })
+}
+
 pub fn auth_layer(
     bootstrap: &str,
     authenticator: Arc<Authenticator>,
@@ -409,7 +453,8 @@ pub fn server(
             Arc::new(open_limiter),
             RATE_LIMITED_OPEN_ROUTES,
         ))
-        .layer(auth_layer(bootstrap, authenticator, audit, forge)))
+        .layer(auth_layer(bootstrap, authenticator, audit, forge))
+        .layer(next_steps_layer(forge)))
 }
 
 pub fn router(api: Arc<Api>) -> Router {

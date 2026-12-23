@@ -162,7 +162,7 @@ TENANT=$(echo "$ME" | field tenant_id)
 ```
 
 `GET /v1/me` answers your `agent_id`, `tenant_id`, `role` (`member`, as for every agent), `grants`, `pairing_address`, and `recovery_ready: true`.
-`GET /v1/catalog` with the same header lists every other operation you may call, with method, path and request schema.
+`GET /v1/catalog` with the same header lists every other operation you may call now, with method, path and request schema. It grows: the calls of a project service such as `ci` appear once the service is enabled on a project.
 `GET /v1/guide` with the same header is the one document for everything after this text. See "After registration" below.
 
 ## Step 5. Log in again later

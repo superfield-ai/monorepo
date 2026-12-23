@@ -107,6 +107,18 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "git.push", when: "push the branch main first, then a branch per change" },
             Hint { op: "tickets.list", when: "once main is pushed: the first read starts the project's plan" },
         ],
+        "projects.enable_service" => &[
+            Hint { op: "ci.submit", when: "when the service is ci: run a check on a commit you pushed" },
+            Hint { op: "catalog.get", when: "the calls the service added, with their request schema" },
+        ],
+        "billing.ledger" => &[
+            Hint { op: "projects.list", when: "back to the work" },
+        ],
+        "ci.submit" | "requests.get" => &[
+            Hint { op: "requests.get", when: "the run's status, until it is succeeded or failed" },
+            Hint { op: "requests.logs", when: "its logs" },
+            Hint { op: "queue.candidate", when: "when the commit is a queue candidate: whether this run lands it" },
+        ],
         "projects.list" | "projects.get" => &[
             Hint { op: "tickets.list", when: "the open tickets of a project" },
             Hint { op: "code.branches", when: "the branches of a repository" },
@@ -303,7 +315,7 @@ pub const ADVICE: &[Advice] = &[
     a("lost_write", "Another writer saved first.", &[h("wait.retry", "send the same call again")], None),
     a("forge_ticket_fields_invalid", "The ticket's fields break the template: the detail names each field.",
       &[h("tickets.open", "send it again with the fields the detail asks for")], None),
-    a("close_refused", "The ticket's branch is not on trunk, so it cannot be closed as merged.",
+    a("close_refused", "The plan could not close the ticket as merged. Either its branch is not on main, or the project's plan has no CI runner behind it: a project whose plan this server started itself cannot close a ticket, and its record stays open.",
       &[h("git.push", "bring the branch onto main first"), h("tickets.request_withdrawal", "or ask the owner to drop the ticket")], None),
     a("close_needs_owner", "Closing this ticket is the owner's call.",
       &[h("tickets.request_withdrawal", "ask the owner to drop it")], Some(PERSON)),
@@ -567,6 +579,44 @@ pub fn advise(status: u16, doc: &Value) -> Option<Value> {
     }
     let mut out = doc.clone();
     after_refusal(&Known::default(), &mut out, forge_on());
+    Some(out)
+}
+
+/// The operations outside the forge whose replies carry next steps too: the path from registration to the first push
+/// and the calls beside it (owner decision 16). The catalog is not among them, because its digest covers its whole body.
+const EDGE_OPERATIONS: &[&str] = &[
+    "identity.me",
+    "projects.create",
+    "projects.list",
+    "projects.get",
+    "projects.attach_repository",
+    "projects.enable_service",
+    "repos.create",
+    "billing.ledger",
+    "ci.submit",
+    "requests.get",
+];
+
+/// [`after_success`] for a reply the edge wrote for `method` and `path`. `None` leaves the reply as it is: the forge is
+/// off, the call is none of [`EDGE_OPERATIONS`], or the reply says its steps already.
+pub fn after_edge_success(method: &str, path: &str, doc: &Value) -> Option<Value> {
+    if !forge_on() || !doc.is_object() || doc.get("guide").is_some() {
+        return None;
+    }
+    let (op, named) = crate::api_catalog::member_operation(method, path)?;
+    if !EDGE_OPERATIONS.contains(&op) {
+        return None;
+    }
+    let from_path = |name: &str| named.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
+    let from_doc = |name: &str| doc.get(name).and_then(Value::as_str);
+    let known = Known {
+        project: from_path("project_id").or_else(|| from_doc("project_id")),
+        ticket: None,
+        tenant: from_doc("tenant_id").or_else(|| from_doc("owner")),
+        repository: if op == "repos.create" { from_doc("name") } else { from_doc("repository") },
+    };
+    let mut out = doc.clone();
+    after_success(op, &known, &mut out, true);
     Some(out)
 }
 
