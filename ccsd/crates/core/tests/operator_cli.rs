@@ -704,7 +704,7 @@ fn the_scaffold_guide_policy_compiles() {
     assert!(out.starts_with("policy epoch 1 compiles"), "{out}");
     // The guide uses the command for both operator steps.
     assert!(guide.contains("ccsd-ctl --socket __HOST_DIR__/ccsd/core.sock policy apply"));
-    assert!(guide.contains("session keep --workload seed"));
+    assert!(guide.contains("session keep --workload schema"));
     assert!(guide.contains("session keep --workload server"));
     // The admin password reaches CCSD through the shipped import, with the
     // flags this binary takes, and is never a host file.

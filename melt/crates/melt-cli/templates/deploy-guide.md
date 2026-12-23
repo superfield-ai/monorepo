@@ -8,7 +8,7 @@ The `after` edges in `deploy/deploy.yaml` fix this order:
 
 1. `initdb`, a job. It creates the Postgres data directory once, with a verifier of the admin password that CCSD gives it. It is skipped when `PG_VERSION` exists.
 2. `postgres`, a service. It listens on 127.0.0.1:5432. It is healthy once a real login as `postgres` through the admin role's CCSD broker works.
-3. `seed`, a job. It runs `melt migrate seed` as the admin role against `superfield_app`.
+3. `schema`, a job. It runs `melt migrate schema` as the admin role against `superfield_app`.
 4. `server`, a service. It serves the API on 127.0.0.1:8080 and answers `/health`.
 5. `worker`, a service. It talks only to the server API. It holds no database setting.
 
@@ -26,7 +26,7 @@ The `after` edges in `deploy/deploy.yaml` fix this order:
 - Build every binary and image on a development or control host. Never build one on a staging or production host. A step there only installs, verifies and runs what was built.
 - Add the binaries `__NAME__-server` and `__NAME__-worker`. Each must answer `GET /health` on its `LISTEN_ADDR`. Each reads every secret from the `_FILE` path its `env` names.
 - Build each binary static, for example with `--target x86_64-unknown-linux-musl`. `melt image build` refuses a dynamically linked binary.
-- Put the schema in `db/seed.json`, the master seed `melt migrate seed` applies. The image build below puts it at `/app/web/seed.json`.
+- Put the schema in `db/schema.json`, the wanted schema `melt migrate schema` makes the database match. It holds `CREATE` statements and grants only, one per object. The image build below puts it at `/app/web/schema.json`.
 - Build the three images. Copy each printed digest into the matching `image:` line of `deploy/deploy.yaml`, in place of the 64 zeros.
 - Put your own user and group on each `user:` line of `deploy/deploy.yaml`, as `user: "UID:GID"` with the numbers `id -u` and `id -g` print. `melt deploy` gives a workload's secret files to its `user`, and only root can give a file to another user. A service that has a secret and another user stops the deploy before any job or service runs.
 
@@ -47,7 +47,7 @@ TARGET_DIGEST=sha256:MIGRATE_DIGEST melt image verify __HOST_DIR__/images/__NAME
 
 ## The first deploy
 
-A database password always comes from CCSD, Superfield's credential manager. No workload holds one in a file, a mount or its environment, and no password is ever a host file, the Postgres server's own admin password included. `initdb` gets only a SCRAM-SHA-256 verifier of that password from CCSD. Every admin login, the `postgres` health check and `melt init-host` included, goes through the admin role's CCSD Postgres broker. `seed` and `server` each name a `database` block. `melt deploy` gives each one only its own broker endpoint, a local socket that serves its role and asks CCSD for every connection.
+A database password always comes from CCSD, Superfield's credential manager. No workload holds one in a file, a mount or its environment, and no password is ever a host file, the Postgres server's own admin password included. `initdb` gets only a SCRAM-SHA-256 verifier of that password from CCSD. Every admin login, the `postgres` health check and `melt init-host` included, goes through the admin role's CCSD Postgres broker. `schema` and `server` each name a `database` block. `melt deploy` gives each one only its own broker endpoint, a local socket that serves its role and asks CCSD for every connection.
 
 Every step uses shipped commands: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `melt`.
 
@@ -119,7 +119,7 @@ These hand steps are for a host that serves the release. A dev run of a `provide
 
    CCSD refuses to start while the socket is missing, and while another UID holds it. In that second case it names `--seal-service-uid`. It never falls back to a key on its own disk. While the forward is down, CCSD refuses each call that needs the key with `Unavailable`. Once ssh connects again, the same CCSD process serves again. A process of your account on the serving host can still ask the service for unseals through the socket while the forward is up. Root there can read the keys in CCSD's memory (ccsd ADR 0022, "Residual risks of `operator-seal-remote-ssh`").
 
-2. Import the Postgres admin password into CCSD with `ccsd-ctl vault import`. It is the database server's own password. It is a Tier 1 vault entry at `/melt/db/postgres` for the brokers of provider `melt-pg`, owned by your UID, the UID that runs `melt deploy`, `melt init-host` and the `seed` job. The command reads the password once, from a prompt with echo off, or from standard input. It never takes it as an argument, a file or an environment variable, and it never prints it. It makes the vault when there is none. Nobody needs to know this password, because every login goes through a broker, so let a generator make it:
+2. Import the Postgres admin password into CCSD with `ccsd-ctl vault import`. It is the database server's own password. It is a Tier 1 vault entry at `/melt/db/postgres` for the brokers of provider `melt-pg`, owned by your UID, the UID that runs `melt deploy`, `melt init-host` and the `schema` job. The command reads the password once, from a prompt with echo off, or from standard input. It never takes it as an argument, a file or an environment variable, and it never prints it. It makes the vault when there is none. Nobody needs to know this password, because every login goes through a broker, so let a generator make it:
 
    ```sh
    sock=__HOST_DIR__/ccsd/core.sock
@@ -129,7 +129,7 @@ These hand steps are for a host that serves the release. A dev run of a `provide
 
    CCSD takes the import only from its administrator. It refuses anyone else and names their UID. A second import of the same path is refused by name and changes nothing. Add `--replace` only when you mean to replace the password, and then change it in Postgres too.
 
-3. Write the CCSD policy and apply it with `ccsd-ctl`. Put the store ID CCSD printed in place of `STORE_ID`, and your UID (`id -u`) in place of each `OPERATOR_UID`. The policy has three rules. `melt-db` lets your UID, the UID the server runs as, reach `/melt/db/app_rw` through a broker. `melt-admin` lets you reach `/melt/db/postgres` through a broker, for the health check, `melt init-host` and the `seed` job, and lets `melt deploy` prepare the session of `initdb`. Both are at tier 1, for sessions of at most 60 seconds. Both are limited to the destination `127.0.0.1:5432`. A broker names its upstream as its destination. The session of `initdb` names the `destination` of `scram_verifier` in the specs. To move Postgres, change that field and both rules together. CCSD refuses a session that names another destination with `Policy(Destination)`. It refuses one that names none with `Policy(MissingValue)`. `melt-db-bootstrap` lets you have a SCRAM-SHA-256 verifier of `/melt/db/postgres`, for `initdb`, and never the password. CCSD takes the policy only from its administrator.
+3. Write the CCSD policy and apply it with `ccsd-ctl`. Put the store ID CCSD printed in place of `STORE_ID`, and your UID (`id -u`) in place of each `OPERATOR_UID`. The policy has three rules. `melt-db` lets your UID, the UID the server runs as, reach `/melt/db/app_rw` through a broker. `melt-admin` lets you reach `/melt/db/postgres` through a broker, for the health check, `melt init-host` and the `schema` job, and lets `melt deploy` prepare the session of `initdb`. Both are at tier 1, for sessions of at most 60 seconds. Both are limited to the destination `127.0.0.1:5432`. A broker names its upstream as its destination. The session of `initdb` names the `destination` of `scram_verifier` in the specs. To move Postgres, change that field and both rules together. CCSD refuses a session that names another destination with `Policy(Destination)`. It refuses one that names none with `Policy(MissingValue)`. `melt-db-bootstrap` lets you have a SCRAM-SHA-256 verifier of `/melt/db/postgres`, for `initdb`, and never the password. CCSD takes the policy only from its administrator.
 
    ```sh
    cat > __HOST_DIR__/ccsd/policy.json <<'EOF'
@@ -252,14 +252,14 @@ These hand steps are for a host that serves the release. A dev run of a `provide
    }
    ```
 
-7. Start the broker of each workload with a `database` block, on the endpoint the block names, and leave both running. The principal of each session is you, because each workload runs as your UID, and CCSD admits a login only from that UID. The `seed` job connects minutes after this step, and the server for as long as it runs. `--digest` is the image digest you copied into `deploy/deploy.yaml` for that workload.
+7. Start the broker of each workload with a `database` block, on the endpoint the block names, and leave both running. The principal of each session is you, because each workload runs as your UID, and CCSD admits a login only from that UID. The `schema` job connects minutes after this step, and the server for as long as it runs. `--digest` is the image digest you copied into `deploy/deploy.yaml` for that workload.
 
    ```sh
-   mkdir -p -m 700 __HOST_DIR__/ccsd/pg/seed __HOST_DIR__/ccsd/pg/server
-   ccsd-ctl --socket "$sock" session keep --workload seed --uid "$(id -u)" --path /melt/db/postgres \
+   mkdir -p -m 700 __HOST_DIR__/ccsd/pg/schema __HOST_DIR__/ccsd/pg/server
+   ccsd-ctl --socket "$sock" session keep --workload schema --uid "$(id -u)" --path /melt/db/postgres \
      --destination 127.0.0.1:5432 --scope connect --digest sha256:MIGRATE_DIGEST -- \
      ccsd-pg-broker --core-socket "$sock" --broker-uid "$(id -u)" \
-     --socket-dir __HOST_DIR__/ccsd/pg/seed --socket-number 5432 --upstream 127.0.0.1:5432 \
+     --socket-dir __HOST_DIR__/ccsd/pg/schema --socket-number 5432 --upstream 127.0.0.1:5432 \
      --path /melt/db/postgres --database superfield_app --role postgres --scope connect &
 
    ccsd-ctl --socket "$sock" session keep --workload server --uid "$(id -u)" --path /melt/db/app_rw \
@@ -271,7 +271,7 @@ These hand steps are for a host that serves the release. A dev run of a `provide
 
 8. Write the worker's API credential to `__HOST_DIR__/secrets/worker.cred`, mode 0600. How the server issues it is the app's own choice.
 
-9. Deploy the whole release. The database is unchanged, so it is left alone, and `initdb` is skipped. `melt deploy` refuses a `database` block whose broker endpoint has no listener, before any change. `seed` runs once `postgres` is healthy, then `server`, then `worker`.
+9. Deploy the whole release. The database is unchanged, so it is left alone, and `initdb` is skipped. `melt deploy` refuses a `database` block whose broker endpoint has no listener, before any change. `schema` runs once `postgres` is healthy, then `server`, then `worker`.
 
    ```sh
    melt deploy deploy/deploy.yaml
@@ -448,4 +448,4 @@ An app behind a CCSD broker builds one pool for each database role it uses, such
 - Every workload is on the host network, and every address is 127.0.0.1. `melt deploy` does not yet name a bridge network and its peers.
 - The release runs on one host. Two instances on separate hosts need more than `melt deploy` has today.
 - One worker runs. Worker scaling and scheduled tasks are not in the spec.
-- A rollback restores images and configuration. It cannot undo a schema change. A schema change goes through the seed job.
+- A rollback restores images and configuration. It cannot undo a schema change. A schema change goes through the schema job.

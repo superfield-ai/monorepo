@@ -15,12 +15,16 @@
 #   5. no database crate: melt-auth, melt-data, melt-pg or postgres-protocol. melt-inference is database-free, so a
 #      worker that links it links no Postgres client (melt/docs/design/inference.md). melt-http's default `auth`
 #      feature brings melt-auth, so melt-inference links melt-http with default features off.
+# And for the whole workspace Cargo.lock:
+#   6. no lopdf and no pdf-extract. Melt reads no file format: a consumer extracts its own PDF text
+#      (melt/docs/decisions.md, 2026-12-17).
 #
-# It reads the manifest, `cargo tree` and `cargo metadata`, offline. It needs no network and builds nothing.
+# It reads the manifest, Cargo.lock, `cargo tree` and `cargo metadata`, offline. It needs no network and builds nothing.
 #
 # Overrides, for tests/melt-inference-deps-selftest.sh:
 #   MELT_INFERENCE_MANIFEST  a manifest to read instead of melt/crates/melt-inference/Cargo.toml
 #   MELT_INFERENCE_TREE      a file of `cargo tree --prefix none -e normal` output to read instead of running it
+#   MELT_INFERENCE_LOCK      a lockfile to read instead of Cargo.lock
 #   MELT_INFERENCE_METADATA  a file of `cargo metadata --format-version 1 --all-features` output
 #
 # Run locally:  bash scripts/check-melt-inference-deps.sh
@@ -33,6 +37,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 manifest="${MELT_INFERENCE_MANIFEST:-melt/crates/melt-inference/Cargo.toml}"
+lock="${MELT_INFERENCE_LOCK:-Cargo.lock}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -56,16 +61,17 @@ if [ -z "$metadata" ]; then
   cargo metadata --offline --format-version 1 --all-features >"$metadata"
 fi
 
-python3 - "$manifest" "$tree" "$metadata" melt/docs/deps.md <<'PY'
+python3 - "$manifest" "$tree" "$metadata" melt/docs/deps.md "$lock" <<'PY'
 import json
 import re
 import sys
 import tomllib
 
-manifest_path, tree_path, metadata_path, deps_md_path = sys.argv[1:5]
+manifest_path, tree_path, metadata_path, deps_md_path, lock_path = sys.argv[1:6]
 CRATE = "melt-inference"
 BANNED = {"reqwest", "native-tls", "openssl", "openssl-sys", "aws-lc-sys", "aws-lc-rs"}
 DATABASE = {"melt-auth", "melt-data", "melt-pg", "postgres-protocol"}
+PDF_READERS = {"lopdf", "pdf-extract"}
 ALLOWED = {
     "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC",
     "Unicode-3.0", "Unicode-DFS-2016", "Unlicense", "Zlib", "CC0-1.0", "0BSD",
@@ -121,6 +127,14 @@ def licence_ok(expr):
     except IndexError:
         return False
 
+
+# 6. No PDF reader anywhere in the workspace lockfile.
+with open(lock_path, "rb") as f:
+    for package in tomllib.load(f).get("package", []):
+        if package["name"] in PDF_READERS:
+            problems.append(
+                f"{lock_path} holds {package['name']} {package['version']}; Melt reads no PDF, a consumer does"
+            )
 
 # 1. Exact pins, and no banned crate declared.
 with open(manifest_path, "rb") as f:

@@ -50,7 +50,7 @@ pub fn check_schema(pool: &Pool) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "the runbook database has no {}: run the seed (`melt migrate seed`) and apply the episodes schema first",
+            "the runbook database has no {}: run the schema migration (`melt migrate schema`) and apply the episodes schema first",
             missing.join(", ")
         ))
     }

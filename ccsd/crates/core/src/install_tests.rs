@@ -436,3 +436,37 @@ fn a_writable_or_foreign_parent_of_the_store_or_socket_directory_fails() {
     f.paths.insert("/data".into(), dir(0, 0o755));
     assert_eq!(failed(&f), vec!["store-dir-owner-mode"]);
 }
+
+/// A shipper built into another program: the check reads the program the
+/// daemon runs, which is the `--audit-shipper-bin` path, and never a leading
+/// argument (feature `ccsd-core-starts-child-roles-from-a-command`).
+#[test]
+fn a_shipper_program_with_leading_arguments_must_belong_to_root() {
+    const MELT: &str = "/usr/libexec/ccsd/melt";
+    let d = tempfile::tempdir().unwrap();
+    let file_arg = d.path().join("shipper.json");
+    std::fs::write(&file_arg, r#"{"uid":991,"sink_socket":"/s"}"#).unwrap();
+    let mut a = crate::shipper::AuditShipArgs::default();
+    for (flag, v) in [
+        ("--audit-shipper", file_arg.to_str().unwrap()),
+        ("--audit-shipper-bin", MELT),
+        ("--audit-shipper-arg", "cred"),
+        ("--audit-shipper-arg", "/home/dev/not-a-program"),
+    ] {
+        a.take(flag, &mut || Ok(v.to_string())).unwrap();
+    }
+    let s = Spec {
+        programs: a.program().into_iter().collect(),
+        ..spec()
+    };
+    assert_eq!(s.programs, [PathBuf::from(MELT)]);
+    let mut f = good();
+    f.paths.insert(MELT.into(), file(0, 0o755));
+    enforce(&s, &f).unwrap();
+    f.paths.insert(MELT.into(), file(CORE, 0o755));
+    let e = enforce(&s, &f).unwrap_err();
+    assert!(
+        e.contains("no-writable-executables") && e.contains(MELT),
+        "{e}"
+    );
+}

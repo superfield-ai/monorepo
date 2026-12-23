@@ -9,7 +9,10 @@
 //! changes, refresh it: copy the root `Cargo.lock` into the probe and run `cargo tree --offline` there once.
 //!
 //! Defeat run: import `melt_pg` from `src/http.rs` again and this test fails, because the probe no longer builds.
-//! Make async-imap a non-optional dependency of melt-etl again and `the_probe_tree_has_no_database_crate` fails.
+//! Add async-imap back to melt-etl and `the_lockfile_holds_no_imap_client` fails.
+//!
+//! The IMAP client left Melt (melt/docs/decisions.md, 22 December 2026), so the root `Cargo.lock` holds none of it, and
+//! melt-etl's only features are `default` and `store`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,9 +27,8 @@ const BANNED: &[&str] = &[
     "melt-runtime",
 ];
 
-/// The IMAP client and the unmaintained crate it brings (RUSTSEC-2026-0441). The probe takes melt-etl with default
-/// features off, so the `imap` feature is off too, and neither may be in its tree.
-const NO_IMAP: &[&str] = &["async-imap", "pin-utils"];
+/// The IMAP client, its parser, and the unmaintained crate it brought (RUSTSEC-2026-0441).
+const NO_IMAP: &[&str] = &["async-imap", "imap-proto", "pin-utils"];
 
 fn probe_manifest() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("no-store-probe/Cargo.toml")
@@ -74,12 +76,6 @@ fn the_probe_tree_has_no_database_crate() {
             "{banned} is in the dependency tree of melt-etl with default features off:\n{tree}"
         );
     }
-    for banned in NO_IMAP {
-        assert!(
-            !names.contains(banned),
-            "{banned} is in the dependency tree of melt-etl with the imap feature off:\n{tree}"
-        );
-    }
 }
 
 #[test]
@@ -92,5 +88,54 @@ fn the_probe_builds_and_its_tests_pass_without_the_store() {
     assert!(
         out.contains("2 passed"),
         "the probe's two tests did not both run:\n{out}"
+    );
+}
+
+#[test]
+fn the_lockfile_holds_no_imap_client() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Cargo.lock");
+    let lock = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let names: Vec<&str> = lock
+        .lines()
+        .filter_map(|l| l.strip_prefix("name = \"")?.strip_suffix('"'))
+        .collect();
+    // Not vacuous: the file read is the lockfile that holds melt-etl.
+    assert!(
+        names.contains(&"melt-etl"),
+        "melt-etl is not in {}",
+        path.display()
+    );
+    for banned in NO_IMAP {
+        assert!(
+            !names.contains(banned),
+            "{banned} is in the root Cargo.lock"
+        );
+    }
+}
+
+#[test]
+fn melt_etl_features_are_default_and_store() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let out = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .args(["--offline", "--locked", "--manifest-path"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .output()
+        .expect("cargo runs");
+    assert!(
+        out.status.success(),
+        "cargo metadata failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let etl = meta["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .find(|p| p["name"] == "melt-etl")
+        .expect("melt-etl in cargo metadata");
+    assert_eq!(
+        etl["features"],
+        serde_json::json!({"default": ["store"], "store": ["dep:melt-pg", "dep:melt-cred"]})
     );
 }

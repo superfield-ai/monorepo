@@ -68,14 +68,6 @@ fn tls_can_be_turned_on_in_the_container() {
     assert_eq!(pg.psql("show ssl").unwrap(), "on");
 }
 
-#[test]
-fn mail_server_runs_on_the_launcher_too() {
-    let _alone = alone();
-    let mail = melt_runtime::testmail::start();
-    mail.send("launcher", "hello").unwrap();
-    assert_ne!(mail.imap_port, mail.smtp_port);
-}
-
 /// The tier is reported by the instance, not guessed from the uid: a plain process for any non-root user,
 /// a container for root.
 #[test]

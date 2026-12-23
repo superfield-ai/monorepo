@@ -39,8 +39,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::broker_supervisor::valid_workload_name;
 pub use crate::broker_supervisor::{launch_path, LaunchPath, LaunchRefusal, Log};
+use crate::broker_supervisor::{valid_workload_name, ChildCommand};
 
 /// First wait before a monitor that exited is started again.
 pub const RESTART_BACKOFF_MIN: Duration = Duration::from_millis(250);
@@ -237,7 +237,7 @@ struct Slot {
 
 struct Inner {
     core_socket: PathBuf,
-    program: PathBuf,
+    command: ChildCommand,
     backoff_min: Duration,
     on_down: OnDown,
     log: Log,
@@ -246,8 +246,6 @@ struct Inner {
     slots: Vec<Slot>,
     #[cfg(test)]
     defeat: Defeat,
-    #[cfg(test)]
-    prefix: Vec<OsString>,
 }
 
 /// Starts and supervises one monitor per configured source.
@@ -261,7 +259,7 @@ impl MonitorSupervisor {
     /// supervisor thread per source, which starts the monitor at once.
     pub fn start(
         core_socket: PathBuf,
-        program: PathBuf,
+        command: ChildCommand,
         specs: Vec<MonitorSpec>,
         backoff_min: Duration,
         on_down: OnDown,
@@ -269,15 +267,13 @@ impl MonitorSupervisor {
     ) -> Result<Self, (String, LaunchRefusal)> {
         Self::start_inner(
             core_socket,
-            program,
+            command,
             specs,
             backoff_min,
             on_down,
             log,
             #[cfg(test)]
             Defeat::default(),
-            #[cfg(test)]
-            Vec::new(),
         )
     }
 
@@ -285,8 +281,7 @@ impl MonitorSupervisor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_for_test(
         core_socket: PathBuf,
-        program: PathBuf,
-        prefix: Vec<OsString>,
+        command: ChildCommand,
         specs: Vec<MonitorSpec>,
         backoff_min: Duration,
         on_down: OnDown,
@@ -295,26 +290,24 @@ impl MonitorSupervisor {
     ) -> Result<Self, (String, LaunchRefusal)> {
         Self::start_inner(
             core_socket,
-            program,
+            command,
             specs,
             backoff_min,
             on_down,
             log,
             defeat,
-            prefix,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn start_inner(
         core_socket: PathBuf,
-        program: PathBuf,
+        command: ChildCommand,
         specs: Vec<MonitorSpec>,
         backoff_min: Duration,
         on_down: OnDown,
         log: Log,
         #[cfg(test)] defeat: Defeat,
-        #[cfg(test)] prefix: Vec<OsString>,
     ) -> Result<Self, (String, LaunchRefusal)> {
         let mut slots = Vec::with_capacity(specs.len());
         for s in specs {
@@ -327,7 +320,7 @@ impl MonitorSupervisor {
         }
         let inner = Arc::new(Inner {
             core_socket,
-            program,
+            command,
             backoff_min,
             on_down,
             log,
@@ -336,8 +329,6 @@ impl MonitorSupervisor {
             slots,
             #[cfg(test)]
             defeat,
-            #[cfg(test)]
-            prefix,
         });
         let mut threads = Vec::new();
         for i in 0..inner.slots.len() {
@@ -384,10 +375,9 @@ impl Drop for MonitorSupervisor {
 }
 
 fn spawn_monitor(inner: &Inner, slot: &Slot) -> std::io::Result<Child> {
-    let mut cmd = Command::new(&inner.program);
-    #[cfg(test)]
-    cmd.args(&inner.prefix);
-    cmd.args(slot.spec.monitor_args(&inner.core_socket))
+    let mut cmd = Command::new(&inner.command.program);
+    cmd.args(&inner.command.leading)
+        .args(slot.spec.monitor_args(&inner.core_socket))
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())

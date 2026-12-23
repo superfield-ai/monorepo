@@ -20,10 +20,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use oci_spec::image::{ImageIndex, ImageManifest};
 use sha2::{Digest as _, Sha256};
 
 use crate::layer_cache::{Described, DescriptorSource, ImageLayer, SourceRefusal, SourceRequest};
+use crate::oci_image::{ImageIndex, ImageManifest};
 use crate::registry_source::RegistryGrant;
 
 /// Registries cap manifests at 4 MiB. Anything larger is refused unparsed.
@@ -108,11 +108,11 @@ fn parse(bytes: &[u8], digest: &str) -> Result<Top, SourceRefusal> {
     let v: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| unusable(format!("{digest} is not JSON: {e}")))?;
     if v.get("manifests").is_some() {
-        ImageIndex::from_reader(bytes)
+        serde_json::from_slice::<ImageIndex>(bytes)
             .map(|i| Top::Index(Box::new(i)))
             .map_err(|e| unusable(format!("index {digest}: {e}")))
     } else {
-        ImageManifest::from_reader(bytes)
+        serde_json::from_slice::<ImageManifest>(bytes)
             .map(|m| Top::Manifest(Box::new(m)))
             .map_err(|e| unusable(format!("manifest {digest}: {e}")))
     }
@@ -283,18 +283,17 @@ impl DescriptorSource for NodeRegistry {
                 Top::Index(index) => {
                     // An index of one manifest with no platform means that
                     // manifest, as some layout writers emit.
-                    let only = match index.manifests().as_slice() {
-                        [only] if only.platform().is_none() => Some(only),
+                    let only = match index.manifests.as_slice() {
+                        [only] if only.platform.is_none() => Some(only),
                         _ => None,
                     };
                     let chosen = index
-                        .manifests()
+                        .manifests
                         .iter()
                         .find(|d| {
-                            d.platform().as_ref().is_some_and(|p| {
-                                p.os().to_string() == "linux"
-                                    && p.architecture().to_string() == host_arch()
-                            })
+                            d.platform
+                                .as_ref()
+                                .is_some_and(|p| p.os == "linux" && p.architecture == host_arch())
                         })
                         .or(only)
                         .ok_or_else(|| {
@@ -303,28 +302,28 @@ impl DescriptorSource for NodeRegistry {
                                 host_arch()
                             ))
                         })?;
-                    digest = chosen.digest().to_string();
+                    digest = chosen.digest.to_string();
                     if hex_of(&digest).is_none() {
                         return Err(SourceRefusal::MalformedDigest);
                     }
                 }
                 Top::Manifest(m) => {
                     let layers = m
-                        .layers()
+                        .layers
                         .iter()
-                        .map(|d| match d.media_type().to_string().as_str() {
+                        .map(|d| match d.media_type.as_str() {
                             "application/vnd.oci.image.layer.v1.tar"
                             | "application/vnd.oci.image.layer.v1.tar+gzip"
                             | "application/vnd.docker.image.rootfs.diff.tar.gzip" => {
                                 Ok(ImageLayer {
-                                    digest: d.digest().to_string(),
-                                    size: d.size(),
+                                    digest: d.digest.to_string(),
+                                    size: d.size,
                                 })
                             }
                             other => Err(unusable(format!(
                                 "layer {} has media type {other:?}: only tar and tar+gzip are \
                                  expanded",
-                                d.digest()
+                                d.digest
                             ))),
                         })
                         .collect::<Result<Vec<_>, _>>()?;

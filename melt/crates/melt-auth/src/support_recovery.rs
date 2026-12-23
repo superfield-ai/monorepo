@@ -43,7 +43,6 @@ pub const SUPPORT_DDL: &[&str] = &[
         status        TEXT NOT NULL CHECK (status IN ('open', 'completed', 'cancelled')),
         grant_id      UUID
     )",
-    "ALTER TABLE recovery_requests ADD COLUMN IF NOT EXISTS recipient_key TEXT NOT NULL DEFAULT ''",
     "CREATE UNIQUE INDEX IF NOT EXISTS recovery_requests_one_open ON recovery_requests (user_id) WHERE status = 'open'",
     "CREATE TABLE IF NOT EXISTS recovery_approvals (
         request_id  UUID NOT NULL REFERENCES recovery_requests (id),
@@ -53,6 +52,9 @@ pub const SUPPORT_DDL: &[&str] = &[
     )",
 ];
 
+/// Creates the tables. An existing database is brought up to date by the schema migration: name
+/// `"melt-auth/support-recovery"` in the schema file's `include`. A schema file that omits it has the migration remove
+/// these tables while they are empty.
 pub fn apply(admin: &mut Connection) -> Result<(), PgError> {
     for sql in SUPPORT_DDL {
         admin.batch_execute(sql)?;

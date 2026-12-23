@@ -85,16 +85,15 @@ ci:
   # cache"). A new worktree's first run restores every library compile an earlier run stored, into its own
   # per-checkout target. Nothing here pins or builds ctl: the wrapper sits beside forgectl on PATH.
   rustc_cache: true
-  # `ci-local-oci-registry`: the node registry images testpg and testmail pull through FORGE_OCI_REGISTRY, by the
+  # `ci-local-oci-registry`: the node registry images testpg pulls through FORGE_OCI_REGISTRY, by the
   # names this node's flowd config gives them under oci_registry.images (ctl's docs/technical/ci-node-oci-registry.md).
-  # A node that lacks one refuses the run by name. The pins live in melt-runtime src/testpg.rs and src/testmail.rs.
+  # A node that lacks one refuses the run by name. The pins live in melt-runtime src/testpg.rs.
   # melt-runtime src/testimages.rs lists every pin, for the hand run's seed, and its test holds that list to these names.
   # pgvector/pgvector:pg16 is testpg's PGVECTOR_IMAGE, the cluster nexum's database tests run on
   # (nexum-architecture-and-test-harness).
   oci_registry:
     images:
       - 'postgres:16'
-      - 'greenmail/standalone:2.1.3'
       - 'pgvector/pgvector:pg16'
       # `ctl-import-ci-lane`: the images ctl's container tests run. They came
       # from a store ctl's own CI image baked and served to an inner dockerd
