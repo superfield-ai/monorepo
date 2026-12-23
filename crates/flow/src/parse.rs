@@ -106,6 +106,12 @@ pub struct StepYaml {
     /// the CI result for the feature's current sha. Needs `timeout-minutes:`.
     #[serde(default)]
     wait: Option<String>,
+    /// `inputs:` — the paths of the checkout this `run:` step's result depends on, as its author declares them. A
+    /// folder ends in a slash, and `./` is the whole checkout. No engine reads it and it changes no run. CI memory
+    /// reads it through [`crate::gate::declared_inputs_from_flow_text`]: flowd predicts a reuse only for a step that
+    /// declares its inputs.
+    #[serde(default)]
+    pub(crate) inputs: StringOrMany,
     /// `max_visits:` — see [`crate::types::FlowStep::max_visits`].
     #[serde(default)]
     max_visits: Option<u32>,

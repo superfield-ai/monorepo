@@ -453,6 +453,132 @@ pub fn run_exec_outcome(
     })
 }
 
+// ---------------------------------------------------------------------------
+// The step read record of one `exec` (`exec --read-record FILE`)
+// ---------------------------------------------------------------------------
+
+// Plan: fastenv-step-read-record (docs/prototypes/forge-prototype-plan.md §4.6 and §5 FastEnv: "A record of the files
+//       a step reads"); the consumer is flowd's shadow log of CI memory (`ctl/crates/flowd/src/check_reuse.rs`).
+// Intent: a CI step that flowd runs through `fastenv exec` leaves the record of what it read in its checkout.
+// Approach: `exec` itself starts `forge_ci::step_reads::StepReadRecorder` on the bound workspace before the job and
+//           ends it after the job's exit was observed, so the caller links no FastEnv crate and reads one JSON file.
+//           `outside` is stated here, where it is known: the base's layer digest, a fork whose own layer is empty,
+//           the command, the limits, the network mode and the mounts. A writable mount must be empty at the start
+//           and a read-only one empty throughout, as the recorder asks. Nobody declares anything to `exec`, so every
+//           record names `ambient_input_not_observed`: the caller decides what a declaration of its own is worth.
+// Status: prototype. Ran on the forge demo on 23 December 2026, no test. A failure to start the record refuses the
+//         run, and a failure to write it fails the command after the job, so no caller takes silence for a record.
+/// The schema of the file `exec --read-record` writes.
+pub const READ_RECORD_SCHEMA: &str = "fastenv.exec-read-record.v1";
+
+/// A read record that is running. [`begin_read_record`] makes one, and [`ReadRecording::finish`] writes the file.
+pub struct ReadRecording {
+    recorder: crate::forge_ci::step_reads::StepReadRecorder,
+    file: PathBuf,
+    fork_id: String,
+    base: String,
+    base_layer_digest: Option<String>,
+    started: Instant,
+}
+
+/// Start the record of what the job reads under `opts.workspace`. Call it right before the run.
+pub fn begin_read_record(
+    file: &Path,
+    fork_id: &str,
+    command: &[String],
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<ReadRecording> {
+    use crate::forge_ci::step_reads::{StepInputs, StepReadRecorder};
+    use sha2::{Digest, Sha256};
+    let Some(workspace) = &opts.workspace else {
+        bail!("exec: --read-record needs --workspace: the record is of the files read under it");
+    };
+    let registry = Registry::open(root)?;
+    let fork = registry
+        .get_fork(fork_id)
+        .map_err(|e| anyhow::anyhow!("exec: --read-record: fork {fork_id}: {e}"))?;
+    // The base's own statement of its layer. A base without one is not pinned, and then nothing outside is.
+    let base_layer_digest = registry
+        .get_base(&fork.base_key)
+        .ok()
+        .and_then(|base| std::fs::read(&base.meta_path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|meta| meta.get("layer_digest")?.as_str().map(str::to_string));
+    // A fork that already holds writes of an earlier run starts from more than its base.
+    let fresh = std::fs::read_dir(&fork.upper_path).is_ok_and(|mut entries| entries.next().is_none());
+    let outside = base_layer_digest.as_ref().filter(|_| fresh).map(|layer| {
+        let binds: Vec<String> = opts
+            .binds
+            .iter()
+            .map(|b| format!("{}:{}:{}", b.source.display(), b.target.display(), b.read_only))
+            .collect();
+        let stated = serde_json::json!({
+            "schema": "fastenv.exec-outside.v1",
+            "base_layer_digest": layer,
+            "command": command,
+            "backend": opts.backend,
+            "cpu": format!("{:?}", opts.cpu),
+            "cpus": opts.cpus.map(|c| c.to_string()),
+            "memory": opts.memory,
+            "pids": opts.pids,
+            "network": format!("{:?}", opts.network),
+            "binds": binds,
+            "wall_clock_secs": opts.wall_clock.map(|d| d.as_secs()),
+            "cpu_seconds": opts.cpu_seconds,
+            "disk_bytes": opts.disk_bytes,
+            "secret_leases": opts.secret_leases.len(),
+        });
+        format!("sha256:{}", hex::encode(Sha256::digest(stated.to_string().as_bytes())))
+    });
+    let mounts = |read_only: bool| -> Vec<PathBuf> {
+        let of = opts.binds.iter().filter(|b| b.read_only == read_only);
+        of.map(|b| b.source.clone()).collect()
+    };
+    let inputs = StepInputs {
+        outside,
+        empty_at_start: mounts(false),
+        empty_throughout: mounts(true),
+        declared_deterministic: false,
+    };
+    let recorder = StepReadRecorder::begin_with(workspace, fork_id, inputs)
+        .map_err(|e| anyhow::anyhow!("exec: --read-record: {e}"))?;
+    Ok(ReadRecording {
+        recorder,
+        file: file.to_path_buf(),
+        fork_id: fork_id.to_string(),
+        base: fork.base_key,
+        base_layer_digest,
+        started: Instant::now(),
+    })
+}
+
+impl ReadRecording {
+    /// End the record and write the file. `exited` says that the job's exit was observed.
+    pub fn finish(self, exited: bool) -> Result<()> {
+        use crate::forge_ci::step_reads::StepEnd;
+        let wall_millis = self.started.elapsed().as_millis() as u64;
+        // `validate` admits no network mode but `none`, so no job of `exec` has an egress endpoint.
+        let reads = self.recorder.finish(StepEnd {
+            exited,
+            had_network: false,
+        });
+        let doc = serde_json::json!({
+            "schema": READ_RECORD_SCHEMA,
+            "fork": self.fork_id,
+            "base": self.base,
+            "base_layer_digest": self.base_layer_digest,
+            "wall_millis": wall_millis,
+            "reads": reads,
+        });
+        let tmp = self.file.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&doc)?)
+            .with_context(|| format!("exec: --read-record: cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.file)
+            .with_context(|| format!("exec: --read-record: cannot write {}", self.file.display()))
+    }
+}
+
 fn run_spec(merged_path: &Path, command: &[String], opts: &ExecOptions) -> RunSpec {
     let mut binds = Vec::new();
     let mut cwd = PathBuf::from("/");

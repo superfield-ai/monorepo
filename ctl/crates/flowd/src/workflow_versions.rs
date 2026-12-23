@@ -436,6 +436,9 @@ impl AttemptEngine {
         let text = std::str::from_utf8(file)
             .map_err(|_| ProtocolError::InvalidRequest("the flow file is not UTF-8".into()))?;
         let steps = steps_of(text, &registration.flow)?.steps;
+        // A declaration CI memory cannot read is refused here, where its author still looks at the file.
+        forge_flow::gate::declared_inputs_from_flow_text(text, &registration.flow.path)
+            .map_err(|why| ProtocolError::InvalidRequest(format!("flow file refused: {why}")))?;
         let (held, created) = self.versions.insert(StoredVersion {
             format: FORMAT,
             project_id: registration.project_id.clone(),
@@ -480,6 +483,17 @@ impl AttemptEngine {
             flow,
             step_secrets,
         })
+    }
+
+    /// The `inputs:` each step of one registered version declares, by step id
+    /// (`forge_flow::gate::declared_inputs_from_flow_text`). A version that is gone or unreadable declares none.
+    pub(crate) fn declared_inputs(
+        &self,
+        project_id: &str,
+        version: &str,
+    ) -> Option<BTreeMap<String, Vec<String>>> {
+        let held = self.versions.load(project_id, version).ok()??;
+        forge_flow::gate::declared_inputs_from_flow_text(&held.text, &held.flow.path).ok()
     }
 
     /// Refuse, before anything is reserved, a run by version that no manifest digest could name ahead of time.

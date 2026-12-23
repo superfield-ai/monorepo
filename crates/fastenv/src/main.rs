@@ -109,6 +109,10 @@ enum Commands {
         /// Declared mount SRC:DST[:ro|rw], repeatable (caches)
         #[arg(long = "bind")]
         binds: Vec<String>,
+        /// Write the record of the files the job reads under --workspace to this file, as JSON
+        /// (fastenv.exec-read-record.v1). Needs --workspace. The record names every gap it has.
+        #[arg(long)]
+        read_record: Option<PathBuf>,
     },
     /// Serve the version 1 lifecycle server on --wire-socket. With the redesign-pending feature, the
     /// version 0 seam (fork, exec, diff, and du) is served on --socket only when that flag is given.
@@ -628,6 +632,7 @@ fn main() -> Result<()> {
             network,
             workspace,
             binds,
+            read_record,
         } => {
             let cpu_spec = cpu.as_deref().map(exec::parse_cpu_spec).transpose()?;
             let binds = binds
@@ -650,6 +655,12 @@ fn main() -> Result<()> {
                 trace: JobTrace::from_env(),
             };
             let tel = Telemetry::from_env();
+            // The record starts before the job and ends after its exit was observed (exec.rs, "The step read
+            // record of one `exec`"). A record that cannot start refuses the run.
+            let recording = read_record
+                .as_deref()
+                .map(|file| exec::begin_read_record(file, &fork_id, &command, &cli.root, &opts))
+                .transpose()?;
             let result = match opts.trace {
                 // The traced path reports why fastenv stopped a run as well.
                 Some(_) => {
@@ -663,6 +674,9 @@ fn main() -> Result<()> {
                 None => guest.run_exec(&fork_id, &command, &cli.root, &opts),
             };
             tel.flush(std::time::Duration::from_secs(2));
+            if let Some(recording) = recording {
+                recording.finish(result.is_ok())?;
+            }
             match result {
                 Ok(exit_code) => std::process::exit(exit_code),
                 Err(e) => match e.downcast_ref::<grant::Refusal>() {

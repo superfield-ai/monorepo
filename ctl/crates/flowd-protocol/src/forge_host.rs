@@ -198,6 +198,99 @@ pub struct ReusePredictions {
     pub more: bool,
     /// Records flowd could not read. They may belong to this project or to another.
     pub unreadable: u32,
+    /// Where the project stands against the rule that turns a reuse on. Absent from a flowd that states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalState>,
+}
+
+// Plan: flowd-reuse-receipt and platform-forge-ci-memory (forge plan §4.6); checklist "Next, in order" item 2.
+// Intent: a reader sees, for every step of every run, what flowd predicted from the step's declared inputs, what the
+//         step was seen to read, and what running it said.
+// Approach: a second, weaker prediction beside `would_reuse`. It is made only for a step whose flow file declares
+//           `inputs:`, from the newest earlier run of the same workflow version whose declared inputs are the same
+//           files. The step read record of that run must show no open outside the declaration. Nothing reads it but
+//           a log: `forge_flowd::reuse_enforce` signs from `would_reuse` alone, and no approval record names it.
+// Status: prototype. Ran on the forge demo on 23 December 2026, no test.
+/// What flowd predicted for one step from its declared inputs, and what the step then did. A log, never evidence.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputPrediction {
+    /// The step's `inputs:` in its flow file. Empty when it declares none, and then nothing is predicted.
+    pub declared: Vec<String>,
+    /// The digest of the declared paths in this run's commit: each file's path, mode and blob.
+    pub digest: Option<String>,
+    /// `reuse` or `run`. The step runs either way.
+    pub prediction: String,
+    /// Why `run`. Empty with `reuse`.
+    pub because: Vec<String>,
+    /// The earlier run whose result would have stood, with `reuse`. With `run`, the run this one was compared with.
+    pub source: Option<InputSource>,
+    /// Declared paths that differ from `source`, when the declared inputs changed. At most 20.
+    pub changed: Vec<String>,
+    /// What the step was seen to read. `None` until the step ended, and when the runtime records nothing.
+    pub reads: Option<SeenReads>,
+    /// How long the step ran, when the runtime says.
+    pub millis: Option<u64>,
+    /// `hit` (a reuse was predicted and the step passed), `miss` (predicted and failed), `ran` (no reuse was
+    /// predicted). `None` until the step ended.
+    pub outcome: Option<String>,
+    /// What flowd can say about a miss.
+    pub miss_cause: Vec<String>,
+}
+
+/// The run an input prediction names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSource {
+    pub execution_id: OperationId,
+    pub source_oid: String,
+    pub decided_at: u64,
+}
+
+/// What a step read under its checkout, from the runtime's step read record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenReads {
+    /// Files the step opened. At most 200 are kept. A listed folder ends in a slash.
+    pub paths: Vec<String>,
+    pub path_count: u64,
+    /// What the record did not observe, in the runtime's own words.
+    pub gaps: Vec<String>,
+    /// Opened paths that the step's declaration does not cover. At most 20.
+    pub outside_declared: Vec<String>,
+    /// Opened paths that the commit does not hold, such as a file an earlier step wrote. At most 20.
+    pub not_in_commit: Vec<String>,
+    /// The runtime's digest of everything else the step could see: the image layer, the command, the limits.
+    pub outside: Option<String>,
+    /// Whether a later run may be predicted from this record. False names why in `unusable_because`.
+    pub usable: bool,
+    pub unusable_because: Vec<String>,
+}
+
+/// The state of the rule that lets a reuse count (`docs/engineering-strategy.md`, "Enforce stays off").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalState {
+    /// Whether flowd lets an earlier result stand for this project today.
+    pub enforced: bool,
+    /// The predictions the rule counts: a whole pinned gate on an identical tree (`would_reuse`).
+    pub counted: SampleState,
+    /// The predictions by declared inputs. No rule counts them.
+    pub by_declared_inputs: SampleState,
+    /// What the rule still asks for, in words.
+    pub missing: Vec<String>,
+}
+
+/// The comparisons of one kind of prediction with what running the step said.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleState {
+    pub comparisons: u64,
+    pub hits: u64,
+    pub misses: u64,
+    /// Unix seconds of the first and the last comparison.
+    pub first_at: Option<u64>,
+    pub last_at: Option<u64>,
+    /// The shortest span, over the steps, from a step's first comparison after its last miss to its last one. The
+    /// rule asks for 14 days of it.
+    pub clean_secs: u64,
+    /// The milliseconds the steps with a hit ran. A reuse would have saved them.
+    pub hit_millis: u64,
 }
 
 /// The predictions for one run of the pinned gate.
@@ -209,6 +302,12 @@ pub struct PredictedRun {
     pub fingerprint: Option<String>,
     pub decided_at: u64,
     pub checks: Vec<PredictedCheck>,
+    /// The registered workflow version the run used. Empty for the pinned gate.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workflow_version: String,
+    /// Inputs of the run that are named and not pinned, such as an image named by a tag.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_pinned: Vec<String>,
 }
 
 /// One check: what was predicted, and what running it said.
@@ -224,6 +323,9 @@ pub struct PredictedCheck {
     pub passed: Option<bool>,
     /// A reuse was predicted and the check failed.
     pub miss: bool,
+    /// The prediction from the step's declared inputs, for a run of a registered workflow version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<InputPrediction>,
 }
 
 /// One request to reuse an earlier result, as the authority admitted it.

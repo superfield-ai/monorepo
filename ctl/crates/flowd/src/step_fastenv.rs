@@ -47,6 +47,11 @@ pub enum StepRuntimeConfig {
         /// The longest one step may run, in seconds. The runner stops the step after it.
         #[serde(default = "default_step_seconds")]
         step_seconds: u64,
+        /// Ask `fastenv exec` for the record of the files each step reads in its checkout (`--read-record`), for
+        /// flowd's shadow predictions ([`crate::check_reuse_inputs`]). Off by default. The program must know the
+        /// flag: one that does not fails every step.
+        #[serde(default)]
+        read_records: bool,
     },
 }
 
@@ -120,6 +125,7 @@ pub struct FastenvStepRunner {
     fastenv: FastenvProgram,
     run_root: PathBuf,
     step_seconds: u64,
+    read_records: bool,
     counter: AtomicU64,
 }
 
@@ -129,8 +135,15 @@ impl FastenvStepRunner {
             fastenv: FastenvProgram { program, root },
             run_root,
             step_seconds,
+            read_records: false,
             counter: AtomicU64::new(0),
         }
+    }
+
+    /// Ask for a step read record of every step (`step_runtime.read_records`).
+    pub fn with_read_records(mut self, on: bool) -> Self {
+        self.read_records = on;
+        self
     }
 
     /// `fastenv probe`: the host grant and the layers a job gets. An error names what the program said.
@@ -210,7 +223,20 @@ impl AttemptStepRuntime for FastenvStepRunner {
             std::process::id(),
             self.counter.fetch_add(1, Ordering::SeqCst)
         );
-        let step = plan_step(&self.fastenv, sandbox, workspace, env, &fork_name, command)?;
+        let mut step = plan_step(&self.fastenv, sandbox, workspace, env, &fork_name, command)?;
+        // The record of what this step reads, for the shadow log. One file per attempt: its steps run one by one,
+        // and the engine takes the file when the step ends. An old one is never taken for this step's.
+        let observed = crate::check_reuse_inputs::observed_path(&self.run_root, &id);
+        let _ = std::fs::remove_file(&observed);
+        if self.read_records {
+            if let Some(dir) = observed.parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+            }
+            // After the verb, before the fork's name: `exec --read-record FILE ...`.
+            step.exec.insert(1, "--read-record".to_string());
+            step.exec.insert(2, observed.display().to_string());
+        }
         let dir = steps_dir(&self.run_root);
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         let record = dir.join(format!("{id}.json"));

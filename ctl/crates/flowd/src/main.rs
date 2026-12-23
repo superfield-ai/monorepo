@@ -374,6 +374,7 @@ fn main() -> ExitCode {
             program,
             root,
             step_seconds,
+            read_records,
         } => {
             if install_profile != forge_flowd_protocol::InstallProfile::Developer {
                 eprintln!(
@@ -388,7 +389,8 @@ fn main() -> ExitCode {
                 root.clone(),
                 config.run_root.clone(),
                 *step_seconds,
-            );
+            )
+            .with_read_records(*read_records);
             match runner.probe() {
                 Ok(said) => eprintln!(
                     "flowd: PROTOTYPE ONLY: attempt steps run through `{} exec` (data root {}), not Docker: {said}",

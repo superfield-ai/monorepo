@@ -12,6 +12,8 @@
 //!     builder_image: ...
 //!     policy_version: ...
 //!     execution_profile: ...
+//!   check_reuse:                                # optional: shadow predictions for every hosted project
+//!     max_age_hours: 720
 //! ```
 //!
 //! An admission file is `<admissions_dir>/<project uuid>.json`, and holds exactly
@@ -22,8 +24,10 @@
 //! A project admitted this way has no `workflow_registration` and no `attempt_readers` entry. Instead, a session
 //! may register its workflows and read its attempts when it is a live child of one of `parent_sessions` and the
 //! child is bound to that one project. A child bound to project A is refused for project B, and the unbound parent is
-//! refused for every project. `workflow_secrets` and `check_reuse` have no entry for such a project: its workflows
-//! get no secret, and no reuse is predicted for it.
+//! refused for every project. `workflow_secrets` has no entry for such a project: its workflows get no secret.
+//! `check_reuse` has no entry for it either. With `hosted_projects.check_reuse`, flowd predicts in shadow for each step
+//! of each run of such a project, from the inputs the step declares ([`crate::check_reuse_inputs`]). That section has
+//! no `mode` and no `owner_approval`: it is shadow only, every step runs, and nothing can turn a reuse on through it.
 
 // Plan: forge prototype plan, owner decision 21 (23 December 2026): a project that Platform starts by itself is
 //       connected to the deployment's flowd with no operator step, and flowd keeps the projects apart.
@@ -56,6 +60,17 @@ pub struct HostedProjectsRule {
     /// The enrolled sessions whose project-bound children act for a hosted project.
     pub parent_sessions: Vec<String>,
     pub template: HostedProjectTemplate,
+    /// Shadow predictions for every hosted project. Absent, none is made.
+    #[serde(default)]
+    pub check_reuse: Option<HostedReuse>,
+}
+
+/// `hosted_projects.check_reuse`. It has no mode: a hosted project's predictions are a log, and every step runs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedReuse {
+    /// How old the run may be whose result a prediction names. From 1 to 720.
+    pub max_age_hours: u64,
 }
 
 /// A `projects:` entry without `project_id` and `repository`. It is parsed as a `projects:` entry is, with
@@ -131,6 +146,11 @@ pub fn validate(rule: &HostedProjectsRule) -> Result<(), String> {
     ] {
         if !dir.is_absolute() {
             return refuse(format!("`{key}` must be an absolute path"));
+        }
+    }
+    if let Some(reuse) = &rule.check_reuse {
+        if !(1..=crate::check_reuse::MAX_AGE_HOURS).contains(&reuse.max_age_hours) {
+            return refuse("`check_reuse.max_age_hours` must be from 1 to 720".into());
         }
     }
     let sessions = &rule.parent_sessions;
@@ -289,6 +309,21 @@ fn check_repository_name(repository: &str) -> Result<(), String> {
 }
 
 impl AttemptEngine {
+    /// The shadow entry `hosted_projects.check_reuse` stands for, when `project_id` is a hosted project.
+    pub(crate) fn hosted_reuse_grant(&self, project_id: &str) -> Option<crate::check_reuse::ReuseGrant> {
+        let reuse = self.hosted.as_ref()?.rule.check_reuse.as_ref()?;
+        self.is_hosted_project(project_id).then(|| crate::check_reuse::ReuseGrant {
+            project_id: project_id.to_string(),
+            mode: crate::check_reuse::ReuseMode::Shadow,
+            steps: Vec::new(),
+            max_age_hours: reuse.max_age_hours,
+            cleared_misses: Vec::new(),
+            flake_audits: None,
+            owner_approval: None,
+            registered_workflows: true,
+        })
+    }
+
     /// Whether `project_id` is a project of the hosted rule, and not one of `projects:`. A project of `projects:`
     /// always keeps the operator's own grants.
     pub(crate) fn is_hosted_project(&self, project_id: &str) -> bool {

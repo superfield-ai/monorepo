@@ -63,6 +63,52 @@ pub fn gate_steps_from_flow_text(text: &str, path: &str) -> Result<Vec<GateStep>
     Ok(steps)
 }
 
+/// The most inputs one step may declare.
+pub const MAX_DECLARED_INPUTS: usize = 64;
+
+/// The `inputs:` each step of a flow file declares, by step id. A step that declares none is not in the answer.
+///
+/// An input is a path of the checkout, relative to its root. A folder ends in a slash and stands for everything
+/// under it, and `./` is the whole checkout. Refused, naming `path` and the step: an absolute path, a `..` or empty
+/// part, a backslash, a wildcard, and more than [`MAX_DECLARED_INPUTS`] entries. The declaration is a statement by
+/// the file's author that the step's result depends on those paths, on its command and on its image only. Nothing
+/// here checks it: flowd's shadow log does (`ctl/docs/technical/daemon.md`, `check_reuse`).
+pub fn declared_inputs_from_flow_text(
+    text: &str,
+    path: &str,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let flow: crate::parse::FlowYaml =
+        serde_saphyr::from_str(text).map_err(|e| format!("{path}: YAML parse error: {e}"))?;
+    let mut out = std::collections::BTreeMap::new();
+    for step in flow.steps {
+        let mut inputs = step.inputs.into_values();
+        if inputs.is_empty() {
+            continue;
+        }
+        let refuse = |why: String| Err(format!("{path}: step '{}': inputs: {why}", step.id));
+        if inputs.len() > MAX_DECLARED_INPUTS {
+            return refuse(format!("more than {MAX_DECLARED_INPUTS} entries"));
+        }
+        for input in &inputs {
+            let body = input.strip_suffix('/').unwrap_or(input);
+            let plain = |part: &str| !part.is_empty() && part != ".." && (part != "." || input == "./");
+            if input.starts_with('/')
+                || input.contains(['\\', '*', '?', '[', '\n', '\0'])
+                || !body.split('/').all(plain)
+            {
+                return refuse(format!(
+                    "`{input}` is not a path of the checkout: write `src/` for a folder, `Cargo.toml` for a file \
+                     and `./` for everything, with no wildcard"
+                ));
+            }
+        }
+        inputs.sort();
+        inputs.dedup();
+        out.insert(step.id, inputs);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

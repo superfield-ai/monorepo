@@ -27,6 +27,11 @@
 //! begins runs every step in that mode too, and is still compared.
 //!
 //! `flake_audits` may name a file that says which steps have an open flake audit. Without it flowd cannot tell.
+//!
+//! `registered_workflows: true` also predicts for runs of a registered workflow version, step by step, from the
+//! `inputs:` each step declares in its flow file ([`crate::check_reuse_inputs`]). `steps` may then be empty. Such a
+//! prediction is a log only: `mode: enforce` never reads it. `hosted_projects.check_reuse` does the same for every
+//! project the hosted rule admits ([`crate::hosted_projects`]).
 
 use crate::execution::AttemptEngine;
 use crate::reuse_enforce::{flake_audit, FlakeAudit};
@@ -74,6 +79,10 @@ pub struct ReuseGrant {
     /// The owner's approval of `mode: enforce`. None exists.
     #[serde(default)]
     pub owner_approval: Option<crate::reuse_enforce::OwnerApproval>,
+    /// Also predict, in shadow, for each step of a run of a registered workflow version, from the inputs the step
+    /// declares ([`crate::check_reuse_inputs`]). Off by default. No approval covers such a prediction.
+    #[serde(default)]
+    pub registered_workflows: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -96,6 +105,15 @@ pub struct ShadowRecord {
     pub fingerprint: Option<String>,
     pub decided_at: u64,
     pub steps: Vec<ShadowStep>,
+    /// The registered workflow version of the run. Empty for the pinned gate.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workflow_version: String,
+    /// The digest of everything of the run that two commits share ([`crate::check_reuse_inputs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Inputs of the run that are named and not pinned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_pinned: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +130,9 @@ pub struct ShadowStep {
     pub passed: Option<bool>,
     /// A reuse was predicted and the step failed.
     pub miss: bool,
+    /// The prediction from the step's declared inputs, for a run of a registered workflow version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<forge_flowd_protocol::forge_host::InputPrediction>,
 }
 
 pub fn validate_grants(
@@ -134,7 +155,7 @@ pub fn validate_grants(
             crate::reuse_enforce::check_approval(grant, crate::config::unix_now())
                 .or_else(|why| refuse(&why))?;
         }
-        if grant.steps.is_empty() {
+        if grant.steps.is_empty() && !grant.registered_workflows {
             return refuse("`steps` names no step");
         }
         if !(1..=MAX_AGE_HOURS).contains(&grant.max_age_hours) {
@@ -170,10 +191,13 @@ fn build_stamp(stamp: &str) -> Option<&str> {
 }
 
 impl AttemptEngine {
-    pub(crate) fn reuse_grant(&self, project_id: &str) -> Option<&ReuseGrant> {
-        self.reuse_grants
+    /// The operator's entry for `project_id`, or the one `hosted_projects.check_reuse` stands for.
+    pub(crate) fn reuse_grant(&self, project_id: &str) -> Option<ReuseGrant> {
+        let named = self
+            .reuse_grants
             .iter()
-            .find(|g| g.project_id == project_id)
+            .find(|g| g.project_id == project_id);
+        named.cloned().or_else(|| self.hosted_reuse_grant(project_id))
     }
 
     /// The fingerprint of everything a step of `manifest` can depend on, or the inputs flowd cannot state.
@@ -304,7 +328,12 @@ impl AttemptEngine {
         let Some(grant) = self.reuse_grant(&project.project_id) else {
             return;
         };
+        let grant = &grant;
         if !record.manifest.gate_eligible {
+            // A run of a registered version is predicted step by step, from declared inputs, when the entry says so.
+            if grant.registered_workflows && !record.manifest.workflow_version.is_empty() {
+                self.shadow_begin_registered(project, grant, record);
+            }
             return;
         }
         let now = (self.clock)();
@@ -343,6 +372,7 @@ impl AttemptEngine {
                     would_reuse,
                     passed: None,
                     miss: false,
+                    inputs: None,
                 }
             })
             .collect();
@@ -355,10 +385,13 @@ impl AttemptEngine {
             fingerprint: inputs.ok(),
             decided_at: now,
             steps,
+            workflow_version: String::new(),
+            environment: None,
+            not_pinned: Vec::new(),
         });
     }
 
-    fn save_shadow(&self, shadow: &ShadowRecord) {
+    pub(crate) fn save_shadow(&self, shadow: &ShadowRecord) {
         let path = self.shadow_path(shadow.execution_id);
         let written = serde_json::to_vec_pretty(shadow)
             .map_err(|e| e.to_string())
@@ -377,11 +410,18 @@ impl AttemptEngine {
             eprintln!("flowd: warning: reuse shadow: the record of {execution_id} is unreadable");
             return;
         };
-        let Some(entry) = shadow.steps.iter_mut().find(|s| s.step_id == step) else {
+        let Some(at) = shadow.steps.iter().position(|s| s.step_id == step) else {
             return;
         };
+        // A step of a registered version: what it read, how long it ran, and whether its prediction held.
+        let mut by_inputs = shadow.steps[at].inputs.take();
+        let input_miss = by_inputs
+            .as_mut()
+            .is_some_and(|inputs| self.shadow_end_registered(&shadow, step, passed, inputs));
+        let entry = &mut shadow.steps[at];
+        entry.inputs = by_inputs;
         entry.passed = Some(passed);
-        entry.miss = !passed && entry.would_reuse.is_some();
+        entry.miss = !passed && (entry.would_reuse.is_some() || input_miss);
         if entry.miss {
             let dir = self.misses_dir(&shadow.project_id, step);
             let miss = serde_json::json!({
@@ -391,6 +431,7 @@ impl AttemptEngine {
                 "missed_at": (self.clock)(),
                 "would_reuse": entry.would_reuse,
                 "fingerprint": shadow.fingerprint,
+                "by_declared_inputs": entry.inputs,
             });
             let path = dir.join(format!("{execution_id}.json"));
             if let Err(e) = write_atomic(&path, miss.to_string().as_bytes()) {
@@ -416,6 +457,7 @@ impl AttemptEngine {
                 "no reuse is predicted for project {project_id}: flowd's policy.yaml has no `check_reuse` entry for it"
             )));
         };
+        let grant = &grant;
         let shadow = grant.mode == ReuseMode::Shadow;
         let dir = self.durable.storage_dir().join("reuse-shadow");
         let files = newest_json(&dir)
@@ -444,6 +486,7 @@ impl AttemptEngine {
                 would_reuse: step.would_reuse,
                 passed: step.passed,
                 miss: step.miss,
+                inputs: step.inputs,
             });
             runs.push(PredictedRun {
                 execution_id: record.execution_id,
@@ -451,6 +494,8 @@ impl AttemptEngine {
                 fingerprint: record.fingerprint,
                 decided_at: record.decided_at,
                 checks: checks.collect(),
+                workflow_version: record.workflow_version,
+                not_pinned: record.not_pinned,
             });
         }
         Ok(ReusePredictions {
@@ -461,6 +506,7 @@ impl AttemptEngine {
             runs,
             more,
             unreadable,
+            approval: Some(self.approval_state(grant, !shadow)),
         })
     }
 

@@ -392,7 +392,7 @@ impl AttemptEngine {
         }
         // The project's one slot keeps an attempt's fetches and this one apart.
         self.reserve_slot(&project.project_id, request.execution_id)?;
-        let answer = self.decide_reuse_in_slot(project, grant, admitted, request);
+        let answer = self.decide_reuse_in_slot(project, &grant, admitted, request);
         self.release_slot(&project.project_id, request.execution_id);
         answer
     }
