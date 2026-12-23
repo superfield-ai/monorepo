@@ -581,7 +581,7 @@ How level two chooses (`ci/affected-packages.py`, called by `ci/select-packages.
 
 ### Symbol-level merge runs
 
-`ci-merge-runs-select-by-symbol-graph`, 27 October 2026. Level three narrows level two to the tests that reach a changed item. It runs in shadow mode: it is recorded beside the package selection and never changes what runs.
+`ci-merge-runs-select-by-symbol-graph`, 27 October 2026. Level three narrows level two to the tests that reach a changed item. It runs in shadow mode: it is recorded beside the package selection and never changes what runs. [docs/technical/test-runner-design.md](technical/test-runner-design.md) proposes a local test command on top of it and measures how often it falls back on past merges.
 
 - **How it chooses.** `ci/select-packages.sh` runs `sharp symbol-selection` (`crates/sharp/src/symbol_graph.rs`) after a scoped package answer. Sharp drives rust-analyzer over LSP with the client its Tier-1 merge uses (`crates/sharp/src/rust_analyzer_client.rs`). rust-analyzer starts with build scripts, proc-macro expansion, `cargo check` and cache priming off, so it compiles nothing.
   - The changed items come from `textDocument/documentSymbol` on each changed file's text at the merge base and at the head. Items are matched by their path in the file, and an item is changed only when its own text changed. A private body change in a file full of `pub` items is placed exactly.

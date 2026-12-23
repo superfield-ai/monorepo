@@ -557,6 +557,11 @@ if step "document conformance" check; then
   check bash tests/control-flow-design-selftest.sh
   check bash scripts/check-runtime-contract.sh
   check bash tests/runtime-contract-selftest.sh
+  # The test runner design and the replay table it quotes: the table is recomputed from its rows and from git, and the
+  # replay script runs on a fixture repository with a stub sharp and a stub cargo (symbol-aware-test-runner-design).
+  check python3 scripts/check-test-runner-design.py
+  check bash tests/test-runner-design-selftest.sh
+  check bash tests/replay-symbol-selection-selftest.sh
   # Every repository path Sharp's docs cite exists or is labelled not built, and
   # no doc presents the deleted TypeScript/Bun stack as current.
   check python3 scripts/check-sharp-doc-paths.py --selftest
