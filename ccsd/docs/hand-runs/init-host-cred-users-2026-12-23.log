@@ -1,0 +1,121 @@
+Hand run, 23 December 2026: feature ccsd-roles-run-under-three-real-accounts. It proves what
+melt-init-host-starts-ccsd-roles-as-their-own-users built: `melt init-host` starts core and the seal service each as an
+account of its own. Advisory, never run in CI (ci/not-run-in-ci.tsv).
+Commit: 4a39ed23515187c02795e4f5f6678e8a2c84edb1, 0 changed files, at the build and at the run.
+Host: a throwaway container (monorepo-ci image, --network none, no --privileged, no --device, a tmpfs at /w). Its
+root made three accounts with useradd: hcaller 52001 (runs melt init-host), hcore 52002 (core) and hseal 52003 (the
+seal service), then ran the tests as hcaller with setpriv, holding CAP_SETUID, CAP_SETGID and CAP_KILL as ambient
+capabilities and nothing else. melt and the tests were built in the same image and mounted read-only.
+Command: bash melt/crates/melt-cli/tests/init_host_cred_users_hand_run.sh build, then ... run LOG
+Test file: melt/crates/melt-cli/tests/init_host_cred_users_hand_run.rs
+What it shows: core runs with all four UIDs 52002 and the seal service with all four UIDs 52003, both with group 52002,
+no supplementary group, no capability and no_new_privs. Core applies hcaller's policy and refuses hseal by its kernel
+UID, with its socket open to every account. `melt init-host --cred-stop` without CAP_KILL exits 2, names both roles
+and CAP_KILL, and the keeper and both roles keep their pids. With CAP_KILL it stops both.
+Not covered: the audit roles, the hardened profile and a host restart.
+An earlier run the same day ended at its 170 s limit, because docker had not made the container yet. The run below
+waited about 5 minutes for it. The two defeat runs and the hung-container check are at the end.
+----
+Hand run of melt/crates/melt-cli/tests/init_host_cred_users_hand_run.rs, 2026-12-23T20:37:20Z
+worktree /drive2/home/lucas/tmp/superfield-worktrees/monorepo/ccsd-three-accounts at 4a39ed23515187c02795e4f5f6678e8a2c84edb1 (0 changed files)
+built from 4a39ed23515187c02795e4f5f6678e8a2c84edb1 (0 changed files)
+feature melt-init-host-starts-ccsd-roles-as-their-own-users, proven by ccsd-roles-run-under-three-real-accounts
+host kernel 6.8.0-147-generic; image monorepo-ci sha256:99712b60bf83404018634b4a25bb6b37b4ce64d5f29859b8331b038911bc13db
+accounts CALLER 52001, CORE 52002, SEAL 52003; not --privileged, no --device, no sudo; limit 1000 s
+command docker run --rm --name s5-3acct-run2 --init --pull never --network none --user 0 --entrypoint /bin/bash --tmpfs /w:rw,exec,mode=755,size=1g -v /drive2/home/lucas/tmp/monorepo-ci-user/ccsd-three-accounts/target:/target:ro -v /drive2/home/lucas/tmp/superfield-worktrees/monorepo/ccsd-three-accounts:/drive2/home/lucas/tmp/superfield-worktrees/monorepo/ccsd-three-accounts:ro -w / monorepo-ci /drive2/home/lucas/tmp/superfield-worktrees/monorepo/ccsd-three-accounts/melt/crates/melt-cli/tests/init_host_cred_users_hand_run.sh inside
+uid=52001(hcaller) gid=52001(hcaller) groups=52001(hcaller)
+uid=52002(hcore) gid=52002(hcore) groups=52002(hcore)
+uid=52003(hseal) gid=52003(hseal) groups=52003(hseal)
+socket: /w/site/run/core.sock
+store: /w/site/var/store
+state: /w/site/caller/state
+users:
+  core: 52002
+  service: 52003
+  allow: [52001]
+  admin: [52001]
+seal: { socket: /w/site/seal/s.sock, uid: 52003, dir: /w/site/key }
+start:
+  - role: seal-service
+    user: "52003:52002"
+    args: ["--socket-gid", "52002"]
+  - role: core
+total 4
+drwxr-xr-x 7     0     0 160 Dec 23 20:42 .
+drwxr-xr-x 3     0     0  60 Dec 23 20:42 ..
+drwx------ 2 52001 52001  40 Dec 23 20:42 caller
+-rw-r--r-- 1     0     0 328 Dec 23 20:42 f.yaml
+drwx------ 2 52003 52003  40 Dec 23 20:42 key
+drwx--x--x 2 52002 52002  40 Dec 23 20:42 run
+drwx--x--- 2 52003 52002  40 Dec 23 20:42 seal
+drwx------ 2 52002 52002  40 Dec 23 20:42 var
+
+running 2 tests
+test init_host_cred_users_hand_run_a_stop_without_cap_kill_ends_nothing ... error: nothing is stopped: seal-service (pid 55) runs as UID 52003, and stopping it needs CAP_KILL on the calling account (UID 52001)
+core (pid 56) runs as UID 52002, and stopping it needs CAP_KILL on the calling account (UID 52001)
+
+ok
+test init_host_cred_users_hand_run_each_role_has_its_own_account_and_core_refuses_another ... seal-service running (pid 81, UID 52003)
+core running (pid 82, UID 52002)
+
+ccsd-ctl: rotation exhausted: refused: Unauthorized; nothing changed
+
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+---- keeper.log
+---- seal-service.log
+ccsd-seal-service: public key ea4bb68120a349aa1a21758710d7b7060de38be610b90f55a961b796c8fb48f3
+ccsd-seal-service: listening on /w/site/seal/s.sock
+ccsd-seal-service: public key ea4bb68120a349aa1a21758710d7b7060de38be610b90f55a961b796c8fb48f3
+ccsd-seal-service: listening on /w/site/seal/s.sock
+---- core.log
+ccsd: remote identity: disabled, no gateway and no trust policy configured
+ccsd: seal: operator-seal-local
+ccsd: created store /w/site/var/store with store id 5646d2283e61aab7bf7f838bf3b992bd
+ccsd: listening on /w/site/run/core.sock with a runtime
+ccsd: store closed cleanly
+ccsd: remote identity: disabled, no gateway and no trust policy configured
+ccsd: seal: operator-seal-local
+ccsd: opened store /w/site/var/store with store id 5646d2283e61aab7bf7f838bf3b992bd
+ccsd: listening on /w/site/run/core.sock with a runtime
+ccsd: refused connection: peer uid=52003 gid=52003 pid=103 (pid advisory) is not an allowed UID
+ccsd: store closed cleanly
+test exit 0
+run exit 0; log /drive2/home/lucas/tmp/superfield-auto-s5/three-accounts/run2.log
+---- defeat run 1: the melt_runtime::as_account call is out of launch in cred_stage.rs. Lines of its log:
+built from 537efe8787a30e22da9236a275988cd43f12e232 (4 changed files)
+test init_host_cred_users_hand_run_a_stop_without_cap_kill_ends_nothing ...
+thread 'init_host_cred_users_hand_run_a_stop_without_cap_kill_ends_nothing' (52) panicked at melt/crates/melt-cli/tests/init_host_cred_users_hand_run.rs:98:9:
+assertion `left == right` failed: --cred-only: error: seal-service refused to start: ccsd-seal-service: cannot open "/w/site/key": Unavailable. Its log is /w/site/caller/state/seal-service.log
+  left: Some(1)
+ right: Some(0)
+test init_host_cred_users_hand_run_each_role_has_its_own_account_and_core_refuses_another ...
+thread 'init_host_cred_users_hand_run_each_role_has_its_own_account_and_core_refuses_another' (57) panicked at melt/crates/melt-cli/tests/init_host_cred_users_hand_run.rs:98:9:
+assertion `left == right` failed: --cred-only: error: seal-service refused to start: ccsd-seal-service: cannot open "/w/site/key": Unavailable. Its log is /w/site/caller/state/seal-service.log
+  left: Some(1)
+ right: Some(0)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+test exit 101
+run exit 101; log /drive2/home/lucas/tmp/superfield-auto-s5/three-accounts/defeat1.log
+---- defeat run 2: the `if !refused.is_empty()` return is out of stop in cred_stage.rs. Lines of its log:
+built from 537efe8787a30e22da9236a275988cd43f12e232 (4 changed files)
+test init_host_cred_users_hand_run_a_stop_without_cap_kill_ends_nothing ... core is still alive (pid 56)
+seal-service is still alive (pid 55)
+thread 'init_host_cred_users_hand_run_a_stop_without_cap_kill_ends_nothing' (52) panicked at melt/crates/melt-cli/tests/init_host_cred_users_hand_run.rs:194:5:
+assertion `left == right` failed: core is still alive (pid 56)
+seal-service is still alive (pid 55)
+  left: Some(1)
+ right: Some(2)
+test init_host_cred_users_hand_run_each_role_has_its_own_account_and_core_refuses_another ... seal-service running (pid 79, UID 52003)
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 45.69s
+test exit 101
+run exit 101; log /drive2/home/lucas/tmp/superfield-auto-s5/three-accounts/defeat2.log
+---- hung container: a stand-in docker first on PATH that sleeps on run, CRED_USERS_LIMIT_SECS=40, driver at 537efe878
+container start: `docker run --name s5-3acct-standin` did not end in 5 s
+run exit 124; log /drive2/home/lucas/tmp/superfield-auto-s5/three-accounts/standin/run.log
+exit 124 after 5 s of a 40 s limit
+the stand-in recorded:
+run --rm --name s5-3acct-standin
+rm -f s5-3acct-standin

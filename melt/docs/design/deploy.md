@@ -778,7 +778,7 @@ Limits:
 - The calling account that holds `CAP_SETUID` can become any account, core's among them. So this separates core from the workloads and the brokers, and not from the account that runs `melt init-host`.
 - Melt finds a running role by its command line in `/proc`. A `/proc` that hides other users' processes (`hidepid`) hides such a role from Melt.
 
-Evidence, advisory. CI has one account. `tests/init_host_cred.rs` starts roles with the user set to the test's own UID, and proves each refusal with true facts or injected ones. That the kernel gives each role its own account is not shown: the hand run for it, `tests/init_host_cred_users_hand_run.sh`, is written and has not run (`ci/not-run-in-ci.tsv`).
+Evidence, advisory. CI has one account. `tests/init_host_cred.rs` starts roles with the user set to the test's own UID, and proves each refusal with true facts or injected ones. The kernel gives each role its own account, core refuses the seal service's, and a stop without `CAP_KILL` ends nothing: a hand run with three real accounts in a disposable container shows it (`tests/init_host_cred_users_hand_run.sh`, 23 December 2026, log `ccsd/docs/hand-runs/init-host-cred-users-2026-12-23.log`). Not covered: the audit roles, the hardened profile and a host restart.
 
 ### Separate accounts on the fastenv provider
 
