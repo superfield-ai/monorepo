@@ -193,6 +193,8 @@ pub struct StoreStats {
     pub bytes: u64,
     pub hits: u64,
     pub misses: u64,
+    /// The hits that came from a store mounted read-only. 0 in the report of a store that reads none.
+    pub read_only_hits: u64,
     /// What each ticket's warm-ups added, whether or not the entries are still there. `None` when that is not known:
     /// nothing read the build records, or none of them names a ticket.
     pub bytes_added_by_ticket: Option<BTreeMap<String, u64>>,
@@ -251,6 +253,7 @@ impl StoreStats {
             bytes: value("rustc_cache_store_bytes")?,
             hits: value("rustc_cache_hits")?,
             misses: value("rustc_cache_misses")?,
+            read_only_hits: Self::read_only_hits(report),
             bytes_added_by_ticket: None,
             budget_bytes: None,
             jobs: Vec::new(),

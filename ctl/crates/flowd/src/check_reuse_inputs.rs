@@ -190,6 +190,14 @@ impl AttemptEngine {
              the checkout's `.git`, and not a read of the clone by its host path"
                 .to_string(),
         );
+        if self.build_store.is_some() {
+            not_pinned.push(
+                "the owner's store of compiled crates may be mounted read-only into every step \
+                 (`step_runtime.build_store`): a step reads it through the compiler's wrapper, and the step read \
+                 record does not show that. Only a build of trunk fills it"
+                    .to_string(),
+            );
+        }
         let stamp = &self.build_stamp;
         if !(stamp.len() >= 7 && stamp.bytes().all(|b| b.is_ascii_hexdigit())) {
             not_pinned.push(format!("flowd's own build `{stamp}` names no exact commit"));
@@ -434,8 +442,10 @@ impl AttemptEngine {
                     .cloned()
                     .collect();
                 let mut why = Vec::new();
-                // With a known environment the run has no cache mount, no secret and no network, so the one mount
-                // that is not empty is flowd's own read-only clone.
+                // With a known environment the run has no cache mount, no secret and no network. The mounts that
+                // are not empty are flowd's own: its read-only clone, and with `step_runtime.build_store` the
+                // owner's store of compiled crates, read-only, and the attempt's own store. Both are named under
+                // `not_pinned`.
                 let known = |g: &&String| {
                     *g == AMBIENT_GAP || (*g == CLONE_MOUNT_GAP && shadow.environment.is_some())
                 };

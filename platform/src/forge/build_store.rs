@@ -154,6 +154,9 @@ struct BuildRecord {
     /// What the job's own store counted. The job reports it, so it is for display.
     hits: u64,
     misses: u64,
+    /// The hits that came from the tenant's store. The rest came from the build's own store.
+    #[serde(default)]
+    borrowed: u64,
     /// The bytes its warm-up added to the tenant's store, and when. `None` until it warmed the store.
     warmed: Option<Warmed>,
     /// The build's own store, when it is not under the root.
@@ -689,6 +692,7 @@ impl TenantStore<'_> {
             end: None,
             hits: 0,
             misses: 0,
+            borrowed: 0,
             warmed: None,
             job_store: build.job_store.clone(),
         };
@@ -748,6 +752,7 @@ impl TenantStore<'_> {
         // The tenant's store logs no use, so a job's hits and misses are in the job's own store.
         let counted = self.settings.stats_of(&job_store)?;
         (record.hits, record.misses) = (counted.hits, counted.misses);
+        record.borrowed = counted.read_only_hits;
         record.end = Some(end);
         write_json(&self.record_path(id)?, &record)?;
         if !passed {
@@ -903,9 +908,8 @@ impl TenantStore<'_> {
             let own = folder.join("store");
             // A folder the job made a link is not followed: the program would read another store.
             if job.warm.is_none() && std::fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir()) {
-                let report = self.settings.run(&["stats"], &[("FORGE_RUSTC_CACHE_DIR", &own)])?;
-                let counted = StoreStats::parse(&report)?;
-                let borrowed = StoreStats::read_only_hits(&report);
+                let counted = self.settings.stats_of(&own)?;
+                let borrowed = counted.read_only_hits;
                 self.log_job(JobUse {
                     id: job.execution_id,
                     ticket: ticket_of(&job.commit),
@@ -996,9 +1000,8 @@ impl TenantStore<'_> {
             commit: record.commit,
             kind: "trunk".to_string(),
             ticket,
-            // The build's own store was empty at its start, so every hit came from the tenant's store.
-            borrowed: record.hits,
-            own_hits: 0,
+            borrowed: record.borrowed,
+            own_hits: record.hits.saturating_sub(record.borrowed),
             compiled: record.misses,
             own_bytes: 0,
             added_bytes,

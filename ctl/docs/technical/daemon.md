@@ -525,6 +525,10 @@ control_plane:
 #   root: /path/to/fastenv-data      # the fastenv data root that holds the bases
 #   step_seconds: 900                # the runner stops a step after this long
 #   read_records: false              # true: each step leaves the record of the files it read in its checkout
+#   build_store:                     # each owner's store of compiled crates, bound into every step
+#     root: /path/to/build-store     # <root>/<owner>/store is read-only in a job
+#     wrapper: /path/to/forge-rustc-cache
+#     job_budget_bytes: 1073741824   # the size limit of an attempt's own store
 ```
 
 ## The prototype step runtime over FastEnv
@@ -552,6 +556,17 @@ section 12). It ran once on the forge demo on 23 December 2026 and has no test.
   failed lookup, a file of the image, the clock or a random number. `outside` is a digest of the base layer, the
   command, the limits and the binds. flowd's shadow predictions read it (`check_reuse`, below). Off by default.
   It ran on the forge demo on 23 December 2026 and has no test.
+- `build_store` binds a store of compiled crates into every step (`ctl/crates/flowd/src/build_store_mounts.rs`,
+  forge plan section 4.7). `<owner>` is the folder that holds the project's registered repository. A host program
+  outside every job makes and fills `<root>/<owner>/store` as a trunk-only store of `forge-rustc-cache`. flowd binds
+  it read-only at `/cache/rustc-store`, binds a store of the attempt's own read-write at `/cache/rustc-job`, binds
+  the wrapper read-only, and puts the wrapper's settings in front of the step's command. The read-only bind is the
+  protection: a job cannot write the shared store, whatever it sets. The attempt's own store is
+  `<root>/<owner>/flowd-jobs/<execution>/store`, with a `job.json` that says when its last step ended. The host
+  program counts it and removes it. One attempt of trunk's commit and the named workflow version takes the store
+  that the host program opened for a build of trunk (`<root>/<owner>/warm/<commit>.json`), once. An owner with no
+  trunk-only store gets no mount, and the step runs as before. Off by default. It ran on the forge demo on
+  23 December 2026 and has no test.
 
 ## Unavailable execution profiles
 
@@ -738,6 +753,9 @@ may then be empty. Such a prediction is by declared inputs and is shadow only:
   and `owner_approval` cannot name one. Canon lets only the operator's pinned
   gate be reused. `ReadReusePredictions` reports both samples under `approval`,
   with what the approval rule still misses.
+
+`hosted_projects.images: {<project id>: <image>}` gives one hosted project an image that is not the template's.
+The operator names each one. It ran on the forge demo on 23 December 2026 and has no test.
 
 `hosted_projects.check_reuse: {max_age_hours: N}` gives every hosted project
 that shadow entry. It has no mode. `ReadReusePredictions` also answers a session
