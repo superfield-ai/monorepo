@@ -3177,21 +3177,28 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
             .and_then(|mut ccsd| ccsd.password_hash_release(FIRST_ADMIN))
             .map(|(phc, _)| phc.to_string())
             .map_err(|e| e.to_string());
-    let rotated = melt_pg::Connection::connect(&melt_pg::ConnectOptions {
-        host: root.join("volumes/data/pg-app").display().to_string(),
-        port: 6571,
-        user: "app_rw".into(),
-        password: melt_core::Redacted::new(String::new()),
-        database: "superfield_app".into(),
-        timeout: Some(Duration::from_secs(60)),
-        statement_timeout: None,
-    })
-    .and_then(|mut c| c.query("select current_user::text", &[]))
-    .map(|rows| rows.rows.first().and_then(|r| r.first().cloned().flatten()))
-    .map_err(|e| e.to_string());
+    // The user the database answers to a new login of `user` through the broker whose socket `dir` holds.
+    let login = |dir: &str, port: u16, user: &str| {
+        melt_pg::Connection::connect(&melt_pg::ConnectOptions {
+            host: root.join(dir).display().to_string(),
+            port,
+            user: user.into(),
+            password: melt_core::Redacted::new(String::new()),
+            database: "superfield_app".into(),
+            timeout: Some(Duration::from_secs(60)),
+            statement_timeout: None,
+        })
+        .and_then(|mut c| c.query("select current_user::text", &[]))
+        .map(|rows| rows.rows.first().and_then(|r| r.first().cloned().flatten()))
+        .map_err(|e| e.to_string())
+    };
+    let rotated = login("volumes/data/pg-app", 6571, "app_rw");
     let brokers = ccsd_processes(&root);
-    // Past a rotation broker session's 60 seconds, so its supervisor's renewals are what keep it serving.
+    // Past the 60 seconds of a broker's session, so the renewals are what keep both brokers serving.
     std::thread::sleep(Duration::from_secs(75).saturating_sub(upped.elapsed()));
+    let waited = upped.elapsed();
+    let rotated_later = login("volumes/data/pg-app", 6571, "app_rw");
+    let admin_later = login("pg-admin", 6572, "postgres");
     let ready = asked_status(&root);
     // The rotation broker of this run, found by the run's root, dies. Its session supervisor starts another.
     let killed = rotation_brokers(&root);
@@ -3242,6 +3249,10 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
         let _ = file.read_to_string(&mut held);
     }
     println!("{}", shown(&stopped.stderr));
+    println!(
+        "new logins {} s after up: app_rw is {rotated_later:?}, postgres is {admin_later:?}",
+        waited.as_secs()
+    );
     println!("status 75 s after up:\n{}", shown(&ready.stderr));
     println!("the rotation broker {killed:?} was killed. Each different status since:");
     let mut last = None;
@@ -3332,6 +3343,10 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
         .is_ok());
     // The rotation broker reaches the database as a login of the rotated pair.
     assert_eq!(rotated, Ok(Some("app_rw_blue".to_owned())));
+    // So does a new login past the session's 60 seconds, and one through the stage's own admin broker.
+    assert!(waited >= Duration::from_secs(75), "{waited:?}");
+    assert_eq!(rotated_later, Ok(Some("app_rw_blue".to_owned())));
+    assert_eq!(admin_later, Ok(Some("postgres".to_owned())));
     assert_eq!(ready.status.code(), Some(0), "{ready:?}");
     let lines: Vec<&str> = ready.stderr.lines().collect();
     assert_eq!(lines.len(), 2, "{ready:?}");
@@ -3380,16 +3395,24 @@ fn live_first_deploy_order_deploys_the_database_then_init_host_then_the_whole_sp
         "an output of the run holds the first administrator's password"
     );
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let refused = line_at(
+        &failed.stderr,
+        "dev: refused: pg_rotation app_rw: the administrator's broker at ",
+    );
     assert!(
         failed
             .stderr
-            .contains("pg_rotation app_rw: cannot log in as postgres through its broker at "),
+            .lines()
+            .nth(refused)
+            .is_some_and(|l| l.contains(" cannot reach its Postgres ")),
         "{failed:?}"
     );
     line_at(&failed.stderr, "dev: error: melt deploy exited 2");
-    assert!(!failed.stderr.contains("database.yaml"), "{failed:?}");
+    let first_spec = format!("dev: deploying {}", root.join("database.yaml").display());
+    assert!(!failed.stderr.contains(&first_spec), "{failed:?}");
     assert!(!root.exists(), "{} remains", root.display());
     assert_eq!(pgrep(&root), "", "processes name the root");
+    assert_eq!(ccsd_processes(&root), Vec::<String>::new());
     assert!(!unused.exists(), "init-host ran");
 
     // A run that fails between the two phases: init-host cannot make its directory in one that is read-only. Teardown
