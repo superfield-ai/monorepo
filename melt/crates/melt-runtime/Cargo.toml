@@ -1,7 +1,7 @@
 [package]
 name = "melt-runtime"
 description = "OCI container launcher: namespaces, cgroups, overlay. Replaces Docker."
-version = "0.5.0"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -16,8 +16,8 @@ fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
 flate2 = "1"
 getrandom = "0.4.3"
 libc = "0.2"
-melt-core = { version = "0.5.0", path = "../melt-core" }
-melt-pg = { version = "0.5.0", path = "../melt-pg" }
+melt-core = { version = "0.6.0", path = "../melt-core" }
+melt-pg = { version = "0.6.0", path = "../melt-pg" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 seccompiler = { version = "0.5", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -33,4 +33,4 @@ zeroize = "1.9.0"
 # Only the tests of this crate turn it on: no melt binary links it.
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv", features = ["docker"] }
 # Short per-test socket directories (`unix-socket-path-too-long-in-worktrees`).
-melt-test = { version = "0.5.0", path = "../melt-test" }
+melt-test = { version = "0.6.0", path = "../melt-test" }

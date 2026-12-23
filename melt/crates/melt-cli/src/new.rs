@@ -311,7 +311,7 @@ impl MeltSource {
 
 /// The version every melt crate carries: melt's own version line, a literal `version` in each melt crate manifest
 /// (`docs/design/new.md`, Pinning).
-const MELT_VERSION: &str = "0.5.0";
+const MELT_VERSION: &str = "0.6.0";
 
 impl Default for MeltSource {
     fn default() -> Self {
