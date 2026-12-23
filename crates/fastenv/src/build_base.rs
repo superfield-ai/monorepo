@@ -214,16 +214,18 @@ fn build_gzip_tar(dir: &Path) -> Result<Vec<u8>> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (rel_path, abs_path) in entries {
-        let metadata = fs::metadata(&abs_path)
+        // `symlink_metadata`, never `metadata`: a root filesystem holds symlinks that name nothing outside a job,
+        // such as `/etc/mtab -> ../proc/mounts`, and BusyBox is one program behind hundreds of symlinks. A link is
+        // archived as a link. Found on the forge demo, 23 December 2026: `build-base` refused an Alpine root.
+        // Ran once there, no test.
+        let metadata = fs::symlink_metadata(&abs_path)
             .with_context(|| format!("stat failed for {}", abs_path.display()))?;
         if metadata.is_dir() {
             tar.append_dir(&rel_path, &abs_path)
                 .with_context(|| format!("tar append_dir failed for {}", rel_path.display()))?;
         } else {
-            let mut file = fs::File::open(&abs_path)
-                .with_context(|| format!("cannot open {}", abs_path.display()))?;
-            tar.append_file(&rel_path, &mut file)
-                .with_context(|| format!("tar append_file failed for {}", rel_path.display()))?;
+            tar.append_path_with_name(&abs_path, &rel_path)
+                .with_context(|| format!("tar append failed for {}", rel_path.display()))?;
         }
     }
 
