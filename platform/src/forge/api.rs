@@ -330,6 +330,14 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "The open questions of tickets outside the line. Pages with after.",
     ),
     read(
+        "queue.landings",
+        "queue",
+        "/v1/projects/:id/queue/landings",
+        "queue::MergeEngine::land",
+        None,
+        "The landings Platform finished, newest first, each with the receipt's install profile. unprotected marks a prototype landing.",
+    ),
+    read(
         "queue.question",
         "queue",
         "/v1/projects/:id/queue/questions/:ticket",

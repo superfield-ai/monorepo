@@ -38,7 +38,7 @@ use superfield_platform::forge::config::ForgeConfig;
 use superfield_platform::forge::members::{
     require_project_reader, BrowserRole, Command, Member, PairedBrowser, ReaderGrant,
 };
-use superfield_platform::forge::pages::{self, Nav, PageRows};
+use superfield_platform::forge::pages::{self, LandedRow, Nav, PageRows};
 use superfield_platform::forge::queue::{
     Candidate, Landed, MergeEngine, MergeQueue, Question, QueueEntry, QueuePolicy, SharpEngine,
 };
@@ -914,6 +914,19 @@ impl Forge {
                     }
                 }
             }
+            "queue.landings" => {
+                let rows: Vec<Value> = self
+                    .landings(project)?
+                    .iter()
+                    .map(|l| {
+                        json!({
+                            "ticket": l.ticket, "trunk": short(&l.trunk_oid), "run": l.run,
+                            "receipt_install_profile": l.install_profile, "unprotected": l.unprotected,
+                        })
+                    })
+                    .collect();
+                json!({ "landings": rows })
+            }
             "queue.questions" => {
                 let list = self.questions(project, after).map_err(refusal)?;
                 let rows: Vec<Value> = list.rows.iter().map(question_json).collect();
@@ -1324,6 +1337,9 @@ impl Forge {
             &row.stored(run),
             &receipt_keys()?,
             crate::ci_runs::now_secs(),
+            // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14).
+            self.config
+                .prototype_accepts_unprotected_receipt(&project.project.to_string()),
         )
         .map_err(refusal)
     }
@@ -1451,7 +1467,9 @@ impl Forge {
         let admitted = plan
             .admit(by, project, ticket, &oid, &green)
             .map_err(refusal)?;
-        self.move_remote(&repo, &candidate.trunk_oid, &oid, admitted, &green)
+        let done = self.move_remote(&repo, &candidate.trunk_oid, &oid, admitted, &green)?;
+        self.record_landed(by, project, ticket, &oid, &green)?;
+        Ok(done)
     }
 
     // Plan: platform-forge-serial-queue (forge plan §4.9 step 8; PRD P5)
@@ -1487,13 +1505,22 @@ impl Forge {
             .require_landable(&repo, &trunk, &begun.base_oid, &oid)
             .map_err(refusal)?;
         let row = self.green_row(project, &repo, &begun.run.request_id.to_string())?;
-        let green = ProtectedGreen::prove_begun(&begun, &row.stored(begun.run), &receipt_keys()?)
-            .map_err(refusal)?;
+        let green = ProtectedGreen::prove_begun(
+            &begun,
+            &row.stored(begun.run),
+            &receipt_keys()?,
+            // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14).
+            self.config
+                .prototype_accepts_unprotected_receipt(&project.project.to_string()),
+        )
+        .map_err(refusal)?;
         self.record("queue.finish_landing", by, project, input)?;
         let admitted = plan
             .confirm_landing(by, project, ticket, &oid, &green)
             .map_err(refusal)?;
-        self.move_remote(&repo, &begun.base_oid, &oid, admitted, &green)
+        let done = self.move_remote(&repo, &begun.base_oid, &oid, admitted, &green)?;
+        self.record_landed(by, project, ticket, &oid, &green)?;
+        Ok(done)
     }
 
     /// The newest landing of `ticket` at `oid` that this service recorded before it asked ctl.
@@ -1564,8 +1591,77 @@ impl Forge {
                 "trunk": short(&landed.trunk_oid), "tickets": landed.tickets,
                 "run": green.run().request_id.to_string(), "workflow_version": green.workflow().as_str(),
                 "receipt_digest": green.receipt_digest(),
+                // An unprotected landing says so (prototype only, forge prototype plan, owner decisions 12 and 14).
+                "receipt_install_profile": green.install_profile(),
+                "unprotected": green.unprotected(),
             }),
         ))
+    }
+
+    // Plan: forge prototype plan §4.8 (QUEUE page) and owner decisions 12 and 14
+    // Intent: a finished landing is on record with the kind of receipt behind it, so a page and an agent can show an
+    //         unprotected one as unprotected.
+    // Approach: one audit row after both trunks moved. `queue.landings` and the QUEUE page read these rows.
+    // Status: implemented, compile only, untested. A landing whose row cannot be written has still landed, and the
+    //         command answers the storage error.
+    /// Record that `ticket`'s candidate `oid` is on both trunks.
+    fn record_landed(
+        &self,
+        by: &Command,
+        project: &ProjectRef,
+        ticket: &str,
+        oid: &str,
+        green: &ProtectedGreen,
+    ) -> Result<(), Answer> {
+        let row = AuditRow {
+            action: "forge.queue.landed".to_string(),
+            actor_id: format!("agent:{}", by.agent_id()),
+            actor_kind: ActorKind::Agent,
+            resource_type: "project".to_string(),
+            resource_id: project.project.to_string(),
+            detail: Some(json!({
+                "tenant_id": project.tenant.to_string(),
+                "ticket": clip(ticket, 256),
+                "trunk_oid": oid,
+                "request_id": green.run().request_id.to_string(),
+                "receipt_digest": green.receipt_digest(),
+                "receipt_install_profile": green.install_profile(),
+                "unprotected": green.unprotected(),
+            })),
+        };
+        self.connection()?
+            .transaction::<_, PgError>(|tx| row.write(tx))
+            .map_err(dave::pg)
+    }
+
+    /// The landings Platform finished in `project`, newest first, at most `MAX_ROWS`.
+    fn landings(&self, project: &ProjectRef) -> Result<Vec<LandedRow>, Answer> {
+        let found = self
+            .connection()?
+            .query(
+                "select detail::text from audit_log
+                 where action = 'forge.queue.landed' and resource_type = 'project' and resource_id = $1
+                   and result = 'allowed' and detail->>'tenant_id' = $2
+                 order by id desc limit 100",
+                &[
+                    Some(&project.project.to_string()),
+                    Some(&project.tenant.to_string()),
+                ],
+            )
+            .map_err(dave::pg)?;
+        Ok(found
+            .rows
+            .iter()
+            .filter_map(|row| serde_json::from_str::<Value>(row[0].as_deref()?).ok())
+            .map(|d| LandedRow {
+                ticket: text(&d, "ticket").to_string(),
+                trunk_oid: text(&d, "trunk_oid").to_string(),
+                run: text(&d, "request_id").to_string(),
+                install_profile: text(&d, "receipt_install_profile").to_string(),
+                // A row that does not say is shown as unprotected: the page never claims more than the record.
+                unprotected: d["unprotected"].as_bool().unwrap_or(true),
+            })
+            .collect())
     }
 
     // ---- Commands ----
@@ -1849,6 +1945,7 @@ impl Forge {
                         page_of(line, after, MAX_ROWS, |e| &e.ticket)
                     });
                 rows.line = Some(shown(&mut nav, "more waiting tickets", "after", line));
+                rows.landed = Some(Ok(self.landings(&project)?));
                 let questions = self.questions(&project, query("questions_after"));
                 rows.questions = Some(shown(
                     &mut nav,

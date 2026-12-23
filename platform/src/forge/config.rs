@@ -47,6 +47,7 @@
 //!       "runs_queue": true,
 //!       "parks_failed_runs": true,
 //!       "readers": ["<the pairing address of a paired browser>"],
+//!       "prototype_only_accept_unprotected_flowd_receipt": false,
 //!       "fills_build_store": true
 //!     }
 //!   ]
@@ -70,6 +71,11 @@
 //! Platform then takes flowd's reuse receipt (`flowd.reuse-receipt.v1`) for a member's run of the pinned gate. flowd
 //! needs its own approval record before it signs one. Without the field every such run runs. The queue's run and a
 //! landing never take one. No such decision exists today (`docs/engineering-strategy.md`, "Enforce stays off").
+//!
+//! `prototype_only_accept_unprotected_flowd_receipt` is for the prototype only (forge prototype plan, owner decisions 12
+//! and 14) and is no product setting. With it the project takes a receipt whose flowd is not protected. The key must
+//! still be trusted, and the signature, the age, the project, the commit, the workflow and the policy are still
+//! checked. A green or a landing made that way is recorded and shown as unprotected. Without the field it is refused.
 //!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
@@ -328,6 +334,12 @@ struct FileProject {
     /// The pairing addresses of the browsers that may read the project.
     #[serde(default)]
     readers: Vec<String>,
+    // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14). Not a product setting: PRD P5 and
+    // "CI runs and flowd receipts" rule 3 stand for the product. Off unless the file says true.
+    /// Whether this project takes a receipt that a flowd which is not protected signed (the `developer` profile).
+    /// Every other receipt check stays. Such a green and such a landing are recorded and shown as unprotected.
+    #[serde(default)]
+    prototype_only_accept_unprotected_flowd_receipt: bool,
     /// Whether the trunk of this project's repository fills the tenant's build store.
     #[serde(default)]
     fills_build_store: bool,
@@ -344,6 +356,8 @@ struct ProjectConfig {
     takes_reuse: bool,
     readers: Vec<String>,
     fills_build_store: bool,
+    /// PROTOTYPE ONLY: see `FileProject::prototype_only_accept_unprotected_flowd_receipt`.
+    prototype_unprotected_receipt: bool,
 }
 
 /// The forge's configuration. Holding one means the forge is on. It says nothing about a tenant: a project's tenant
@@ -475,6 +489,7 @@ impl ForgeConfig {
                 takes_reuse: entry.reuse_decided_in.is_some(),
                 readers: entry.readers,
                 fills_build_store: entry.fills_build_store,
+                prototype_unprotected_receipt: entry.prototype_only_accept_unprotected_flowd_receipt,
             };
             if projects.insert(id, config).is_some() {
                 return Err(format!("project {id} appears twice"));
@@ -599,6 +614,24 @@ impl ForgeConfig {
                 )
                 .into()
             })
+    }
+
+    /// PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): whether the project `project`, a UUID in
+    /// text, takes a receipt from a flowd that is not protected. False for any project the file does not mark.
+    pub fn prototype_accepts_unprotected_receipt(&self, project: &str) -> bool {
+        Uuid::parse_str(project)
+            .ok()
+            .and_then(|id| self.projects.get(&id))
+            .is_some_and(|p| p.prototype_unprotected_receipt)
+    }
+
+    /// The projects marked with the prototype setting, as text. For the dispatcher, which links no forge type.
+    pub fn prototype_unprotected_projects(&self) -> Vec<String> {
+        self.projects
+            .iter()
+            .filter(|(_, p)| p.prototype_unprotected_receipt)
+            .map(|(id, _)| id.to_string())
+            .collect()
     }
 
     /// Whether an agent's read of a change's checks may run Sharp's symbol selection.

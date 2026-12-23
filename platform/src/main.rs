@@ -265,6 +265,11 @@ async fn run_worker() -> BoxResult<()> {
     let ci_keys = Arc::new(
         ci_runs::TrustedKeys::from_env().map_err(|e| format!("worker refuses to start: {e}"))?,
     );
+    // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): the projects whose forge configuration takes an
+    // unprotected flowd receipt. Empty unless the operator wrote `prototype_only_accept_unprotected_flowd_receipt`.
+    let prototype_unprotected = ForgeConfig::from_env()?
+        .map(|f| f.prototype_unprotected_projects())
+        .unwrap_or_default();
     let (registry, challenges, ledger, payments, audit, dispatcher) =
         match registry::options_from_env() {
             Some(opts) => {
@@ -319,7 +324,8 @@ async fn run_worker() -> BoxResult<()> {
                             dispatch::Dispatcher::from_env(data_root().await?, executor, timeout)
                                 .map_err(|e| format!("worker refuses to start: {e}"))?
                                 .with_audit(audit.clone())
-                                .with_ci_keys(ci_keys),
+                                .with_ci_keys(ci_keys)
+                                .with_prototype_unprotected_projects(prototype_unprotected),
                         );
                         dispatch::spawn_loop(
                             d.clone(),

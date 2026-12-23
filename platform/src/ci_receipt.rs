@@ -30,6 +30,8 @@ pub const RECEIPT_ALGORITHM: &str = "ed25519";
 pub const CANON_VERSION: u32 = 1;
 /// The install profile a green receipt must name.
 pub const PROTECTED: &str = "protected";
+/// flowd's install profile for one ordinary user id. It counts only under the prototype setting of [`Binding`].
+pub const DEVELOPER: &str = "developer";
 /// flowd's closed-account profile (`ctl/docs/technical/daemon.md` section 9.5). It counts for one named key only.
 pub const CLOSED_ACCOUNT: &str = "protected-closed-account";
 /// The schema of flowd's receipt for a reused result (`forge_flowd_protocol::forge_host::ReuseReceiptPayload`).
@@ -314,6 +316,13 @@ pub struct Binding<'a> {
     pub commit_sha: &'a str,
     pub workflow_digest: &'a str,
     pub policy_version: &'a str,
+    // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): "a signed merge may be relaxed for the prototype"
+    // and "we don't need protected install nor dedicated ci host". It is not a product setting. PRD P5 stands.
+    /// Whether a receipt of a flowd install that is not protected (`developer`) counts for this request. False
+    /// everywhere but for a project whose forge configuration has `prototype_only_accept_unprotected_flowd_receipt`.
+    /// Every other check still runs: the trusted key, the signature, freshness, the project, the commit, the
+    /// workflow, the policy and the outcome. A reuse receipt never takes it.
+    pub prototype_unprotected_ok: bool,
 }
 
 /// The signature of `canonical` after `domain`, under `public_key`.
@@ -402,6 +411,9 @@ pub fn verify(
         PROTECTED => {}
         CLOSED_ACCOUNT if keys.closed_account.as_deref() == Some(p.key_id.as_str()) => {}
         CLOSED_ACCOUNT => return Err("receipt_profile_not_accepted"),
+        // PROTOTYPE ONLY (owner decisions 12 and 14 of the forge prototype plan): this one project takes flowd's
+        // developer profile. The receipt is recorded and shown as unprotected.
+        DEVELOPER if binding.prototype_unprotected_ok => {}
         _ => return Err("receipt_developer_profile"),
     }
     // 5. Freshness.

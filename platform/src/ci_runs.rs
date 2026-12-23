@@ -90,6 +90,18 @@ pub const DDL: &[&str] = &["create table if not exists ci_receipts (
                 check (install_profile in ('protected', 'protected-closed-account'));
         end if;
     end $$",
+    // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): a project with the forge setting
+    // `prototype_only_accept_unprotected_flowd_receipt` stores a `developer` receipt, so the row says what it is.
+    "do $$
+    begin
+        if exists (select 1 from pg_constraint where conname = 'ci_receipts_install_profile_check'
+                and conrelid = 'ci_receipts'::regclass
+                and pg_get_constraintdef(oid) not like '%developer%') then
+            alter table ci_receipts drop constraint ci_receipts_install_profile_check;
+            alter table ci_receipts add constraint ci_receipts_install_profile_check
+                check (install_profile in ('protected', 'protected-closed-account', 'developer'));
+        end if;
+    end $$",
     // The run a reuse receipt stands on. Both are null for a request that ran. A reuse names no execution profile.
     "alter table ci_receipts alter column execution_profile drop not null",
     "alter table ci_receipts add column if not exists reused_receipt_digest text",
@@ -119,12 +131,14 @@ pub fn binding<'a>(
     commit_sha: &'a str,
     params: &'a Value,
     policy_version: &'a str,
+    prototype_unprotected_ok: bool,
 ) -> Option<Binding<'a>> {
     Some(Binding {
         project_id: project_id?,
         commit_sha,
         workflow_digest: params[WORKFLOW_FIELD].as_str()?,
         policy_version,
+        prototype_unprotected_ok,
     })
 }
 
@@ -313,6 +327,7 @@ mod tests {
             workflow_digest:
                 "sha256:0000000000000000000000000000000000000000000000000000000000000001",
             policy_version: "v1",
+            prototype_unprotected_ok: false,
         }
     }
 
@@ -398,6 +413,7 @@ mod tests {
                     .into_boxed_str(),
             ),
             policy_version: "ci-policy/1",
+            prototype_unprotected_ok: false,
         };
         let now = p["created_at"].as_u64().unwrap() + 1;
         (receipt, keys, binding, now)

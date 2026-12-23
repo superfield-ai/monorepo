@@ -147,6 +147,16 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
             ],
         },
         EntityModel {
+            name: "Landing",
+            read_operation: "queue.landings",
+            fields: &[
+                field("ticket", "ticket"),
+                field("trunk_short_id", "trunk"),
+                field("run", "run"),
+                field("receipt", "receipt"),
+            ],
+        },
+        EntityModel {
             name: "Question",
             read_operation: "queue.questions",
             fields: &[
@@ -174,6 +184,13 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
             opens: Some("questions"),
         },
         ViewModel {
+            id: "landed",
+            title: "landed",
+            entity: "Landing",
+            columns: &["ticket", "trunk_short_id", "run", "receipt"],
+            opens: None,
+        },
+        ViewModel {
             id: "questions",
             title: "needs an answer",
             entity: "Question",
@@ -190,6 +207,29 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
     ],
 };
 
+/// One landing Platform finished, as its audit record says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandedRow {
+    pub ticket: String,
+    pub trunk_oid: String,
+    pub run: String,
+    pub install_profile: String,
+    /// The receipt is not from a protected flowd: a landing the prototype setting let through (forge prototype plan,
+    /// owner decisions 12 and 14).
+    pub unprotected: bool,
+}
+
+impl LandedRow {
+    /// What the page prints for the receipt. An unprotected one is never printed as a plain profile name.
+    pub fn receipt_label(&self) -> String {
+        if self.unprotected {
+            format!("UNPROTECTED ({}, prototype only)", self.install_profile)
+        } else {
+            self.install_profile.clone()
+        }
+    }
+}
+
 /// The four pages.
 pub const PAGES: [&ReadOnlyPageModel; 4] = [&CODE, &CI, &TICKETS, &QUEUE];
 
@@ -205,6 +245,7 @@ pub struct PageRows {
     pub runs: Option<Answer<Vec<RunRow>>>,
     pub tickets: Option<Answer<Vec<Ticket>>>,
     pub line: Option<Answer<Vec<QueueEntry>>>,
+    pub landed: Option<Answer<Vec<LandedRow>>>,
     pub questions: Option<Answer<Vec<Question>>>,
     pub store: Option<Answer<StoreStats>>,
 }
@@ -274,6 +315,14 @@ impl PageRows {
                     e.branch.clone(),
                     short(&e.head_oid),
                     e.waits_for.clone().unwrap_or_default(),
+                ]
+            }),
+            "landed" => rows(&self.landed, |l| {
+                vec![
+                    l.ticket.clone(),
+                    short(&l.trunk_oid),
+                    l.run.clone(),
+                    l.receipt_label(),
                 ]
             }),
             "questions" => rows(&self.questions, |q| {

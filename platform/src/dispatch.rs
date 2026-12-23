@@ -211,6 +211,9 @@ pub struct Dispatcher {
     audit: Option<Arc<AuditLog>>,
     /// The flowd receipt keys a green CI result must be signed by (`ci_runs.rs`).
     ci_keys: Arc<ci_runs::TrustedKeys>,
+    /// PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): the projects whose forge configuration has
+    /// `prototype_only_accept_unprotected_flowd_receipt`. Empty without it, and then no developer receipt counts.
+    prototype_unprotected_projects: Arc<Vec<String>>,
 }
 
 /// One record joined with its request, as a step reads it.
@@ -291,10 +294,17 @@ impl Dispatcher {
             claim_ttl,
             audit: None,
             ci_keys: Arc::default(),
+            prototype_unprotected_projects: Arc::default(),
         })
     }
 
     /// The same dispatcher, trusting `keys` for CI receipts.
+    /// PROTOTYPE ONLY: the projects that take an unprotected flowd receipt (`forge/config.rs`).
+    pub fn with_prototype_unprotected_projects(mut self, projects: Vec<String>) -> Dispatcher {
+        self.prototype_unprotected_projects = Arc::new(projects);
+        self
+    }
+
     pub fn with_ci_keys(mut self, keys: Arc<ci_runs::TrustedKeys>) -> Dispatcher {
         self.ci_keys = keys;
         self
@@ -676,6 +686,9 @@ impl Dispatcher {
             &d.commit_sha,
             &d.params,
             &d.policy_version,
+            d.project_id
+                .as_ref()
+                .is_some_and(|p| self.prototype_unprotected_projects.contains(p)),
         ) else {
             return Outcome::failed("ci_receipt_refused: request_unbound", String::new());
         };

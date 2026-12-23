@@ -96,6 +96,7 @@ impl ProtectedReuse {
             commit_sha: stored.commit_oid,
             workflow_digest: stored.manifest,
             policy_version: stored.policy_version,
+            prototype_unprotected_ok: false,
         };
         let verified = verify_reuse(stored.receipt, &binding, keys, now).map_err(refuse)?;
         if verified.digest != stored.receipt_digest {

@@ -146,6 +146,9 @@ pub struct ProtectedGreen {
     receipt_digest: String,
     /// flowd's attempt, as its receipt names it.
     execution_id: String,
+    /// The install profile the receipt names. Anything but `protected` or `protected-closed-account` got here only
+    /// through the prototype setting, and is shown as unprotected wherever the landing is shown.
+    install_profile: String,
 }
 
 /// What Platform stored for a run it ended as green.
@@ -171,6 +174,9 @@ impl ProtectedGreen {
         stored: &StoredGreen<'_>,
         keys: &TrustedKeys,
         now: u64,
+        // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): the project's forge configuration has
+        // `prototype_only_accept_unprotected_flowd_receipt`. Not a product setting.
+        prototype_unprotected_ok: bool,
     ) -> Result<ProtectedGreen, ForgeError> {
         let refuse = |why: &str| Err(ForgeError::failed("forge_no_protected_green", why));
         // Trunk needs a run of the candidate itself. ctl reads that very attempt from flowd, and a reuse has none.
@@ -193,6 +199,7 @@ impl ProtectedGreen {
             commit_sha: &resolved.commit_oid,
             workflow_digest: resolved.manifest.as_str(),
             policy_version: &resolved.policy_version,
+            prototype_unprotected_ok,
         };
         let verified = match verify(Some(stored.receipt), &binding, keys, now) {
             Ok(verified) => verified,
@@ -210,6 +217,7 @@ impl ProtectedGreen {
             policy_version: verified.policy_version,
             receipt_digest: verified.digest,
             execution_id: verified.execution_id,
+            install_profile: verified.install_profile,
         })
     }
 
@@ -219,6 +227,7 @@ impl ProtectedGreen {
         begun: &BegunLanding,
         stored: &StoredGreen<'_>,
         keys: &TrustedKeys,
+        prototype_unprotected_ok: bool,
     ) -> Result<ProtectedGreen, ForgeError> {
         if stored.run != begun.run || stored.receipt_digest != begun.receipt_digest {
             return Err(ForgeError::failed(
@@ -233,7 +242,14 @@ impl ProtectedGreen {
             required_step_ids: Vec::new(),
             policy_version: begun.policy_version.clone(),
         };
-        ProtectedGreen::prove(&begun.project, &resolved, stored, keys, begun.proven_at)
+        ProtectedGreen::prove(
+            &begun.project,
+            &resolved,
+            stored,
+            keys,
+            begun.proven_at,
+            prototype_unprotected_ok,
+        )
     }
 
     pub fn execution_id(&self) -> &str {
@@ -254,6 +270,20 @@ impl ProtectedGreen {
 
     pub fn receipt_digest(&self) -> &str {
         &self.receipt_digest
+    }
+
+    /// The install profile of the flowd that signed the receipt.
+    pub fn install_profile(&self) -> &str {
+        &self.install_profile
+    }
+
+    /// True when the receipt is not from a protected install: a landing the prototype setting let through
+    /// (forge prototype plan, owner decisions 12 and 14). The API reply, the audit record and the QUEUE page say so.
+    pub fn unprotected(&self) -> bool {
+        !matches!(
+            self.install_profile.as_str(),
+            "protected" | "protected-closed-account"
+        )
     }
 
     /// Refuse a landing of any other commit, or in any other project.
@@ -288,6 +318,9 @@ pub struct BegunLanding {
     manifest: ManifestDigest,
     policy_version: String,
     receipt_digest: String,
+    /// The install profile of the receipt's flowd, and whether that is an unprotected one (prototype only).
+    pub install_profile: String,
+    pub unprotected: bool,
     /// Seconds since the Unix epoch.
     proven_at: u64,
 }
@@ -309,6 +342,8 @@ impl BegunLanding {
             manifest: green.manifest.clone(),
             policy_version: green.policy_version.clone(),
             receipt_digest: green.receipt_digest.clone(),
+            install_profile: green.install_profile.clone(),
+            unprotected: green.unprotected(),
             proven_at,
         }
     }
@@ -323,6 +358,8 @@ impl BegunLanding {
             "manifest_digest": self.manifest.as_str(),
             "policy_version": self.policy_version,
             "receipt_digest": self.receipt_digest,
+            "receipt_install_profile": self.install_profile,
+            "unprotected": self.unprotected,
             "proven_at": self.proven_at,
         })
     }
@@ -342,6 +379,11 @@ impl BegunLanding {
             manifest: ManifestDigest::parse(text("manifest_digest")?)?,
             policy_version: text("policy_version")?.to_string(),
             receipt_digest: text("receipt_digest")?.to_string(),
+            // A record from before the prototype setting names no profile: only a protected receipt passed then.
+            install_profile: text("receipt_install_profile")
+                .unwrap_or("protected")
+                .to_string(),
+            unprotected: doc["unprotected"].as_bool().unwrap_or(false),
             proven_at: doc["proven_at"].as_u64()?,
         })
     }
