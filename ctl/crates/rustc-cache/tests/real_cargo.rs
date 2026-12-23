@@ -1101,7 +1101,12 @@ fn a_restore_changes_no_time_in_another_build_dir_and_both_stay_fresh() {
     let one = build(&ws, &t1, Some(&store), &[]);
     assert_eq!(one.hits, vec!["fcore", "fleaf", "futil"]);
     let before = times(&t1);
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Every entry was last used long ago, as far as eviction knows.
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(9000);
+    for e in forge_rustc_cache::evict::entries(&store) {
+        let meta = std::fs::File::open(e.dir.join("meta.json")).unwrap();
+        meta.set_modified(long_ago).unwrap();
+    }
     let two = build(&ws, &t2, Some(&store), &[]);
     assert_eq!(two.hits, vec!["fcore", "fleaf", "futil"]);
     if two.restored.hardlink > 0 {
@@ -1109,6 +1114,11 @@ fn a_restore_changes_no_time_in_another_build_dir_and_both_stay_fresh() {
         assert_eq!(ino(&t1), ino(&t2), "the library is one inode in both dirs");
     }
     assert_eq!(before, times(&t1), "the second restore changed a time");
+    let entries = forge_rustc_cache::evict::entries(&store);
+    assert_eq!(entries.len(), 3);
+    for e in entries {
+        assert!(e.last_use > long_ago, "a restore is a use: {e:?}");
+    }
     assert_fresh(&ws, &t2, &store);
     assert_fresh(&ws, &t1, &store);
     assert_eq!(run_app(&t1), "49");
