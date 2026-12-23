@@ -52,6 +52,10 @@ pub enum StepRuntimeConfig {
         /// flag: one that does not fails every step.
         #[serde(default)]
         read_records: bool,
+        /// The owners' stores of compiled crates, bound into every step ([`crate::build_store_mounts`]). Absent, a
+        /// step has none.
+        #[serde(default)]
+        build_store: Option<crate::build_store_mounts::BuildStoreMounts>,
     },
 }
 

@@ -107,6 +107,13 @@
 //! name is that prefix and a UUID. `volume_prefix` starts with one of that record's `volume_prefixes`.
 //! `profile` is `native-worker` and `env` is empty when the file does not say.
 //!
+//! `build_store.flowd_builds` is optional and for the prototype only:
+//! `{ "settle_after_secs": 30, "projects": ["<project id>"] }`. `projects` names projects with a plan service of their
+//! own (`project_plans`) whose trunk fills their tenant's store. A project of the file uses `fills_build_store`. With it flowd's
+//! prototype step runtime runs every build, with the store bound read-only and a store of the attempt's own
+//! (`ctl/crates/flowd/src/build_store_mounts.rs`), and the worker files one run of the landing workflow for each new
+//! commit of trunk, whose own store alone is copied into the tenant's store. `jobs` and `flowd_builds` exclude each other.
+//!
 //! `build_store.jobs.step_reads` is optional: `{ "dir": "/abs/folder", "declared_deterministic": false }`. With it the
 //! worker records which files of the checkout each build of trunk reads, and `ci.memory` forecasts from the newest
 //! record. The forecast lets nothing skip. `declared_deterministic` is a person's word that the build needs no clock and
@@ -247,6 +254,18 @@ struct FileBuildStore {
     sweep_secs: Option<u64>,
     #[serde(default)]
     jobs: Option<FileTrunkJobs>,
+    /// PROTOTYPE ONLY: `{ "settle_after_secs": 30 }`. flowd's prototype step runtime runs the builds.
+    #[serde(default)]
+    flowd_builds: Option<FileFlowdBuilds>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileFlowdBuilds {
+    settle_after_secs: u64,
+    /// Projects that are not in `projects` above and have a plan service of their own (`project_plans`).
+    #[serde(default)]
+    projects: Vec<String>,
 }
 
 /// The jobs that build trunk (`trunk_build.rs`).
@@ -374,7 +393,28 @@ impl FileBuildStore {
             .jobs
             .map(|jobs| jobs.checked(self.max_budget_bytes))
             .transpose()?;
+        if jobs.is_some() && self.flowd_builds.is_some() {
+            return Err("build_store takes one of jobs and flowd_builds".to_string());
+        }
+        let flowd_builds = match self.flowd_builds {
+            Some(f) if !(5..=3600).contains(&f.settle_after_secs) => {
+                return Err("build_store.flowd_builds.settle_after_secs must be 5 to 3600".to_string());
+            }
+            Some(f) => Some(super::build_store::FlowdBuilds {
+                settle_after: Duration::from_secs(f.settle_after_secs),
+                projects: f
+                    .projects
+                    .iter()
+                    .map(|id| {
+                        Uuid::parse_str(id)
+                            .map_err(|_| format!("build_store.flowd_builds.projects: {id:?} is no project id"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            }),
+            None => None,
+        };
         Ok(StoreSettings {
+            flowd_builds,
             jobs,
             program: self.program,
             root: self.root,
@@ -725,6 +765,12 @@ impl ForgeConfig {
             .iter()
             .filter(|(_, p)| p.fills_build_store)
             .map(|(id, _)| *id)
+            .chain(
+                self.build_store
+                    .iter()
+                    .filter_map(|s| s.flowd_builds.as_ref())
+                    .flat_map(|f| f.projects.iter().copied()),
+            )
     }
 
     /// Where the read records of this project's trunk builds are kept. `None` when it has no such builds, or none is

@@ -262,6 +262,7 @@ pub struct AttemptEngine {
     profiles: ExecutionProfiles,
     /// Where manifest cache mounts live; `None` mounts no cache.
     cache_root: Option<PathBuf>,
+    pub(crate) build_store: Option<crate::build_store_mounts::BuildStoreMounts>,
     /// `forgectl-ci-image-named-build-contexts`: the node's grant of named
     /// build contexts (flowd config `build_contexts`), name to host directory.
     build_context_grants: std::collections::BTreeMap<String, String>,
@@ -337,12 +338,19 @@ impl AttemptEngine {
             install_profile: forge_flowd_protocol::InstallProfile::default(),
             profiles: ExecutionProfiles::default(),
             cache_root: None,
+            build_store: None,
             build_context_grants: Default::default(),
             #[cfg(test)]
             gate_port_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             gate_hooks: Mutex::new(GateHooks::default()),
         }
+    }
+
+    /// Bind each owner's store of compiled crates into every step ([`crate::build_store_mounts`]).
+    pub fn with_build_store(mut self, store: Option<crate::build_store_mounts::BuildStoreMounts>) -> Self {
+        self.build_store = store;
+        self
     }
 
     /// Mount manifest caches under `cache_root`, partitioned by project and

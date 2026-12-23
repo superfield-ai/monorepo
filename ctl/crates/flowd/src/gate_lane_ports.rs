@@ -286,6 +286,24 @@ impl<'a> GateRunPort<'a> {
             }
             None => forge_core::cache::EphemeralDirs::default(),
         };
+        // The owner's store of compiled crates, read-only, and a store of the attempt's own (prototype step runtime
+        // only, `build_store_mounts`). A store that cannot be bound costs a compile and never fails the step.
+        let asked_command = command.clone();
+        let step_store = match engine.build_store.as_ref().map(|s| s.for_step(project, self.record)) {
+            Some(Ok(store)) => store,
+            Some(Err(why)) => {
+                eprintln!("flowd: warning: step {step_id} runs with no build store: {why}");
+                None
+            }
+            None => None,
+        };
+        let command = match &step_store {
+            Some(store) => {
+                sandbox.docker_args.extend(store.mounts.iter().cloned());
+                format!("{}{command}", store.exports)
+            }
+            None => command,
+        };
         // The container is created `--name <persisted runtime name>` with the
         // attempt labels; a record from before names existed gets its name
         // now, durable (with Running below) before the runtime is touched
@@ -400,6 +418,16 @@ impl<'a> GateRunPort<'a> {
 
         // A runner that could not report is an uncertain runtime: the step may
         // or may not have run. Nothing is logged for it; the engine reconciles.
+        if let Some(store) = &step_store {
+            store.step_ended();
+        }
+        // The agent reads the command it wrote, without the store's settings in front.
+        let run = run.map(|mut run| {
+            if run.failed_command.is_some() {
+                run.failed_command = Some(asked_command.clone());
+            }
+            run
+        });
         let run = match run {
             Ok(r) => r,
             Err(why) => {

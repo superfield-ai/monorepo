@@ -63,6 +63,10 @@ pub struct HostedProjectsRule {
     /// Shadow predictions for every hosted project. Absent, none is made.
     #[serde(default)]
     pub check_reuse: Option<HostedReuse>,
+    /// The image of a hosted project that is not the template's, by project id. The operator names each one, such
+    /// as a base with a compiler for one project. Absent, every hosted project has the template's image.
+    #[serde(default)]
+    pub images: std::collections::BTreeMap<String, String>,
 }
 
 /// `hosted_projects.check_reuse`. It has no mode: a hosted project's predictions are a log, and every step runs.
@@ -239,6 +243,9 @@ impl HostedProjects {
         let mut entry = self.rule.template.0.clone();
         entry.project_id = project_id.to_string();
         entry.repository = repository.to_string();
+        if let Some(image) = self.rule.images.get(project_id) {
+            entry.image = image.clone();
+        }
         crate::execution::validate_registered_projects(std::slice::from_ref(&entry))?
             .remove(project_id)
             .ok_or_else(|| "the template gave no project".to_string())

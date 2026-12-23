@@ -196,9 +196,46 @@ pub struct StoreStats {
     /// What each ticket's warm-ups added, whether or not the entries are still there. `None` when that is not known:
     /// nothing read the build records, or none of them names a ticket.
     pub bytes_added_by_ticket: Option<BTreeMap<String, u64>>,
+    /// The size limit of the store, in bytes. `None` when nothing read it.
+    pub budget_bytes: Option<u64>,
+    /// The newest builds flowd ran with the store, newest first (`build_store.flowd_builds`). Empty without it.
+    pub jobs: Vec<JobUse>,
+}
+
+/// One build that flowd ran with the store bound read-only: what it borrowed and what it had to compile itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JobUse {
+    /// flowd's execution, or Platform's build id for a build of trunk.
+    pub id: String,
+    pub commit: String,
+    /// `trunk` for the build that fills the store, else `job`.
+    pub kind: String,
+    /// The open ticket whose branch names the commit, or the ticket whose landing made the trunk commit.
+    pub ticket: Option<String>,
+    /// Crates restored from the organization's store.
+    pub borrowed: u64,
+    /// Crates restored from the build's own store.
+    pub own_hits: u64,
+    /// Crates the build compiled itself.
+    pub compiled: u64,
+    /// The bytes of the build's own store when it ended. They are gone: the store is removed.
+    pub own_bytes: u64,
+    /// The bytes a build of trunk added to the organization's store. `None` for every other build.
+    pub added_bytes: Option<u64>,
+    pub at_unix_secs: u64,
 }
 
 impl StoreStats {
+    /// The hits a job store's report says came from the read-only store. Absent in the report, it is 0.
+    pub fn read_only_hits(report: &str) -> u64 {
+        report
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(key, _)| *key == "rustc_cache_read_only_hits")
+            .and_then(|(_, value)| value.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
     /// Read the report of `forge-rustc-cache stats`. A missing or unreadable line is an error, never a zero.
     pub fn parse(report: &str) -> Result<StoreStats, ForgeError> {
         let value = |name: &str| {
@@ -215,6 +252,8 @@ impl StoreStats {
             hits: value("rustc_cache_hits")?,
             misses: value("rustc_cache_misses")?,
             bytes_added_by_ticket: None,
+            budget_bytes: None,
+            jobs: Vec::new(),
         })
     }
 

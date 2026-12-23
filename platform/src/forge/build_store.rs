@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::build_cache::{live_commits, BuildStore, StoragePrice, StoreStats};
+use super::build_cache::{live_commits, BuildStore, JobUse, StoragePrice, StoreStats};
 use super::code::{CodeReader, MAX_ROWS};
 use super::members::Command;
 use super::queue::MergeQueue;
@@ -71,6 +71,40 @@ pub struct StoreSettings {
     pub sweep_every: Duration,
     /// The jobs that build trunk and so fill the store. `None` starts none, and the store stays as it is.
     pub jobs: Option<TrunkJobs>,
+    /// PROTOTYPE ONLY: flowd runs the builds, with the store bound read-only by its step runtime. `None` is off.
+    pub flowd_builds: Option<FlowdBuilds>,
+}
+
+/// `build_store.flowd_builds`: the builds that flowd's prototype step runtime runs with the store bound in
+/// (`ctl/crates/flowd/src/build_store_mounts.rs`). flowd's `step_runtime.build_store.root` is this store's root as
+/// flowd's host sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowdBuilds {
+    /// How long after its last step an attempt's own store is counted and removed.
+    pub settle_after: Duration,
+    /// The projects with a plan service of their own whose trunk fills their tenant's store. The operator names them.
+    pub projects: Vec<Uuid>,
+}
+
+/// The most builds the log of flowd's builds keeps.
+const MAX_JOB_LOG: usize = 200;
+
+/// What flowd writes beside an attempt's own store (`build_store_mounts::JobFile`).
+#[derive(Debug, Deserialize)]
+struct FlowdJobFile {
+    execution_id: String,
+    commit: String,
+    #[serde(default)]
+    warm: Option<String>,
+    step_running: bool,
+    last_step_ended_at: Option<u64>,
+}
+
+/// A build of trunk that waits for flowd, as flowd reads it (`build_store_mounts::WarmSlot`).
+#[derive(Debug, Serialize)]
+struct WarmSlot<'a> {
+    workflow_version: &'a str,
+    job_store: String,
 }
 
 /// The repository a tenant's store is filled from.
@@ -800,10 +834,175 @@ impl TenantStore<'_> {
                 *sum = sum.saturating_add(warmed.added_bytes);
             }
         }
+        // The builds flowd ran: what each ticket's landing added, and what its jobs borrowed.
+        stats.jobs = self.flowd_jobs()?;
+        for job in &stats.jobs {
+            if let (Some(ticket), Some(added)) = (&job.ticket, job.added_bytes) {
+                let sum = by_ticket.entry(ticket.clone()).or_default();
+                *sum = sum.saturating_add(added);
+            }
+            if job.kind == "job" {
+                stats.hits = stats.hits.saturating_add(job.borrowed).saturating_add(job.own_hits);
+                stats.misses = stats.misses.saturating_add(job.compiled);
+            }
+        }
+        stats.budget_bytes = std::fs::read_to_string(self.store().join("budget"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
         // No ticket's build reached this store, and an empty map would say that tickets added nothing.
-        let names_a_ticket = records.values().any(|r| r.ticket.is_some());
+        let names_a_ticket = records.values().any(|r| r.ticket.is_some())
+            || stats.jobs.iter().any(|j| j.ticket.is_some());
         stats.bytes_added_by_ticket = names_a_ticket.then_some(by_ticket);
         Ok(stats)
+    }
+
+    // Plan: forge build checklist, "Next, in order", item 3 (forge plan §4.7 items 4, 5 and 9)
+    // Intent: every build flowd ran with the store is counted and its own store removed, and one build of trunk
+    //         may fill the store through the program's own `warm`.
+    // Approach: flowd's step runtime owns `flowd-jobs/` and reads `warm/`. Platform reads the first and writes the
+    //           second, outside every job. The log is one bounded file beside the store.
+    // Status: prototype only, compile only, untested. It ran on the forge demo on 23 December 2026.
+    fn job_log(&self) -> PathBuf {
+        self.dir.join("flowd-jobs.json")
+    }
+
+    /// The newest builds flowd ran, newest first.
+    pub fn flowd_jobs(&self) -> Result<Vec<JobUse>, ForgeError> {
+        Ok(read_json(&self.job_log())?.unwrap_or_default())
+    }
+
+    fn log_job(&self, job: JobUse) -> Result<(), ForgeError> {
+        let mut jobs = self.flowd_jobs()?;
+        jobs.insert(0, job);
+        jobs.truncate(MAX_JOB_LOG);
+        write_json(&self.job_log(), &jobs)
+    }
+
+    /// Count and remove the own store of every attempt whose last step ended `after` ago. `ticket_of` names the open
+    /// ticket of a commit. An attempt that filled a warm slot left its store to [`Self::warm`], so only its folder goes.
+    pub fn settle_flowd_jobs(
+        &self,
+        after: Duration,
+        ticket_of: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<usize, ForgeError> {
+        let _held = self.lock();
+        let dir = self.dir.join("flowd-jobs");
+        let Ok(found) = std::fs::read_dir(&dir) else {
+            return Ok(0);
+        };
+        let mut settled = 0;
+        for entry in found.flatten().take(MAX_ROWS) {
+            let folder = entry.path();
+            let Some(job) = read_json::<FlowdJobFile>(&folder.join("job.json"))? else {
+                continue;
+            };
+            let ended = job.last_step_ended_at.unwrap_or(u64::MAX);
+            if job.step_running || unix_secs().saturating_sub(after.as_secs()) < ended {
+                continue;
+            }
+            let own = folder.join("store");
+            // A folder the job made a link is not followed: the program would read another store.
+            if job.warm.is_none() && std::fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir()) {
+                let report = self.settings.run(&["stats"], &[("FORGE_RUSTC_CACHE_DIR", &own)])?;
+                let counted = StoreStats::parse(&report)?;
+                let borrowed = StoreStats::read_only_hits(&report);
+                self.log_job(JobUse {
+                    id: job.execution_id,
+                    ticket: ticket_of(&job.commit),
+                    commit: job.commit,
+                    kind: "job".to_string(),
+                    borrowed,
+                    own_hits: counted.hits.saturating_sub(borrowed),
+                    compiled: counted.misses,
+                    own_bytes: counted.bytes,
+                    added_bytes: None,
+                    at_unix_secs: ended,
+                })?;
+            }
+            remove_tree(&folder)?;
+            settled += 1;
+        }
+        Ok(settled)
+    }
+
+    /// A clean checkout of `commit` beside the store, for [`Self::open_build`]. The caller removes it.
+    pub fn scratch_checkout(&self, source: &StoreSource<'_>, id: &str, commit: &str) -> Result<PathBuf, ForgeError> {
+        Self::checked_id(id)?;
+        Self::checked_id(commit)?;
+        let repository = source.repos.dir(source.repo)?;
+        let dir = self.dir.join("checkouts");
+        std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+        let checkout = dir.join(id);
+        remove_tree(&checkout)?;
+        let git = |args: &[&std::ffi::OsStr]| -> Result<(), ForgeError> {
+            let out = Program::new("git")
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| ForgeError::failed("forge_build_store_io", format!("git: {e}")))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(ForgeError::failed(
+                    "forge_build_checkout_failed",
+                    String::from_utf8_lossy(&out.stderr).chars().take(400).collect::<String>(),
+                ))
+            }
+        };
+        let os = std::ffi::OsStr::new;
+        git(&[os("clone"), os("--quiet"), os("--shared"), os("--no-checkout"), repository.as_os_str(), checkout.as_os_str()])?;
+        git(&[os("-C"), checkout.as_os_str(), os("checkout"), os("--quiet"), os("--detach"), os(commit)])?;
+        Ok(checkout)
+    }
+
+    /// Offer the opened build `id` of trunk's `commit` to flowd: the first attempt of that commit and that workflow
+    /// version writes the build's own store.
+    pub fn offer_warm_slot(&self, commit: &str, workflow_version: &str, id: &str) -> Result<(), ForgeError> {
+        Self::checked_id(id)?;
+        Self::checked_id(commit)?;
+        let dir = self.dir.join("warm");
+        std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+        let _ = std::fs::remove_file(dir.join(format!("{commit}.claimed")));
+        write_json(
+            &dir.join(format!("{commit}.json")),
+            &WarmSlot {
+                workflow_version,
+                job_store: format!("jobs/{id}"),
+            },
+        )
+    }
+
+    /// Take the offer back. The execution that took it, when one did.
+    pub fn close_warm_slot(&self, commit: &str) -> Result<Option<String>, ForgeError> {
+        Self::checked_id(commit)?;
+        let dir = self.dir.join("warm");
+        let claim = dir.join(format!("{commit}.claimed"));
+        let taken = std::fs::read_to_string(&claim).ok();
+        for file in [dir.join(format!("{commit}.json")), claim] {
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(&file)(e)),
+                _ => {}
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Log a settled build of trunk, with what its warm-up added and the ticket whose landing made the commit.
+    pub fn log_trunk_build(&self, id: &str, ticket: Option<String>, added_bytes: Option<u64>) -> Result<(), ForgeError> {
+        let _held = self.lock();
+        let record = self.record(id)?;
+        self.log_job(JobUse {
+            id: id.to_string(),
+            commit: record.commit,
+            kind: "trunk".to_string(),
+            ticket,
+            borrowed: 0,
+            own_hits: record.hits,
+            compiled: record.misses,
+            own_bytes: 0,
+            added_bytes,
+            at_unix_secs: unix_secs(),
+        })
     }
 
     /// The agent whose build last warmed the store. `None` when no build did.

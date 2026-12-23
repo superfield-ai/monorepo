@@ -224,8 +224,24 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
             read_operation: "cache.stats",
             fields: &[
                 field("bytes", "store bytes"),
+                field("budget", "size limit"),
+                field("entries", "crates stored"),
                 field("hits", "hits"),
                 field("misses", "misses"),
+            ],
+        },
+        // The builds that read the store (forge plan §4.7 item 9): what each borrowed and what it compiled itself.
+        EntityModel {
+            name: "CacheJob",
+            read_operation: "cache.stats",
+            fields: &[
+                field("commit", "commit"),
+                field("kind", "build"),
+                field("ticket", "ticket"),
+                field("borrowed", "borrowed"),
+                field("compiled", "compiled"),
+                field("own_bytes", "own bytes, removed"),
+                field("added_bytes", "added to the store"),
             ],
         },
     ],
@@ -255,7 +271,14 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
             id: "cache",
             title: "cache",
             entity: "CacheStats",
-            columns: &["bytes", "hits", "misses"],
+            columns: &["bytes", "budget", "entries", "hits", "misses"],
+            opens: None,
+        },
+        ViewModel {
+            id: "cache_jobs",
+            title: "builds that read the store, newest first",
+            entity: "CacheJob",
+            columns: &["commit", "kind", "ticket", "borrowed", "compiled", "own_bytes", "added_bytes"],
             opens: None,
         },
     ],
@@ -674,10 +697,26 @@ impl PageRows {
             "cache" => rows(&self.store.clone().map(|a| a.map(|s| vec![s])), |s| {
                 vec![
                     s.bytes.to_string(),
+                    s.budget_bytes.map_or_else(|| "not known".to_string(), |b| b.to_string()),
+                    s.entries.to_string(),
                     s.hits.to_string(),
                     s.misses.to_string(),
                 ]
             }),
+            "cache_jobs" => rows(
+                &self.store.clone().map(|a| a.map(|s| s.jobs.into_iter().take(40).collect())),
+                |j: &super::build_cache::JobUse| {
+                    vec![
+                        j.commit.chars().take(12).collect(),
+                        j.kind.clone(),
+                        j.ticket.clone().unwrap_or_default(),
+                        j.borrowed.to_string(),
+                        j.compiled.to_string(),
+                        j.own_bytes.to_string(),
+                        j.added_bytes.map(|b| b.to_string()).unwrap_or_default(),
+                    ]
+                },
+            ),
             _ => None,
         }
     }

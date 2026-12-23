@@ -424,7 +424,16 @@ async fn run_worker() -> BoxResult<()> {
     }
     // The build stores are metered and freed on a schedule, when the forge's file has any (`forge_store.rs`).
     if let (Some(forge), Some(ledger)) = (&config.forge, &config.billing) {
-        forge_store::spawn_sweep(ledger.pool.clone(), forge.clone(), config.root.join("repos"));
+        forge_store::spawn_sweep(
+            ledger.pool.clone(),
+            forge.clone(),
+            config.root.join("repos"),
+            requests::Admitter {
+                root: config.root.clone(),
+                blueprint: config.blueprint.clone(),
+                forge: config.forge.clone(),
+            },
+        );
     }
     worker::run(config, &bundle).await
 }

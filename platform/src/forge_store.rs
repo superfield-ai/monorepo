@@ -43,10 +43,15 @@ const LOOK_EVERY: Duration = Duration::from_secs(30);
 //         until it has `build_store.jobs` too.
 /// Sweep every configured store now and then again after each interval, for as long as the worker lives. It does
 /// nothing when the forge's configuration has no `build_store`.
-pub fn spawn_sweep(pool: Pool, forge: Arc<ForgeConfig>, repos: PathBuf) {
-    let Ok((every, builds)) = forge
+pub fn spawn_sweep(
+    pool: Pool,
+    forge: Arc<ForgeConfig>,
+    repos: PathBuf,
+    admitter: crate::requests::Admitter,
+) {
+    let Ok((every, builds, by_flowd)) = forge
         .build_store()
-        .map(|s| (s.sweep_every, s.jobs.is_some()))
+        .map(|s| (s.sweep_every, s.jobs.is_some(), s.flowd_builds.is_some()))
     else {
         return;
     };
@@ -60,6 +65,20 @@ pub fn spawn_sweep(pool: Pool, forge: Arc<ForgeConfig>, repos: PathBuf) {
         let mut refused = Refused::new();
         let mut reads = RunningReads::default();
         loop {
+            if by_flowd {
+                for project in forge.build_store_projects() {
+                    match flowd_step(&pool, &forge, &code, &admitter, project) {
+                        Ok(()) => {
+                            said.remove(&project);
+                        }
+                        Err(why) if said.get(&project) != Some(&why) => {
+                            eprintln!("forge: build store of project {project}, by flowd: {why}");
+                            said.insert(project, why);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
             if builds {
                 for project in forge.build_store_projects() {
                     match step(&pool, &forge, &code, project, &mut refused, &mut reads) {
@@ -82,7 +101,11 @@ pub fn spawn_sweep(pool: Pool, forge: Arc<ForgeConfig>, repos: PathBuf) {
                     }
                 }
             }
-            std::thread::sleep(if builds { LOOK_EVERY.min(every) } else { every });
+            std::thread::sleep(if builds || by_flowd {
+                LOOK_EVERY.min(every)
+            } else {
+                every
+            });
         }
     });
 }
@@ -411,4 +434,198 @@ fn whose(
     found(&pushes).ok_or_else(|| {
         format!("forge_trunk_commit_names_no_agent: no agent tested or pushed {commit}")
     })
+}
+
+// ---- The builds flowd runs (prototype) ----
+
+/// The `operation` of the run that builds trunk for the store.
+const TRUNK_OPERATION: &str = "build-store-trunk";
+
+/// The build of trunk that waits for its run, kept in the store's `trunk-job.json`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct FlowdTrunkBuild {
+    id: String,
+    commit: String,
+    workflow_version: String,
+    agent: String,
+}
+
+// Plan: forge build checklist, "Next, in order", item 3 (forge plan §4.7 items 4, 5 and 9)
+// Intent: with `build_store.flowd_builds`, trunk fills the store with no agent asking, a ticket's job only borrows
+//         from it, and every build is counted.
+// Approach: each look counts the attempts that ended and removes their own stores. For a commit of trunk that was
+//           never built it opens a build through ctl's program on a clean checkout, offers the build's own store
+//           to flowd as the warm slot of that commit and the landing workflow, and files one ordinary CI run of it
+//           under the agent whose work the commit is. When that run succeeded, the program's own `warm` copies the
+//           store in. It refuses a commit trunk no longer names. The run is billed as every CI run is, so no
+//           `trunk-build` unit is billed here. Stored bytes are metered by the sweep.
+// Status: prototype only, compile only, untested. It ran on the forge demo on 23 December 2026. Not covered: an
+//         agent's own run of trunk's commit and the landing workflow may take the warm slot first. It runs the same
+//         commands on the same tree, so what it compiles is what Platform's run would. Platform then warms when its
+//         own run succeeded, and does not wait for the other.
+fn flowd_step(
+    pool: &Pool,
+    forge: &ForgeConfig,
+    code: &GitCodeReader,
+    admitter: &crate::requests::Admitter,
+    id: Uuid,
+) -> Result<(), String> {
+    use superfield_platform::forge::build_store::NewBuild;
+    use superfield_platform::forge::tickets::PlanStore;
+
+    let (project, repo) = configured_project(&mut *connection(pool)?, forge, id)?;
+    let settings = forge.build_store().map_err(text)?;
+    let Some(flowd) = &settings.flowd_builds else {
+        return Ok(());
+    };
+    let tenant = project.tenant;
+    let store = settings.tenant(tenant);
+    let trunk = code.trunk(&repo).map_err(text)?;
+    let source = StoreSource {
+        repos: &code.repos,
+        repo: &repo,
+        trunk_ref: &trunk.ref_name,
+    };
+    // No price, no store: nothing may add bytes that nobody meters (`platform/docs/billing.md`).
+    storage_price(&mut *connection(pool)?)?;
+    store.bind(&source).map_err(text)?;
+
+    // The attempts that ended. A commit that an open ticket's branch names is that ticket's.
+    let plan = forge.plan(&project).map_err(text)?;
+    let heads: BTreeMap<String, String> = plan
+        .open_tickets(&project)
+        .map_err(text)?
+        .into_iter()
+        .filter_map(|t| Some((code.head_oid(&repo, &t.branch).ok()?, t.id)))
+        .collect();
+    store
+        .settle_flowd_jobs(flowd.settle_after, &|commit| heads.get(commit).cloned())
+        .map_err(text)?;
+
+    let workflow = forge.landing_workflow(&project).map_err(text)?;
+    let submission = |build: &FlowdTrunkBuild| crate::requests::Submission {
+        agent: build.agent.clone(),
+        kind: crate::requests::Kind::Ci,
+        idempotency_key: format!("build-store-trunk:{}", build.id),
+        repository: repo.name.clone(),
+        commit_sha: build.commit.clone(),
+        param: TRUNK_OPERATION.to_string(),
+        workflow_digest: None,
+        workflow_version: Some(build.workflow_version.clone()),
+        origin: String::new(),
+        caller_scopes: Vec::new(),
+        tenant_override: None,
+    };
+    if let Some(build) = store.read_job::<FlowdTrunkBuild>().map_err(text)? {
+        // The run of the build that is under way. The same key files nothing twice.
+        let filed = crate::requests::admit(admitter, pool, submission(&build), None);
+        let end = match &filed {
+            Ok((_, doc)) => match doc["status"].as_str() {
+                Some("succeeded") => BuildEnd::Passed,
+                Some("failed" | "cancelled" | "expired") => BuildEnd::Failed,
+                _ => return Ok(()),
+            },
+            // Refused before anything ran, such as a balance that does not cover a run.
+            Err(_) => BuildEnd::Failed,
+        };
+        store.close_warm_slot(&build.commit).map_err(text)?;
+        let mut why = match &filed {
+            Err((status, doc)) => Some(format!(
+                "the run was not filed: {status} {}",
+                doc["error"].as_str().unwrap_or("with no reason")
+            )),
+            Ok(_) => None,
+        };
+        let mut added = None;
+        if store.has_build(&build.id).map_err(text)? {
+            store.close_build(&build.id, end).map_err(text)?;
+            if end == BuildEnd::Passed {
+                let price = storage_price(&mut *connection(pool)?)?;
+                match store.warm(&build.id, &price) {
+                    Ok(bytes) => added = Some(bytes),
+                    // Trunk moved while the run was under way, most often. The next commit has a build of its own.
+                    Err(e) => why = Some(e.to_string()),
+                }
+            }
+            let ticket = landed_ticket(&mut *connection(pool)?, &project, &build.commit)?;
+            store.log_trunk_build(&build.id, ticket, added).map_err(text)?;
+        }
+        let row = AuditRow {
+            action: "forge.cache.warm".into(),
+            actor_id: ACTOR.into(),
+            actor_kind: ActorKind::System,
+            resource_type: "tenant".into(),
+            resource_id: tenant.to_string(),
+            detail: Some(json!({ "tenant_id": tenant.to_string(), "build": build.id, "commit": build.commit,
+                    "agent": build.agent, "passed": end == BuildEnd::Passed, "by": "flowd",
+                    "added_bytes": added, "why": why })),
+        };
+        connection(pool)?
+            .transaction::<_, PgError>(|tx| row.write(tx))
+            .map_err(text)?;
+        return store.clear_job().map_err(text);
+    }
+    if store.has_trunk_build(&trunk.oid).map_err(text)? {
+        return Ok(());
+    }
+    let agent = whose(&mut *connection(pool)?, &project, &repo, &trunk.ref_name, &trunk.oid)?;
+    let build = FlowdTrunkBuild {
+        id: format!("trunk-{}", Uuid::new_v4()),
+        commit: trunk.oid.clone(),
+        workflow_version: workflow.as_str().to_string(),
+        agent: agent.to_string(),
+    };
+    submission(&build).check()?;
+    // A clean checkout of the commit, for the program's own look at it. flowd makes the job's checkout itself.
+    let checkout = store.scratch_checkout(&source, &build.id, &build.commit).map_err(text)?;
+    let opened = store.open_build(
+        &source,
+        &NewBuild {
+            id: build.id.clone(),
+            commit: build.commit.clone(),
+            ticket: None,
+            agent,
+            job_store: None,
+        },
+        &checkout,
+    );
+    let _ = std::fs::remove_dir_all(&checkout);
+    opened.map_err(text)?;
+    store.write_job(&build).map_err(text)?;
+    store
+        .offer_warm_slot(&build.commit, &build.workflow_version, &build.id)
+        .map_err(text)?;
+    // Filed at the next look too, under the same key, so a failure here loses nothing.
+    crate::requests::admit(admitter, pool, submission(&build), None)
+        .map(|_| ())
+        .map_err(|(status, doc)| {
+            format!(
+                "the run of trunk {} was not filed: {status} {}",
+                build.commit,
+                doc["error"].as_str().unwrap_or("with no reason")
+            )
+        })
+}
+
+/// The ticket whose landing made `commit` trunk's, from the landing's own audit row. `None` for a commit that was
+/// pushed, as the first commit of a repository is.
+fn landed_ticket(
+    c: &mut melt_pg::Connection,
+    project: &ProjectRef,
+    commit: &str,
+) -> Result<Option<String>, String> {
+    let found = c
+        .query(
+            "select detail->>'ticket' from audit_log
+             where action = 'forge.queue.landed' and resource_type = 'project' and resource_id = $1
+               and result = 'allowed' and detail->>'tenant_id' = $2 and detail->>'trunk_oid' = $3
+             order by id desc limit 1",
+            &[
+                Some(&project.project.to_string()),
+                Some(&project.tenant.to_string()),
+                Some(commit),
+            ],
+        )
+        .map_err(text)?;
+    Ok(found.rows.first().and_then(|row| row.first()?.clone()))
 }

@@ -546,7 +546,7 @@ const SERVICES: &[Service] = &[
     },
     Service {
         name: "Build cache",
-        purpose: "The organization's store of compiled crates.",
+        purpose: "The organization's store of compiled Rust crates. The forge keeps no target folder between jobs: it stores each compiled crate once, and every job borrows it. You configure nothing. When your organization has a store, every CI step runs cargo through a wrapper that restores what trunk already compiled and compiles only what your change touches. A job never writes the store: the store is mounted read-only in it, and what the job compiles goes to a store of its own that is removed when the job ends. Only the server's own build of each new commit of trunk, with the project's landing workflow, adds to it. To build Rust here: a step has no network, so vendor your crates (cargo vendor --versioned-dirs vendor, and a .cargo/config.toml that replaces crates-io with that folder), commit Cargo.lock, and build with cargo build --offline --locked. cache.stats shows the size, the limit, the hits, and for each build what it borrowed, what it compiled and what a landing added. Stored bytes are metered as build-store, by the gb-month. A store exists only where whoever runs this server named the project.",
         operations: &["cache.stats", "cache.set_budget"],
         example: "curl -sS -H \"Authorization: Bearer $TOKEN\" {origin}/v1/cache",
         page: None,

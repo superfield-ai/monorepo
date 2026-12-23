@@ -17,6 +17,7 @@ pub mod capability;
 #[cfg(test)]
 mod capability_project_tests;
 pub mod check_reuse;
+pub mod build_store_mounts;
 pub mod check_reuse_inputs;
 pub mod closed_account;
 pub mod config;

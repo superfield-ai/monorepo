@@ -836,12 +836,27 @@ impl Forge {
             .build_store()
             .and_then(|store| store.stats(who.tenant))
             .map_err(refusal)?;
+        // The meter's own state, as the hourly sample left it. A whole unit is 10^9 bytes for 730 hours, and only a
+        // whole unit is a ledger row (`platform/docs/billing.md`, "Stored bytes").
+        let meter = self
+            .config
+            .build_store()
+            .ok()
+            .and_then(|s| s.tenant(who.tenant).read_meter::<Value>().ok().flatten());
         let mut doc = json!({
             "entries": stats.entries,
             "bytes": stats.bytes,
+            "budget_bytes": stats.budget_bytes,
             "hits": stats.hits,
             "misses": stats.misses,
             "hit_percent": stats.hit_percent(),
+            "written_by": "Only a build of trunk's own commit adds to the store. Every other job reads it and writes a store of its own, which is removed when the job ends.",
+            "jobs": stats.jobs.iter().take(MAX_ROWS).map(|j| json!({
+                "id": j.id, "commit": j.commit, "kind": j.kind, "ticket": j.ticket,
+                "borrowed": j.borrowed, "own_hits": j.own_hits, "compiled": j.compiled,
+                "own_bytes_removed": j.own_bytes, "added_bytes": j.added_bytes, "at_unix_secs": j.at_unix_secs,
+            })).collect::<Vec<_>>(),
+            "meter": meter,
             // Whether the bytes are metered. The refusal names the price that is missing.
             "metering": {
                 "service": STORAGE_SERVICE,

@@ -375,7 +375,24 @@ fn main() -> ExitCode {
             root,
             step_seconds,
             read_records,
+            build_store,
         } => {
+            if let Some(store) = build_store {
+                if !store.wrapper.is_file() || !store.root.is_dir() {
+                    eprintln!(
+                        "flowd: refusing to start: step_runtime.build_store needs the folder {} and the program {}",
+                        store.root.display(),
+                        store.wrapper.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                eprintln!(
+                    "flowd: PROTOTYPE ONLY: every step borrows its owner's store of compiled crates under {} \
+                     read-only, and writes one of its own (at most {} bytes)",
+                    store.root.display(),
+                    store.job_budget_bytes
+                );
+            }
             if install_profile != forge_flowd_protocol::InstallProfile::Developer {
                 eprintln!(
                     "flowd: refusing to start: `step_runtime: fastenv_exec` is for a developer install only, and \
@@ -1207,6 +1224,12 @@ fn main() -> ExitCode {
                 .with_reuse_enforcement(reuse_enforced)
                 .with_execution_profiles(execution_profiles.clone())
                 .with_cache_root(config.cache_root.clone())
+                .with_build_store(match &config.step_runtime {
+                    forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec { build_store, .. } => {
+                        build_store.clone()
+                    }
+                    forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
+                })
                 .with_build_context_grants(config.build_contexts.clone())
                 .with_receipt_key(std::sync::Arc::clone(&receipt_key))
                 .with_attempt_watchdog(attempt_watchdog),
