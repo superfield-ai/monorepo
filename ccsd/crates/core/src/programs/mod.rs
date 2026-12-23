@@ -25,7 +25,7 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-mod ccsd;
+pub(crate) mod ccsd;
 mod ccsd_approver;
 mod ccsd_ctl;
 mod ccsd_mcp;

@@ -234,6 +234,43 @@ pub(crate) fn check_host(host: Host, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// The default program of each child role but the shipper, looked up next to
+/// this executable.
+pub(crate) const PG_BROKER_PROGRAM: &str = "ccsd-pg-broker";
+pub(crate) const PROXY_PROGRAM: &str = "ccsd-proxy";
+pub(crate) const MONITOR_PROGRAM: &str = "ccsd-monitor";
+
+/// The program of every child role this start configures, each once: the path of
+/// the role's `-bin` flag, or its sibling name next to this executable. A role
+/// that is not configured adds none. Nothing here checks that a path exists:
+/// the install check fails on one it cannot inspect.
+pub(crate) fn child_programs(s: &StoreArgs) -> Vec<PathBuf> {
+    let role = |configured: bool, bin: &Option<ChildCommand>, name: &str| {
+        if !configured {
+            return None;
+        }
+        match bin {
+            Some(c) => Some(c.program.clone()),
+            None => sibling_path(name),
+        }
+    };
+    let mut programs: Vec<PathBuf> = Vec::new();
+    for p in [
+        role(!s.workloads.is_empty(), &s.broker_bin, PG_BROKER_PROGRAM),
+        role(!s.proxy_workloads.is_empty(), &s.proxy_bin, PROXY_PROGRAM),
+        role(!s.monitors.is_empty(), &s.monitor_bin, MONITOR_PROGRAM),
+        s.audit.program(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !programs.contains(&p) {
+            programs.push(p);
+        }
+    }
+    programs
+}
+
 /// Hardened startup: every isolation control must hold, or this names the ones
 /// that do not. The caller exits, so the daemon never runs as development.
 pub(crate) fn hardened_install_check(args: &Args) -> Result<(), String> {
@@ -252,7 +289,7 @@ pub(crate) fn hardened_install_check(args: &Args) -> Result<(), String> {
         store_dir: store.dir.clone(),
         socket: std::path::absolute(&args.daemon.socket_path)
             .unwrap_or_else(|_| args.daemon.socket_path.clone()),
-        programs: store.audit.program().into_iter().collect(),
+        programs: child_programs(store),
     };
     crate::install::enforce(&spec, &facts)
 }

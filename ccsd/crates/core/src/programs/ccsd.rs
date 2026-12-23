@@ -236,7 +236,7 @@ use crate::rotation_timer::{
 #[cfg(test)]
 use crate::runtime::Config as RuntimeConfig;
 use crate::runtime::{RotationSchedule, STATIC_RELEASE_PROVIDER};
-use crate::shipper::{leading_arg, leading_needs_bin, AuditShipArgs};
+use crate::shipper::{leading_arg, leading_needs_bin, sibling_path, AuditShipArgs};
 use serde::Deserialize;
 mod args;
 use args::*;
@@ -258,4 +258,4 @@ pub fn ccsd(args: Vec<OsString>) -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

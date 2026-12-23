@@ -82,8 +82,9 @@ pub struct Spec {
     pub service_uid: u32,
     pub store_dir: PathBuf,
     pub socket: PathBuf,
-    /// Every program the daemon runs besides its own executable, such as the
-    /// audit shipper. Each must belong to root like the daemon itself.
+    /// Every program the daemon runs besides its own executable: the program of
+    /// each child role it starts. Each must belong to root like the daemon
+    /// itself. The daemon's own path may be here too, and is inspected once.
     pub programs: Vec<PathBuf>,
 }
 
@@ -294,10 +295,34 @@ fn no_writable_exec(f: &dyn HostFacts, s: &Spec) -> Result<(), String> {
     let exe = f
         .exe_path()
         .ok_or_else(|| "the executable path could not be read".to_string())?;
+    let mut seen: Vec<&PathBuf> = Vec::new();
     for p in std::iter::once(&exe).chain(&s.programs) {
-        root_program(f, p)?;
+        if !seen.contains(&p) {
+            root_program(f, p)?;
+            seen.push(p);
+        }
     }
     Ok(())
+}
+
+/// `no-writable-executables` for one program and nothing else. It needs no
+/// store, socket or service user, so it runs on the seal host (ADR 0030).
+pub fn check_program(f: &dyn HostFacts, program: &Path) -> Outcome {
+    res(CONTROLS[8], root_program(f, program))
+}
+
+/// Inspects one more program and adds its failure to the reason of
+/// `no-writable-executables`, so each program an operator names is reported
+/// even when an earlier one failed.
+pub fn also_check_program(o: &mut [Outcome], f: &dyn HostFacts, program: &Path) {
+    let one = check_program(f, program);
+    let control = o.iter_mut().find(|c| c.name == one.name);
+    if let (Some(c), Some(why)) = (control, one.failed) {
+        c.failed = Some(match c.failed.take() {
+            Some(first) => format!("{first}; {why}"),
+            None => why,
+        });
+    }
 }
 
 /// A program the daemon runs: it and every directory above it belong to root,
@@ -424,10 +449,64 @@ pub fn enforce(s: &Spec, f: &dyn HostFacts) -> Result<(), String> {
     ))
 }
 
+/// The programs a plan names, and the words that start each role in them. They
+/// come from flags only: ccsd never detects that it is built into another
+/// program, such as `melt` (ADR 0030, amendment of 23 December 2026).
+pub struct PlanPrograms<'a> {
+    pub ccsd: &'a Path,
+    /// Words after `ccsd` in the start line.
+    pub ccsd_args: &'a [String],
+    /// `None` is `ccsd-audit-shipper` beside `ccsd`.
+    pub shipper: Option<&'a Path>,
+    /// The control tool in the check lines.
+    pub ctl: &'a str,
+    /// Words after `ctl` in the check lines.
+    pub ctl_args: &'a [String],
+}
+
+/// A program and its words, as one command line.
+fn command_line(program: &str, words: &[String]) -> String {
+    let mut s = program.to_string();
+    for w in words {
+        s.push(' ');
+        s.push_str(w);
+    }
+    s
+}
+
 /// The commands an operator runs as root. Printed, never run.
-pub fn plan(core: &str, service: &str, store: &Path, socket: &Path, ccsd: &Path) -> String {
+pub fn plan(
+    core: &str,
+    service: &str,
+    store: &Path,
+    socket: &Path,
+    programs: &PlanPrograms,
+) -> String {
     let sock_dir = socket.parent().unwrap_or(Path::new("."));
     let (st, sd) = (store.display(), sock_dir.display());
+    let ccsd = programs.ccsd.display().to_string();
+    let shipper = programs
+        .shipper
+        .map_or_else(
+            || programs.ccsd.with_file_name("ccsd-audit-shipper"),
+            Path::to_path_buf,
+        )
+        .display()
+        .to_string();
+    // Each distinct file is named once.
+    let files = if shipper == ccsd {
+        ccsd.clone()
+    } else {
+        format!("{ccsd} {shipper}")
+    };
+    let start = command_line(&ccsd, programs.ccsd_args);
+    let ctl = command_line(programs.ctl, programs.ctl_args);
+    // `install check` looks beside itself for a shipper it is not given.
+    let check_shipper = if programs.shipper.is_some() {
+        format!(" --audit-shipper-bin {shipper}")
+    } else {
+        String::new()
+    };
     format!(
         "# ccsd isolation install plan. Run as root. ccsd-ctl never runs these.\n\
 # It changes no sysctl. Review each line first.\n\
@@ -455,8 +534,8 @@ install -d -o {core} -g {core} -m 0755 {sd}\n\
 \n\
 # no-writable-executables: every program ccsd runs belongs to root, nobody else\n\
 # writes it, and every directory above it belongs to root too\n\
-chown root:root {ccsd} {shipper}\n\
-chmod 0755 {ccsd} {shipper}\n\
+chown root:root {files}\n\
+chmod 0755 {files}\n\
 \n\
 # memory-locking, core-dumps-disabled, no-capabilities: systemd unit lines for ccsd\n\
 #   [Service]\n\
@@ -467,15 +546,18 @@ chmod 0755 {ccsd} {shipper}\n\
 #   AmbientCapabilities=\n\
 #   NoNewPrivileges=yes\n\
 #   ReadWritePaths={st} {sd}\n\
-#   ExecStart={ccsd} --profile hardened --service-uid <uid of {service}> --store {st} --socket {sock}\n\
+#   ExecStart={start} --profile hardened --service-uid <uid of {service}> --store {st} --socket {sock}\n\
 \n\
 # egress-launcher: children run under fastenv-ns, already built by this repository.\n\
 # Install it as root at /usr/local/libexec/fastenv/fastenv-ns (see crates/fastenv docs).\n\
 \n\
 # Then verify as the core user:\n\
-#   sudo -u {core} ccsd-ctl install check --service-uid <uid of {service}> --store-dir {st} --socket {sock}\n",
-        ccsd = ccsd.display(),
-        shipper = ccsd.with_file_name("ccsd-audit-shipper").display(),
+#   sudo -u {core} {ctl} install check --service-uid <uid of {service}> --store-dir {st} --socket {sock}{check_shipper}\n\
+\n\
+# Seal host: the program the seal service runs must pass no-writable-executables too.\n\
+# This needs no store, socket or service user. Verify there as the seal service's user:\n\
+#   sudo -u <seal service user> {ctl} install check-program\n\
+# It checks the program that line runs. If the seal service is another file, add: --program PATH\n",
         sock = socket.display(),
         sk = socket.display(),
     )
