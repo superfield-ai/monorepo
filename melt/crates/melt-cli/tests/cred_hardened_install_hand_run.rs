@@ -9,16 +9,18 @@
 //! NOT COVERED: a store on a disk, a separate machine or kernel for any service, a seal that is not local, and
 //! `melt init-host`. One container is not proof that CCSD is hardened.
 //!
-//! TWO STEPS OF THE OPERATOR are not in the plan, because each socket is bound 0600 with no flag for a group: root gives
-//! the checkpoint store's socket core's group and mode 0660, and core's own socket mode 0660 for the audit verifier.
+//! WHAT THE SERVICES NEED comes from the plan's own text (feature `ccsd-install-plan-prints-every-service-step`): their
+//! socket directory, core's group, the words of core's start line and the shipper file's field. The plan prints the lines
+//! that open the checkpoint store's socket and core's as comments, because they work only after a bind. The test takes
+//! them from there and runs them as root.
 //!
 //! The tests are `#[ignore]` and are declared in `ci/not-run-in-ci.tsv`. `cred_hardened_install_hand_run.sh` starts the
 //! throwaway container and runs them as its root on one thread. They change users and `/usr/local/bin/melt`, so they
 //! refuse to run without the variable the driver sets.
 //!
 //! Defeat runs, by hand: make `root_program` in `ccsd/crates/core/src/install.rs` accept a file of the core user, and
-//! `a_melt_that_core_owns_...` fails. Leave out the two `--sink-uid` shipper arguments below, and the acknowledged
-//! sequence stays 0. Start the container with a core limit above 0, and the ten `met` lines fail.
+//! `a_melt_that_core_owns_...` fails. Make the plan leave out its `usermod` line, or the `chmod` line of core's
+//! socket, and `a_hardened_core_serves_an_import_...` fails. Start the container with a core limit above 0, and the ten `met` lines fail.
 
 use std::fs::Permissions;
 use std::io::Write;
@@ -36,6 +38,8 @@ const MELT: &str = "/usr/local/bin/melt";
 /// The nosuid, nodev, noexec mount, and the one without noexec.
 const GOOD: &str = "/srv/ccsd";
 const EXEC: &str = "/srv/ccsd-exec";
+/// The services' socket directory, which the plan makes. Every test uses it.
+const RUN: &str = "/w/run";
 
 const ALL_MET: &str = "core-service-uids: met
 store-dir-owner-mode: met
@@ -88,12 +92,12 @@ impl Account {
         }
     }
 
-    /// `melt ARGS` as this user, with no capability it could hold or gain. `groups` are the supplementary groups.
-    fn melt(self, groups: &str, args: &[String]) -> Command {
+    /// `melt ARGS` as this user, with the groups of the user database and no capability it could hold or gain.
+    fn melt(self, args: &[String]) -> Command {
         let mut cmd = Command::new("setpriv");
         cmd.args(["--reuid", &self.uid.to_string()])
             .args(["--regid", &self.gid.to_string()])
-            .args(["--groups", groups])
+            .arg("--init-groups")
             .args(["--inh-caps=-all", "--ambient-caps=-all"])
             .args(["--bounding-set=-all", "--no-new-privs", MELT])
             .args(args)
@@ -138,6 +142,8 @@ struct Host {
     core: Account,
     service: Account,
     planned: Place,
+    /// What the plan printed, with the service user's UID in place of `<uid of ccsd-svc>`.
+    plan: String,
 }
 
 /// Copies `melt` and runs the plan's lines, once for all tests.
@@ -188,6 +194,18 @@ fn host() -> &'static Host {
                 "cred",
                 "--ctl-arg",
                 "ctl",
+                "--seal-socket",
+                &format!("{RUN}/seal.sock"),
+                "--audit-sink-socket",
+                &format!("{RUN}/sink.sock"),
+                "--audit-verifier-socket",
+                &format!("{RUN}/verifier.sock"),
+                "--checkpoint-socket",
+                &format!("{RUN}/checkpoint.sock"),
+                "--audit-shipper-arg",
+                "cred",
+                "--audit-shipper-arg",
+                "audit-shipper",
             ],
         );
         let lines = plan
@@ -197,10 +215,12 @@ fn host() -> &'static Host {
             root("sh", &["-ec", line]);
             println!("plan line, exit 0: {line}");
         }
+        let service = Account::of("ccsd-svc");
         Host {
             core: Account::of("ccsd"),
-            service: Account::of("ccsd-svc"),
+            service,
             planned,
+            plan: plan.replace("<uid of ccsd-svc>", &service.uid.to_string()),
         }
     })
 }
@@ -220,12 +240,38 @@ impl Host {
         }
     }
 
-    fn core(&self, args: &[String]) -> Command {
-        self.core.melt(&self.core.gid.to_string(), args)
+    /// The plan's comment lines under `heading`, without their `#`.
+    fn printed(&self, heading: &str) -> Vec<&str> {
+        let mut lines = self.plan.lines().skip_while(|l| !l.starts_with(heading));
+        assert!(lines.next().is_some(), "no {heading:?}: {}", self.plan);
+        let found: Vec<&str> = lines.map_while(|l| l.strip_prefix("#   ")).collect();
+        assert!(
+            !found.is_empty(),
+            "no line under {heading:?}: {}",
+            self.plan
+        );
+        found
+    }
+
+    /// Runs the plan's comment lines under `heading` as the operator, after the bind they wait for.
+    fn run_printed(&self, heading: &str) {
+        for line in self.printed(heading) {
+            root("sh", &["-ec", line]);
+            println!("plan comment line, exit 0: {line}");
+        }
+    }
+
+    /// The words the plan's start line has after its socket: what the services need of core.
+    fn start_words(&self) -> &str {
+        let line = after(&self.plan, "ExecStart=");
+        after(
+            line,
+            &format!(" --socket {} ", self.planned.socket.display()),
+        )
     }
 
     fn check(&self, p: &Place) -> Output {
-        self.core(&words(&format!(
+        self.core.melt(&words(&format!(
             "cred ctl install check --service-uid {} --store-dir {} --socket {} --audit-shipper-bin {MELT}",
             self.service.uid,
             p.store.display(),
@@ -333,40 +379,38 @@ struct Services {
 }
 
 impl Services {
-    /// `/w/NAME` holds the logs, `core/` (core's own files), `svc/` (the service user's own files) and `run/` (the
-    /// sockets, a directory that core can only enter).
+    /// `/w/NAME` holds the logs, `core/` (core's own files) and `svc/` (the service user's own files).
     fn start(h: &Host, name: &str) -> Services {
         let dir = Path::new("/w").join(name);
         let (core, svc) = (h.core, h.service);
         std::fs::create_dir(&dir).unwrap();
-        let (own, run) = (dir.join("svc"), dir.join("run"));
+        let own = dir.join("svc");
         svc.dir(&own, svc.gid, 0o700);
         for d in ["seal", "sink", "head"] {
             svc.dir(&own.join(d), svc.gid, 0o700);
         }
         svc.file(&own.join("checkpoint.seed"), CHECKPOINT_SEED);
         svc.file(&own.join("receipt.seed"), RECEIPT_SEED);
-        svc.dir(&run, core.gid, 0o710);
         let conf = dir.join("core");
         core.dir(&conf, core.gid, 0o700);
         core.file(&conf.join("publisher.seed"), PUBLISHER_SEED);
+        let field = h
+            .printed("# The --audit-shipper file needs this field:")
+            .join(",");
         core.file(
             &conf.join("shipper.json"),
-            &serde_json::json!({
-                "uid": core.uid,
-                "verifier_uid": svc.uid,
-                "sink_socket": run.join("sink.sock"),
-                "verifier_socket": run.join("verifier.sock"),
-            })
-            .to_string(),
+            &format!(
+                r#"{{"uid":{},"sink_socket":"{RUN}/sink.sock","verifier_socket":"{RUN}/verifier.sock",{field}}}"#,
+                core.uid
+            ),
         );
 
         let start = |role: &'static str, args: String| {
             let mut all = words(&format!("cred {role}"));
             all.extend(words(&args));
-            Process::start(role, &dir, svc.melt(&core.gid.to_string(), &all))
+            Process::start(role, &dir, svc.melt(&all))
         };
-        let (o, r) = (own.display(), run.display());
+        let (o, r) = (own.display(), RUN);
         let mut seal = start(
             "seal-service",
             format!(
@@ -396,8 +440,7 @@ impl Services {
             ),
         );
         let checkpoint_key = after(&checkpoint.ready("ready"), "key ").to_string();
-        svc.give(&run.join("checkpoint.sock"), core.gid, 0o660);
-        println!("operator: gave checkpoint.sock core's group and mode 0660");
+        h.run_printed("# Run as root each time the checkpoint store has bound its socket:");
         // It reads the audit keys from core's socket, which the start of core makes.
         let mut verifier = start(
             "audit-verifier",
@@ -421,19 +464,18 @@ impl Services {
         let (core, svc, d) = (h.core.uid, h.service.uid, self.dir.display());
         let args = words(&format!(
             "cred core --profile hardened --create-store --store {} --socket {} --service-uid {svc} \
-             --allow-uid {core} --allow-uid {svc} --admin {core} \
-             --seal-service {d}/run/seal.sock --seal-service-key {} \
-             --checkpoint-socket {d}/run/checkpoint.sock --checkpoint-key {} \
+             --allow-uid {core} --admin {core} \
+             --seal-service {RUN}/seal.sock --seal-service-key {} \
+             --checkpoint-socket {RUN}/checkpoint.sock --checkpoint-key {} \
              --checkpoint-publisher-seed-file {d}/core/publisher.seed --checkpoint-hardened \
-             --receipt-issuer-key {RECEIPT_KEY_ID}:{RECEIPT_KEY} --audit-shipper {d}/core/shipper.json \
-             --audit-shipper-bin {MELT} --audit-shipper-arg cred --audit-shipper-arg audit-shipper \
-             --audit-shipper-arg --sink-uid --audit-shipper-arg {svc}",
+             --receipt-issuer-key {RECEIPT_KEY_ID}:{RECEIPT_KEY} --audit-shipper {d}/core/shipper.json {}",
             p.store.display(),
             p.socket.display(),
             self.seal_key,
             self.checkpoint_key,
+            h.start_words(),
         ));
-        Process::start("core", &self.dir, h.core(&args))
+        Process::start("core", &self.dir, h.core.melt(&args))
     }
 }
 
@@ -509,10 +551,7 @@ fn check_program_is_met_for_the_service_user() {
     let h = host();
     let o = h
         .service
-        .melt(
-            &h.service.gid.to_string(),
-            &words("cred ctl install check-program"),
-        )
+        .melt(&words("cred ctl install check-program"))
         .output()
         .unwrap();
     println!("{}", text(&o));
@@ -541,9 +580,7 @@ fn a_hardened_core_serves_an_import_publishes_a_checkpoint_and_gets_a_receipt() 
             "{set}"
         );
     }
-    // The verifier reads the audit keys here, and the check allows this mode.
-    std::fs::set_permissions(&h.planned.socket, Permissions::from_mode(0o660)).unwrap();
-    println!("operator: gave core.sock mode 0660");
+    h.run_printed("# Run as root each time core listens.");
 
     let store_id = after(&log, "with store id ").to_string();
     let head = services
@@ -558,7 +595,8 @@ fn a_hardened_core_serves_an_import_publishes_a_checkpoint_and_gets_a_receipt() 
         h.core.uid
     );
     let mut ctl = h
-        .core(&words(&import))
+        .core
+        .melt(&words(&import))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

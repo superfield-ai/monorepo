@@ -464,6 +464,93 @@ pub struct PlanPrograms<'a> {
     pub ctl_args: &'a [String],
 }
 
+/// The sockets of the services core uses, for the set-up each one needs (ADR
+/// 0030, "The set-up the services need"). A service that is
+/// `None` adds nothing to the plan.
+#[derive(Clone, Copy, Default)]
+pub struct PlanServices<'a> {
+    pub seal: Option<&'a Path>,
+    pub sink: Option<&'a Path>,
+    pub verifier: Option<&'a Path>,
+    pub checkpoint: Option<&'a Path>,
+    /// Words that start the audit shipper in its program. They need `sink`.
+    pub shipper_args: &'a [String],
+}
+
+impl PlanServices<'_> {
+    /// The words core's start line needs for these services.
+    fn start_words(&self, service: &str, shipper: &str) -> String {
+        let mut s = String::new();
+        if self.verifier.is_some() {
+            let _ = write!(s, " --allow-uid <uid of {service}>");
+        }
+        if self.sink.is_some() {
+            let _ = write!(s, " --audit-shipper-bin {shipper}");
+            for w in self.shipper_args {
+                let _ = write!(s, " --audit-shipper-arg {w}");
+            }
+            let _ = write!(
+                s,
+                " --audit-shipper-arg --sink-uid --audit-shipper-arg <uid of {service}>"
+            );
+        }
+        s
+    }
+
+    /// The block of commands, and of the comment lines to run after a bind.
+    fn block(&self, core: &str, service: &str, socket: &Path) -> String {
+        let mut dirs: Vec<&Path> = Vec::new();
+        for p in [self.seal, self.sink, self.verifier, self.checkpoint] {
+            if let Some(d) = p.and_then(Path::parent).filter(|d| !dirs.contains(d)) {
+                dirs.push(d);
+            }
+        }
+        let mut s = String::new();
+        if dirs.is_empty() {
+            return s;
+        }
+        let _ = writeln!(
+            s,
+            "# services: {service} makes its sockets in a directory of its own, and core's group may enter it"
+        );
+        for d in dirs {
+            let _ = writeln!(
+                s,
+                "install -d -o {service} -g {core} -m 0710 {}",
+                d.display()
+            );
+        }
+        if self.seal.or(self.sink).or(self.verifier).is_some() {
+            let _ = writeln!(
+                s,
+                "# This lasts: every process of {service} is in core's group, so keep core's files closed to it\n\
+usermod -a -G {core} {service}"
+            );
+        }
+        if let Some(p) = self.checkpoint {
+            let _ = writeln!(
+                s,
+                "# Run as root each time the checkpoint store has bound its socket:\n\
+#   chown {service}:{core} {p}\n\
+#   chmod 0660 {p}",
+                p = p.display()
+            );
+        }
+        if self.verifier.is_some() {
+            let _ = writeln!(
+                s,
+                "# Run as root each time core listens. The verifier reads the audit keys there:\n\
+#   chmod 0660 {}\n\
+# The --audit-shipper file needs this field:\n\
+#   \"verifier_uid\": <uid of {service}>",
+                socket.display()
+            );
+        }
+        s.push('\n');
+        s
+    }
+}
+
 /// A program and its words, as one command line.
 fn command_line(program: &str, words: &[String]) -> String {
     let mut s = program.to_string();
@@ -481,6 +568,7 @@ pub fn plan(
     store: &Path,
     socket: &Path,
     programs: &PlanPrograms,
+    services: &PlanServices,
 ) -> String {
     let sock_dir = socket.parent().unwrap_or(Path::new("."));
     let (st, sd) = (store.display(), sock_dir.display());
@@ -501,6 +589,8 @@ pub fn plan(
     };
     let start = command_line(&ccsd, programs.ccsd_args);
     let ctl = command_line(programs.ctl, programs.ctl_args);
+    let start_words = services.start_words(service, &shipper);
+    let service_block = services.block(core, service, socket);
     // `install check` looks beside itself for a shipper it is not given.
     let check_shipper = if programs.shipper.is_some() {
         format!(" --audit-shipper-bin {shipper}")
@@ -546,11 +636,12 @@ chmod 0755 {files}\n\
 #   AmbientCapabilities=\n\
 #   NoNewPrivileges=yes\n\
 #   ReadWritePaths={st} {sd}\n\
-#   ExecStart={start} --profile hardened --service-uid <uid of {service}> --store {st} --socket {sock}\n\
+#   ExecStart={start} --profile hardened --service-uid <uid of {service}> --store {st} --socket {sock}{start_words}\n\
 \n\
 # egress-launcher: children run under fastenv-ns, already built by this repository.\n\
 # Install it as root at /usr/local/libexec/fastenv/fastenv-ns (see crates/fastenv docs).\n\
 \n\
+{service_block}\
 # Then verify as the core user:\n\
 #   sudo -u {core} {ctl} install check --service-uid <uid of {service}> --store-dir {st} --socket {sock}{check_shipper}\n\
 \n\
