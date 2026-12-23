@@ -189,6 +189,7 @@ pub fn follow(op: &str) -> &'static [Hint] {
         | "tickets.request_withdrawal" => &[Hint { op: "tickets.read", when: "read the ticket again: its revision changed" }],
         "tickets.close" => &[Hint { op: "tickets.list", when: "the tickets that are still open" }],
         "tickets.write_set" | "tickets.overlaps" | "ci.memory" => &[
+            Hint { op: "ci.memory_log", when: "the project's whole shadow log: every step, predicted against what happened" },
             Hint { op: "queue.enter", when: "when the branch is ready to land" },
             Hint { op: "tickets.read", when: "the ticket itself" },
         ],
@@ -235,7 +236,13 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "ci.submit", when: "run it on a commit: workflow_version is the digest" },
             Hint { op: "workflows.list", when: "every registered version" },
         ],
+        "ci.memory_log" => &[
+            Hint { op: "workflows.register", when: "register a version whose steps declare inputs: only such a step is predicted" },
+            Hint { op: "ci.memory", when: "what one ticket's change affects" },
+            Hint { op: "ci.runs", when: "the runs themselves" },
+        ],
         "ci.runs" => &[
+            Hint { op: "ci.memory_log", when: "what CI memory predicted for each step of these runs, and whether it was right" },
             Hint { op: "requests.get", when: "one run, by its request_id" },
             Hint { op: "requests.logs", when: "its logs" },
             Hint { op: "queue.candidate", when: "whether a run can land a ticket" },

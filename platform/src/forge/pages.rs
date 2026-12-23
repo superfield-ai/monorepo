@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::api::{self, Effect};
 use super::build_cache::StoreStats;
 use super::ci::RunRow;
+use super::ci_memory::{Predictions, StepRow};
 use super::code::{BranchRow, CommitRow, SHORT_ID_LEN};
 use super::queue::{Question, QueueEntry};
 use super::tickets::{Ticket, TicketDetail, DEFAULT_TEMPLATE_FIELDS};
@@ -88,6 +89,38 @@ pub const CI: ReadOnlyPageModel = ReadOnlyPageModel {
                 field("view", "result"),
             ],
         },
+        // CI memory in shadow (forge plan §4.6): flowd's log, step by step. Every check still runs.
+        EntityModel {
+            name: "MemoryStep",
+            read_operation: "ci.memory_log",
+            fields: &[
+                field("commit", "commit"),
+                field("step_id", "step"),
+                field("predicted", "predicted"),
+                field("outcome", "outcome"),
+                field("seconds", "seconds"),
+                field("why", "why"),
+                field("read", "read"),
+            ],
+        },
+        EntityModel {
+            name: "MemoryTotals",
+            read_operation: "ci.memory_log",
+            fields: &[
+                field("mode", "mode"),
+                field("steps", "steps"),
+                field("predicted_reuse", "predicted reuse"),
+                field("hits", "hits"),
+                field("misses", "misses"),
+                field("saved_seconds", "seconds a reuse would have saved"),
+                field("clean_days", "clean days of 14"),
+            ],
+        },
+        EntityModel {
+            name: "MemoryApproval",
+            read_operation: "ci.memory_log",
+            fields: &[field("missing", "before any check may be skipped")],
+        },
     ],
     views: &[
         ViewModel {
@@ -102,6 +135,27 @@ pub const CI: ReadOnlyPageModel = ReadOnlyPageModel {
             title: "runs",
             entity: "Run",
             columns: &["request_id", "commit_short_id", "commit_subject", "view"],
+            opens: None,
+        },
+        ViewModel {
+            id: "memory",
+            title: "ci memory, in shadow: every check still runs",
+            entity: "MemoryTotals",
+            columns: &["mode", "steps", "predicted_reuse", "hits", "misses", "saved_seconds", "clean_days"],
+            opens: None,
+        },
+        ViewModel {
+            id: "memory_steps",
+            title: "predicted against what happened, newest run first",
+            entity: "MemoryStep",
+            columns: &["commit", "step_id", "predicted", "outcome", "seconds", "why", "read"],
+            opens: None,
+        },
+        ViewModel {
+            id: "memory_approval",
+            title: "the approval rule",
+            entity: "MemoryApproval",
+            columns: &["missing"],
             opens: None,
         },
     ],
@@ -494,7 +548,14 @@ pub struct PageRows {
     pub landed: Option<Answer<Vec<LandedRow>>>,
     pub questions: Option<Answer<Vec<Question>>>,
     pub store: Option<Answer<StoreStats>>,
+    /// flowd's shadow log of the project's runs (`ci.memory_log`).
+    pub memory: Option<Answer<Predictions>>,
 }
+
+/// The most steps of the log the CI page prints.
+const MEMORY_STEPS_SHOWN: usize = 60;
+/// The longest cell of the log on the CI page.
+const MEMORY_CELL: usize = 96;
 
 fn rows<T>(
     answer: &Option<Answer<Vec<T>>>,
@@ -574,6 +635,42 @@ impl PageRows {
             "questions" => rows(&self.questions, |q| {
                 vec![q.ticket.clone(), q.path.clone(), short(&q.term)]
             }),
+            "memory" => rows(&self.memory.clone().map(|a| a.map(|p| vec![p])), |p| {
+                let t = p.totals();
+                let clean = p.approval.as_ref().map(|a| a.by_declared_inputs.clean_secs.max(a.counted.clean_secs));
+                vec![
+                    p.mode().to_string(),
+                    t.steps.to_string(),
+                    t.predicted_reuse.to_string(),
+                    t.hits.to_string(),
+                    t.misses.to_string(),
+                    (t.saved_millis / 1000).to_string(),
+                    clean.map_or("not stated".to_string(), |s| format!("{:.2}", s as f64 / 86_400.0)),
+                ]
+            }),
+            "memory_steps" => {
+                let steps = self.memory.clone().map(|a| {
+                    a.map(|p| p.step_rows().into_iter().take(MEMORY_STEPS_SHOWN).collect())
+                });
+                let cell = |text: &str| text.chars().take(MEMORY_CELL).collect::<String>();
+                rows(&steps, |s: &StepRow| {
+                    vec![
+                        s.commit.clone(),
+                        s.step_id.clone(),
+                        s.predicted.to_string(),
+                        s.outcome.to_string(),
+                        s.millis.map_or("-".to_string(), |m| format!("{:.1}", m as f64 / 1000.0)),
+                        cell(&s.why),
+                        cell(&s.read),
+                    ]
+                })
+            }
+            "memory_approval" => {
+                let missing = self.memory.clone().map(|a| {
+                    a.map(|p| p.approval.map(|a| a.missing).unwrap_or_default())
+                });
+                rows(&missing, |m: &String| vec![m.chars().take(2 * MEMORY_CELL).collect()])
+            }
             "cache" => rows(&self.store.clone().map(|a| a.map(|s| vec![s])), |s| {
                 vec![
                     s.bytes.to_string(),

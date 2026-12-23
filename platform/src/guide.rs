@@ -254,6 +254,7 @@ fn build(
     doc["wizard"] = wizard.into();
     doc["coming_back"] = coming_back();
     doc["ci"] = ci_how_to(facts, origin);
+    doc["ci_memory"] = ci_memory_how_to(facts);
     doc["services"] = services(facts, origin).into();
     doc["faq"] = faq(facts).into();
     doc["not_available"] = not_available(facts).into();
@@ -538,10 +539,10 @@ const SERVICES: &[Service] = &[
     },
     Service {
         name: "CI memory",
-        purpose: "What a ticket's change affects, and what would be predicted to pass again. It is a read: every check still runs.",
-        operations: &["ci.memory"],
-        example: "curl -sS -H \"Authorization: Bearer $TOKEN\" {origin}/v1/projects/$PROJECT/tickets/say-hello/checks",
-        page: None,
+        purpose: "CI should run only when behavior could have changed. Today it is in shadow: the server predicts, for every step of every run, whether an earlier result would have stood, the step runs anyway, and the prediction is compared with what happened. ci.memory_log is the project's whole log with the hits, the misses, the time a reuse would have saved and the state of the rule that would let a check be skipped. ci.memory is one ticket: what its change touches and what was predicted for its head commit. No check is skipped, and no call of yours turns that on: it needs 14 days of predictions with no miss and the owner's approval. A step is predicted only when its flow file declares inputs: for it. The guide's section ci_memory says how to build a project for it.",
+        operations: &["ci.memory_log", "ci.memory"],
+        example: "curl -sS -H \"Authorization: Bearer $TOKEN\" {origin}/v1/projects/$PROJECT/ci/memory",
+        page: Some("{origin}/projects/<project_id>/ci, under the runs"),
     },
     Service {
         name: "Build cache",
@@ -719,6 +720,57 @@ fn ci_how_to(facts: &Facts, origin: &str) -> Value {
         "names_the_workflow": "ci.submit takes exactly one of workflow_version (a registered version, the usual way) and workflow_digest (a pinned execution manifest, for a server with no registry). Both together answer workflow_named_twice.",
         "calls": steps,
         "example": format!("VERSION=$(curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -H \"Idempotency-Key: $(python3 -c 'import uuid;print(uuid.uuid4())')\" -d \"$(python3 -c 'import json,sys;print(json.dumps({{\"name\":\"check\",\"path\":\"{EXAMPLE_FLOW_PATH}\",\"file\":open(sys.argv[1]).read()}}))' {EXAMPLE_FLOW_PATH})\" {origin}/v1/projects/$PROJECT/workflows | python3 -c 'import sys,json;print(json.load(sys.stdin)[\"workflow\"][\"digest\"])')\ncurl -sS -X POST -H \"Authorization: Bearer $TOKEN\" {origin}/v1/projects/$PROJECT/services/ci/enable\ncurl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -H \"Idempotency-Key: $(python3 -c 'import uuid;print(uuid.uuid4())')\" -d \"{{\\\"repository\\\":\\\"$REPOSITORY\\\",\\\"commit_sha\\\":\\\"$(git rev-parse HEAD)\\\",\\\"operation\\\":\\\"test\\\",\\\"workflow_version\\\":\\\"$VERSION\\\"}}\" {origin}/v1/ci/runs"),
+    })
+}
+
+// ---- CI memory: how to build a project for it ----
+
+/// A flow file whose steps declare their inputs. It ran on the development host's demo (`evidence/ci-memory`).
+pub const MEMORY_FLOW_FILE: &str = "name: check\nsteps:\n  - id: words\n    run: \"grep -q 'def count_words' src/wordcount.py && grep -q count_words tests/test_wordcount.py\"\n    inputs: [src/, tests/]\n  - id: docs\n    run: \"grep -q '^# ' README.md\"\n    inputs: [README.md]\n  - id: layout\n    run: \"test -f README.md && test -d src && test -d tests\"\n";
+
+// Plan: platform-forge-ci-memory (forge plan §4.6); checklist "Next, in order" item 2.
+// Intent: an agent learns what CI memory is, that it skips nothing today, and how to write steps it can predict.
+// Approach: fixed text. The rules are flowd's (`ctl/crates/flowd/src/check_reuse_inputs.rs`) and FastEnv's
+//           (`crates/fastenv/src/forge_ci/step_reads.rs`), said in the agent's terms.
+// Status: implemented, compile only, untested. The example ran on the development host's demo.
+fn ci_memory_how_to(facts: &Facts) -> Value {
+    let known = Known::default();
+    let call = |op: &'static str, when: &'static str| next::step(&h(op, when), &known, facts.forge);
+    let calls: Vec<Value> = [
+        call("workflows.register", "Register a flow file whose steps declare inputs:. A changed file is a new version, and a new version starts with no earlier run."),
+        call("queue.set_landing_workflow", "Make that version the landing workflow, so the queue's own runs are predicted too."),
+        call("ci.memory_log", "Read every step of the newest runs: predicted, read, outcome, the counts and the approval rule."),
+        call("ci.memory", "Read one ticket: what its change touches and the prediction for its head commit."),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    json!({
+        "what_it_is": "For every step of every run the server writes down, before the step runs, whether an earlier result would have stood for it, and why. The step runs anyway. When it ends, the server writes what the step read in its checkout, how long it ran, and whether the prediction held. This is shadow mode: nothing is skipped, nothing is cheaper, and a prediction is a log and never proof.",
+        "when_a_step_is_predicted_reusable": [
+            "its flow file declares inputs: for it",
+            "an earlier run of the same workflow version passed that step on the same declared inputs: the same files under those paths, with the same content and modes",
+            "that earlier run's read record shows no file opened outside the declared inputs and no file that the commit does not hold",
+            "no earlier miss of that step is open",
+        ],
+        "declare_inputs": {
+            "rule": "inputs is a list of paths of the checkout. A folder ends in a slash and covers everything under it. ./ is the whole checkout. No wildcard, no absolute path, no '..'. The declaration says: this step's result depends on these paths, on its command and on the image, and on nothing else. That includes what the step only tests for: a file's name, its size or whether it exists. The server cannot see those reads, so it trusts the declaration and tests it in shadow.",
+            "example_flow_file": MEMORY_FLOW_FILE,
+            "what_the_example_shows": "A change of README.md alone predicts words reusable and docs to run. A change under src/ predicts docs reusable and words to run. A change of any other file predicts both reusable. layout declares nothing, so it is never predicted and always runs.",
+        },
+        "build_your_project_so_it_works": [
+            "Small steps. One step per thing that can break on its own: a step that runs everything depends on everything and is never reusable.",
+            "Declare every path the step reads or tests for. An undeclared read that the server sees voids the record. One it cannot see, such as test -f, can cause a miss.",
+            "Write nothing into the checkout. A step that changes its checkout has no usable record. Write to /tmp.",
+            "Do not read what an earlier step wrote. Such a file is not in the commit, so the record is not usable.",
+            "No clock, no random number, no network in a step that declares inputs. Nothing can observe those.",
+            "Keep the flow file stable. Predictions are per workflow version, and every edit of the file is a new version.",
+            "A new, removed or renamed file under a declared folder changes the inputs, and the step runs.",
+        ],
+        "a_miss": "A step that fails where a reuse was predicted is a miss. The log names what the server can say about its cause, such as files that changed outside the declared inputs. A miss stops predictions for that step. Only whoever runs this server clears it. Fix the declaration, register the new version, and the new version starts clean.",
+        "what_is_not_recorded": "The read record holds the files a step opened and the folders it listed, in its checkout. It does not hold a stat, an existence test or a failed lookup, files of the image, the clock or random numbers. A step run on a runner that writes no record is never a source for a prediction.",
+        "when_a_check_may_be_skipped": "Never today. The rule of this product: at least 14 days of predictions with no miss, then the owner's written approval, on a protected runner. ci.memory_log shows each of those under approval, with what is missing. Nothing you call changes it.",
+        "calls": calls,
     })
 }
 
@@ -907,6 +959,32 @@ fn as_markdown(doc: &Value) -> String {
         md_step(&mut out, step);
     }
     out.push_str(&format!("\nExample:\n\n```sh\n{}\n```\n\n", text(&ci["example"])));
+    out.push_str("## CI memory: predictions in shadow\n\n");
+    let memory = &doc["ci_memory"];
+    out.push_str(&format!("{}\n\n", text(&memory["what_it_is"])));
+    out.push_str("A step is predicted reusable when all of this holds:\n\n");
+    for line in memory["when_a_step_is_predicted_reusable"].as_array().into_iter().flatten() {
+        out.push_str(&format!("- {}\n", text(line)));
+    }
+    out.push_str(&format!(
+        "\n**Declared inputs.** {}\n\n```yaml\n{}```\n\n{}\n\nBuild your project so it works:\n\n",
+        text(&memory["declare_inputs"]["rule"]),
+        text(&memory["declare_inputs"]["example_flow_file"]),
+        text(&memory["declare_inputs"]["what_the_example_shows"])
+    ));
+    for line in memory["build_your_project_so_it_works"].as_array().into_iter().flatten() {
+        out.push_str(&format!("- {}\n", text(line)));
+    }
+    out.push_str(&format!(
+        "\n**A miss.** {}\n\n**Not recorded.** {}\n\n**Skipping.** {}\n\n",
+        text(&memory["a_miss"]),
+        text(&memory["what_is_not_recorded"]),
+        text(&memory["when_a_check_may_be_skipped"])
+    ));
+    for step in memory["calls"].as_array().into_iter().flatten() {
+        md_step(&mut out, step);
+    }
+    out.push('\n');
     out.push_str("## Coming back\n\n");
     let back = &doc["coming_back"];
     out.push_str(&format!("{}\n\n", text(&back["first"])));

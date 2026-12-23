@@ -437,21 +437,72 @@ fn workflow_json(held: &HeldWorkflow) -> Value {
 }
 
 fn prediction_json(run: &PredictedRun) -> Value {
+    let texts = |list: &[String]| list.iter().map(|b| scrubbed(b)).collect::<Vec<_>>();
+    let earlier = |r: &ci_memory::EarlierRun| json!({ "execution_id": r.execution_id, "commit": short(&r.source_oid) });
     let checks: Vec<Value> = run
         .checks
         .iter()
         .map(|c| {
-            json!({
+            let mut check = json!({
                 "step_id": c.step_id, "runs": true,
-                "would_reuse": c.would_reuse.as_ref().map(|r| json!({
-                    "execution_id": r.execution_id, "commit": short(&r.source_oid),
-                })),
-                "runs_because": c.because.iter().map(|b| scrubbed(b)).collect::<Vec<_>>(),
+                "would_reuse": c.would_reuse.as_ref().map(earlier),
+                "runs_because": texts(&c.because),
                 "passed": c.passed, "miss": c.miss,
-            })
+                "predicted": if c.predicted_reuse() { "reuse" } else { "run" },
+            });
+            // A run of a registered workflow version: the prediction from the step's declared inputs.
+            if let Some(i) = &c.inputs {
+                check["by_declared_inputs"] = json!({
+                    "declared": i.declared, "prediction": i.prediction, "because": texts(&i.because),
+                    "source": i.source.as_ref().map(earlier), "changed_inputs": i.changed,
+                    "outcome": i.outcome, "millis": i.millis, "miss_cause": texts(&i.miss_cause),
+                    "read": i.reads.as_ref().map(|r| json!({
+                        "paths": r.paths, "path_count": r.path_count, "gaps": r.gaps,
+                        "outside_declared": r.outside_declared, "not_in_commit": r.not_in_commit,
+                        "usable_for_a_later_prediction": r.usable,
+                        "unusable_because": texts(&r.unusable_because),
+                    })),
+                });
+            }
+            check
         })
         .collect();
-    json!({ "execution_id": run.execution_id, "decided_at": run.decided_at, "checks": checks })
+    json!({
+        "execution_id": run.execution_id, "commit": short(&run.source_oid), "decided_at": run.decided_at,
+        "workflow_version": run.workflow_version, "not_pinned": texts(&run.not_pinned), "checks": checks,
+    })
+}
+
+/// `ci.memory_log`: flowd's shadow log of a project with its counts and the state of the approval rule. Platform
+/// counts what flowd logged and decides nothing from it.
+fn memory_log_json(p: &ci_memory::Predictions) -> Value {
+    let t = p.totals();
+    let sample = |s: &ci_memory::SampleState| json!({
+        "comparisons": s.comparisons, "hits": s.hits, "misses": s.misses,
+        "first_at": s.first_at, "last_at": s.last_at,
+        "clean_days": format!("{:.2}", s.clean_secs as f64 / 86_400.0), "days_asked": 14,
+        "saved_seconds": s.hit_millis / 1000,
+    });
+    let approval = p.approval.as_ref().map(|a| json!({
+        "enforced": a.enforced,
+        "rule": "A reuse counts only after a shadow sample of at least 14 days with no miss and the owner's approval of that sample, written in flowd's policy. Until then every check runs.",
+        "counted_by_the_rule": sample(&a.counted),
+        "by_declared_inputs": sample(&a.by_declared_inputs),
+        "missing": a.missing.iter().map(|m| scrubbed(m)).collect::<Vec<_>>(),
+    }));
+    json!({
+        "mode": p.mode(),
+        "every_check_still_runs": !p.enforces(),
+        "totals": {
+            "runs": t.runs, "steps": t.steps, "predicted_reuse": t.predicted_reuse, "hits": t.hits,
+            "misses": t.misses, "ran_with_no_reuse_predicted": t.ran, "pending": t.pending,
+            "seconds_a_reuse_would_have_saved": t.saved_millis / 1000, "seconds_run": t.ran_millis / 1000,
+        },
+        "approval": approval,
+        "runs": p.runs.iter().map(prediction_json).collect::<Vec<_>>(),
+        "older_runs_left_out": p.more, "unreadable": p.unreadable,
+        "how_to_read": "predicted is what flowd said before the step ran: reuse means an earlier result would have stood. The step ran anyway. hit: predicted reuse, and the step passed. miss: predicted reuse, and the step failed, which stops predictions for that step until an operator clears it. A step is predicted only when its flow file declares inputs: for it.",
+    })
 }
 
 fn policy_json(policy: QueuePolicy) -> Value {
@@ -869,6 +920,12 @@ impl Forge {
                 json!({ "workflow": workflow_json(&held) })
             }
             "ci.memory" => self.memory(who, project, ticket)?,
+            "ci.memory_log" => {
+                let predictions = self.plan(project)
+                    .and_then(|plan| plan.predictions(project))
+                    .map_err(refusal)?;
+                memory_log_json(&predictions)
+            }
             "tickets.list" => {
                 let list = self.tickets(project, after, limit).map_err(refusal)?;
                 let rows: Vec<Value> = list.rows.iter().map(ticket_json).collect();
@@ -2082,6 +2139,12 @@ impl Forge {
                 );
                 let runs = self.runs(&project, after, DEFAULT_ROWS)?;
                 rows.runs = Some(shown(&mut nav, "more runs", "after", Ok(runs)));
+                // CI memory in shadow: flowd's log of this project. A project with no log prints why.
+                rows.memory = Some(
+                    self.plan(&project)
+                        .and_then(|plan| plan.predictions(&project))
+                        .map_err(printable),
+                );
             }
             "tickets" => {
                 let list = self.tickets(&project, after, MAX_ROWS);

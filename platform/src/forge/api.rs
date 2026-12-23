@@ -173,6 +173,14 @@ pub const OPERATIONS: &[ForgeOp] = &[
         GIT_READ,
         "What a ticket's change affects, by Sharp, and what flowd predicts in shadow. Every check still runs.",
     ),
+    read(
+        "ci.memory_log",
+        "ci",
+        "/v1/projects/:id/ci/memory",
+        "ci_memory::Predictions::step_rows",
+        GIT_READ,
+        "CI memory in shadow, for every step of the project's newest runs: what was predicted, what the step read, what running it said, the hits and misses, the time a reuse would have saved, and the state of the approval rule. Every check still runs.",
+    ),
     exists(read(
         "ci.run",
         "ci",

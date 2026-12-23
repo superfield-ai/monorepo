@@ -324,15 +324,211 @@ pub struct Predictions {
     pub more: bool,
     /// Records flowd could not read.
     pub unreadable: u32,
+    /// Where the project stands against the rule that turns a reuse on, as flowd states it.
+    #[serde(default)]
+    pub approval: Option<ApprovalState>,
 }
 
-/// The predictions for one run of the pinned gate.
+/// The predictions for one run: of the pinned gate, or of a registered workflow version.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PredictedRun {
     pub execution_id: String,
     pub source_oid: String,
     pub decided_at: u64,
     pub checks: Vec<PredictedCheck>,
+    /// The registered workflow version of the run. Empty for the pinned gate.
+    #[serde(default)]
+    pub workflow_version: String,
+    /// Inputs of the run that are named and not pinned.
+    #[serde(default)]
+    pub not_pinned: Vec<String>,
+}
+
+// Plan: platform-forge-ci-memory (forge plan §4.6); checklist "Next, in order" item 2. The other side is
+//       `ctl/crates/flowd/src/check_reuse_inputs.rs` and `forge_flowd_protocol::forge_host::InputPrediction`.
+// Intent: a reader sees, per run and per step, what flowd predicted, what the step read, and whether that was right.
+// Approach: Platform's own copies of flowd's log types, because it links no ctl crate. Every field has a default, so
+//           a flowd that states less still reads. Platform adds nothing to a prediction and decides nothing from one.
+// Status: prototype. Ran on the forge demo on 23 December 2026, no test.
+/// What flowd predicted for one step from the inputs its flow file declares, and what the step then did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct InputPrediction {
+    pub declared: Vec<String>,
+    pub prediction: String,
+    pub because: Vec<String>,
+    pub source: Option<EarlierRun>,
+    pub changed: Vec<String>,
+    pub reads: Option<SeenReads>,
+    pub millis: Option<u64>,
+    /// `hit`, `miss` or `ran`. `None` until the step ended.
+    pub outcome: Option<String>,
+    pub miss_cause: Vec<String>,
+}
+
+/// What a step was seen to read in its checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SeenReads {
+    pub paths: Vec<String>,
+    pub path_count: u64,
+    pub gaps: Vec<String>,
+    pub outside_declared: Vec<String>,
+    pub not_in_commit: Vec<String>,
+    pub usable: bool,
+    pub unusable_because: Vec<String>,
+}
+
+/// flowd's statement of the approval rule's state (`docs/engineering-strategy.md`, "Enforce stays off").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ApprovalState {
+    pub enforced: bool,
+    pub counted: SampleState,
+    pub by_declared_inputs: SampleState,
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SampleState {
+    pub comparisons: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub first_at: Option<u64>,
+    pub last_at: Option<u64>,
+    pub clean_secs: u64,
+    pub hit_millis: u64,
+}
+
+/// One step of one run in flowd's log, as a page row and an API row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRow {
+    pub execution_id: String,
+    pub commit: String,
+    pub decided_at: u64,
+    pub step_id: String,
+    /// `reuse` or `run`.
+    pub predicted: &'static str,
+    /// `hit`, `miss`, `ran`, or `pending` while the step has no result.
+    pub outcome: &'static str,
+    pub passed: Option<bool>,
+    pub millis: Option<u64>,
+    /// Why, in one line: the run whose result would have stood, or the first reason to run.
+    pub why: String,
+    /// What the step opened, in one line.
+    pub read: String,
+}
+
+/// The counts of a log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogTotals {
+    pub runs: u64,
+    pub steps: u64,
+    pub predicted_reuse: u64,
+    pub hits: u64,
+    pub misses: u64,
+    /// Steps that ran with no reuse predicted.
+    pub ran: u64,
+    pub pending: u64,
+    /// The milliseconds the steps with a hit ran: what a reuse would have saved.
+    pub saved_millis: u64,
+    /// The milliseconds of every step with a known time.
+    pub ran_millis: u64,
+}
+
+impl PredictedCheck {
+    /// Whether flowd predicted that an earlier result would have stood: by an identical tree or by declared inputs.
+    pub fn predicted_reuse(&self) -> bool {
+        self.would_reuse.is_some() || self.inputs.as_ref().is_some_and(|i| i.prediction == "reuse")
+    }
+
+    fn outcome(&self) -> &'static str {
+        match (self.passed, self.predicted_reuse()) {
+            (None, _) => "pending",
+            (Some(true), true) => "hit",
+            (Some(false), true) => "miss",
+            (Some(_), false) => "ran",
+        }
+    }
+
+    fn millis(&self) -> Option<u64> {
+        self.inputs.as_ref().and_then(|i| i.millis)
+    }
+}
+
+impl Predictions {
+    /// The counts over the runs flowd answered with.
+    pub fn totals(&self) -> LogTotals {
+        let mut t = LogTotals {
+            runs: self.runs.len() as u64,
+            ..LogTotals::default()
+        };
+        for check in self.runs.iter().flat_map(|r| &r.checks) {
+            t.steps += 1;
+            t.predicted_reuse += u64::from(check.predicted_reuse());
+            let millis = check.millis().unwrap_or(0);
+            t.ran_millis += millis;
+            match check.outcome() {
+                "hit" => {
+                    t.hits += 1;
+                    t.saved_millis += millis;
+                }
+                "miss" => t.misses += 1,
+                "ran" => t.ran += 1,
+                _ => t.pending += 1,
+            }
+        }
+        t
+    }
+
+    /// One row for each step of each run, newest run first.
+    pub fn step_rows(&self) -> Vec<StepRow> {
+        let short = |oid: &str| oid.chars().take(12).collect::<String>();
+        let mut rows = Vec::new();
+        for run in &self.runs {
+            for check in &run.checks {
+                let inputs = check.inputs.as_ref();
+                let source = check
+                    .would_reuse
+                    .as_ref()
+                    .or_else(|| inputs.and_then(|i| i.source.as_ref()));
+                let why = if check.predicted_reuse() {
+                    let by = if check.would_reuse.is_some() { "an identical tree" } else { "the same declared inputs" };
+                    match source {
+                        Some(s) => format!("{by} as the run of commit {} that passed", short(&s.source_oid)),
+                        None => by.to_string(),
+                    }
+                } else {
+                    let first = inputs.and_then(|i| i.because.first()).or(check.because.first());
+                    first.cloned().unwrap_or_default()
+                };
+                let read = match inputs.and_then(|i| i.reads.as_ref()) {
+                    None => "no record".to_string(),
+                    Some(r) if r.path_count == 0 && r.unusable_because.is_empty() => "opened no file".to_string(),
+                    Some(r) if r.path_count == 0 => "no record".to_string(),
+                    Some(r) => {
+                        let shown: Vec<&str> = r.paths.iter().take(4).map(String::as_str).collect();
+                        let more = if r.path_count > 4 { ", ..." } else { "" };
+                        format!("{} opened: {}{more}", r.path_count, shown.join(", "))
+                    }
+                };
+                rows.push(StepRow {
+                    execution_id: run.execution_id.clone(),
+                    commit: short(&run.source_oid),
+                    decided_at: run.decided_at,
+                    step_id: check.step_id.clone(),
+                    predicted: if check.predicted_reuse() { "reuse" } else { "run" },
+                    outcome: check.outcome(),
+                    passed: check.passed,
+                    millis: check.millis(),
+                    why,
+                    read,
+                });
+            }
+        }
+        rows
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -346,6 +542,9 @@ pub struct PredictedCheck {
     pub passed: Option<bool>,
     /// A reuse was predicted and the check failed.
     pub miss: bool,
+    /// The prediction from the step's declared inputs, for a run of a registered workflow version.
+    #[serde(default)]
+    pub inputs: Option<InputPrediction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

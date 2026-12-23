@@ -1718,12 +1718,23 @@ impl Flowd for FlowdService {
             let token = Self::extract_bearer_token(&request)?;
             let project_id = request.get_ref().project_id.clone();
             // Whoever may run the checks may read what was predicted about them.
-            self.session_store.authenticate_and_authorize(
+            let runs = self.session_store.authenticate_and_authorize(
                 &token,
                 "run.submit",
                 Some(&project_id),
-            )?;
+            );
             let backend = self.execution_backend_required()?.clone();
+            if let Err(refused) = runs {
+                // So may a session that reads this project's attempts, as in `resolve_workflow`: the plan service
+                // holds `operation.read` and no `run.submit`, and a prediction says less than the attempt it is
+                // about. Without this the hosted plan's `read-reuse-predictions` was refused for every project
+                // (seen on the forge demo, 23 December 2026). Compile only, untested.
+                self.session_store
+                    .authenticate_and_authorize(&token, "operation.read", Some(&project_id))
+                    .ok()
+                    .filter(|who| backend.may_read_attempts(&project_id, &who.session_id))
+                    .ok_or(refused)?;
+            }
             let read = tokio::task::spawn_blocking(move || backend.reuse_predictions(&project_id))
                 .await
                 .map_err(|e| Status::internal(format!("task join error: {e}")))?
