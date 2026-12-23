@@ -520,6 +520,61 @@ fn the_wired_admission_refuses_by_name_and_publishes_nothing() {
     }
 }
 
+/// A manifest or index the parse or the digest check refuses asks the registry for no blob.
+#[test]
+fn a_malformed_document_is_refused_before_any_blob_is_requested() {
+    let img = image();
+    let good: Value = serde_json::from_slice(img.manifests.last().unwrap()).unwrap();
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    let index_of = |child: String| {
+        json!({"schemaVersion": 2, "mediaType": INDEX_TYPE,
+               "manifests": [{"mediaType": MANIFEST_TYPE, "digest": child, "size": 1,
+                              "platform": {"os": "linux", "architecture": arch}}]})
+    };
+    let mut string_size = good.clone();
+    string_size["layers"][0]["size"] = json!("1");
+    let cases = [
+        (
+            "malformed digest in the chosen entry",
+            index_of("sha256:short".to_owned()),
+            "source-error",
+        ),
+        (
+            "sha512 digest in the chosen entry",
+            index_of(format!("sha512:{}", "a".repeat(128))),
+            "malformed-digest",
+        ),
+        ("string layer size", string_size, "source-error"),
+    ];
+    for (case, document, want) in cases {
+        let registry = NodeRegistry::start();
+        registry.push("acme/app", &img);
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let digest = sha(&bytes);
+        registry.blobs.lock().unwrap().insert(digest.clone(), bytes);
+        let repo = format!("{}/acme/app", registry.host());
+        let dir = home_dir("malformed");
+        let a = admission(dir.path(), ("node_registry", &registry.url()), &repo);
+        assert_eq!(
+            admit(a.as_ref(), &digest, &repo, &digest),
+            Err(want.to_owned()),
+            "{case}"
+        );
+        assert!(
+            registry.requests("GET /v2/acme/app/manifests/") > 0,
+            "{case}"
+        );
+        assert_eq!(registry.requests("GET /v2/acme/app/blobs/"), 0, "{case}");
+        let trees = std::fs::read_dir(dir.path().join("cache/trees")).unwrap();
+        assert_eq!(trees.count(), 0, "{case}: nothing is published");
+        unseal(dir.path());
+    }
+}
+
 /// `max_secs` bounds the whole `prepare`, the registry's answers included: a registry that sends a
 /// manifest or a layer one byte at a time, each well inside any per-read timeout, is cut off.
 #[test]

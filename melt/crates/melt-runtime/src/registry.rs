@@ -390,15 +390,15 @@ impl Registry {
             match parse_top(&bytes, &current)? {
                 Top::Index(index) => {
                     let child = select_platform(&index, &current)?;
-                    current = Digest::parse(child.digest().as_ref())?;
+                    current = Digest::parse(child.digest.as_str())?;
                 }
                 Top::Manifest(manifest) => {
-                    let config = Digest::parse(manifest.config().digest().as_ref())?;
+                    let config = Digest::parse(manifest.config.digest.as_str())?;
                     if !self.has_blob(repository, &config)? {
                         return Ok(false);
                     }
-                    for layer in manifest.layers() {
-                        if !self.has_blob(repository, &Digest::parse(layer.digest().as_ref())?)? {
+                    for layer in &manifest.layers {
+                        if !self.has_blob(repository, &Digest::parse(layer.digest.as_str())?)? {
                             return Ok(false);
                         }
                     }
@@ -471,7 +471,7 @@ impl Registry {
                     return Err(Error::Invalid(format!("{digest} is not an image index")));
                 };
                 let child = select_platform(&i, digest)?;
-                vec![Digest::parse(child.digest().as_ref())?]
+                vec![Digest::parse(child.digest.as_str())?]
             } else {
                 children.iter().map(digest_of).collect::<Result<Vec<_>>>()?
             };

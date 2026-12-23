@@ -24,6 +24,17 @@ Choice:
 - The host passes no provider error message to the app, in a refusal or in an errored item. A provider message can echo document text, prompts or credentials. Passing a bounded and sanitized diagnostic is an open owner question.
 Alternatives: a new `PortReply` variant in `forge-flow` (out of scope: the driver logs a failed step's text); passing the raw message (not done without an owner decision).
 
+## 2026-12-17: fastenv reads OCI image documents itself, and `oci-spec` is dropped
+
+Status: owner decision of 17 December 2026, for feature `fastenv-oci-image-types-replace-oci-spec`. The owner's words: "cut oci-spec". It reverses one choice of the 2026-10-09 entry on melt-runtime's launcher: buying `oci-spec`. The rest of that entry stands as the later entries left it.
+Choice:
+- `fastenv::oci_image` holds plain serde structs for the fields read of the image index, the image manifest and the image configuration, and a checked `Digest` type. `melt-runtime` and fastenv's node registry both parse with them. `serde` and `serde_json` do the parsing and stay imported.
+- The refusals are those of `oci-spec` 0.10.0 for every field that is read, and the digest grammar is the same.
+- Two differences are intended. A wrong type or a repeated key in an optional field that neither crate reads is ignored, where `oci-spec` refused the document. The value is never used. An error message names the architecture `armbe` as written, where `oci-spec` printed `arm64be` by mistake. No host selects either name.
+- `Cargo.lock` keeps `oci-spec` for `libcontainer` and `libcgroups`, which only fastenv's optional `youki` feature builds. That feature is off by default.
+Deciding rule: the buy-versus-build rule of `docs/engineering-strategy.md` section 3 refuses tooling whose main value is macros. For about a dozen fields, `oci-spec` brought builder, getter, enum and const-format macro crates into every build that links `melt-runtime`.
+Alternatives: keep buying `oci-spec` (refused by the owner); a new shared crate (not needed: `melt-runtime` already links fastenv).
+
 ## 2026-12-17: Melt reads no PDF files, and a consumer extracts its own text
 
 Status: owner decision of 17 December 2026, for feature `melt-inference-delete-pdf-text`. It changes direction. It reverses the two entries "2026-11-05: melt-inference buys `pdf-extract` on `lopdf`" and "2026-11-06: melt-inference drops `pdf-extract`". The owner's words: "think this is the category of thing a consumer of melt would implement in their flow", then "delete the pdf libs, force downstream to reimplement". On the one consumer that calls it: "carbonext will reimplement pdf".
