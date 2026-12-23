@@ -685,6 +685,58 @@ fn a_green_batch_lands_whole_in_one_plan_commit() {
     );
 }
 
+/// `build-output-owned-by-worktree`: the landing frees the dir of a worktree
+/// that is gone and keeps the dir of a live one, with one reason for each.
+#[test]
+fn a_batch_landing_frees_a_gone_worktrees_dir_and_keeps_a_live_ones() {
+    let b = three("worktree-dirs");
+    let register = |name: &str| {
+        let tree = b.root.join("trees").join(name);
+        let tree = tree.to_str().unwrap();
+        git(
+            &b.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("adhoc/{name}"),
+                tree,
+            ],
+        );
+        let dir = b.root.join("home/tmp/monorepo-ci-user").join(name);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("target/artifact"), "x").unwrap();
+        let dir_arg = dir.to_str().unwrap();
+        b.ok(&["build-output", "register", "--worktree", tree, dir_arg]);
+        (tree.to_string(), dir)
+    };
+    let (gone_tree, gone) = register("gone");
+    let (_, live) = register("live");
+    git(&b.repo, &["worktree", "remove", &gone_tree]);
+    assert!(b.compose("n", &["a", "b", "c"]).status.success());
+    b.record_pass("n");
+
+    let o = b.land("n");
+    let said = out(&o);
+    assert!(o.status.success(), "{said}");
+    assert!(!gone.exists(), "{said}");
+    assert!(live.join("target/artifact").exists(), "{said}");
+    let reasons = |dir: &Path| -> Vec<String> {
+        let start = format!("  build output {}: ", dir.display());
+        said.lines()
+            .filter_map(|l| l.strip_prefix(&start))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(reasons(&gone), vec!["freed 1 bytes"], "{said}");
+    assert_eq!(reasons(&live).len(), 1, "{said}");
+    assert!(
+        reasons(&live)[0].starts_with("kept: its worktree"),
+        "{said}"
+    );
+}
+
 #[test]
 fn a_moved_member_branch_refuses_batch_member_moved() {
     let b = three("member-moved");

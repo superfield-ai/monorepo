@@ -2162,6 +2162,7 @@ dependencies = [
  "forge-sandbox",
  "forge-test-skip",
  "forge-uds",
+ "rcgen",
  "rustls",
  "rustls-pemfile 2.2.0",
  "rustls-pki-types",

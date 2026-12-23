@@ -9,11 +9,13 @@ printf -- '- Give a parallel worker a private `CARGO_TARGET_DIR` and delete it w
 if bash "$ROOT/scripts/check-agents-build-dir.sh" "$T/old.md" 2>/dev/null; then
   echo "agents-build-dir-selftest: FAIL: old wording passed" >&2; exit 1; fi
 # defeat runs: the real script without --init (ci-image-recipe-needs-init), without --network none, with
-# --privileged, without CARGO_INCREMENTAL=0, without the disk floor, with the host store writable for every run, or
-# removing the whole build dir on every run must fail (hand-runs-hit-the-shared-compile-store)
+# --privileged, without CARGO_INCREMENTAL=0, without the disk floor, with the host store writable for every run,
+# removing the whole build dir on every run (hand-runs-hit-the-shared-compile-store), or without the owner
+# registration (build-output-owned-by-worktree) must fail
 for edit in 's/ --init / /' 's/ --network none / /' 's/ --init / --init --privileged /' \
   '/-e CARGO_INCREMENTAL=0/d' 's/MONOREPO_HAND_RUN_FLOOR_GB:-40/MONOREPO_HAND_RUN_FLOOR_GB:-0/' \
-  's/"\$store:\$store:ro"/"$store:$store"/' 's/^trap end_run EXIT/trap end_run EXIT\nrm -rf "$d"/'; do
+  's/"\$store:\$store:ro"/"$store:$store"/' 's/^trap end_run EXIT/trap end_run EXIT\nrm -rf "$d"/' \
+  '/^ *forgectl build-output register --worktree /d'; do
   sed "$edit" "$ROOT/scripts/ci-image-hand-run.sh" >"$T/bad.sh"
   if cmp -s "$ROOT/scripts/ci-image-hand-run.sh" "$T/bad.sh"; then
     echo "agents-build-dir-selftest: FAIL: '$edit' changed nothing" >&2; exit 1; fi

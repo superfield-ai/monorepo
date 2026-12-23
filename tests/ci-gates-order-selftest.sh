@@ -58,7 +58,7 @@ echo "ok: ci-strategy"
 sed -n '/^script_start=/,/^trap finish EXIT/p' "$ROOT/scripts/ci-gates.sh" | sed '$d' >"$TMP/steps.sh"
 [ -s "$TMP/steps.sh" ] || fail "could not extract the step functions"
 # The functions call restore_blocking_stdio, which the script sources before the extracted part.
-out=$(bash -c 'set -euo pipefail; mode=ci; . "$2"; . "$1"; step first; step second; false_status=3; end_step "$false_status"' _ "$TMP/steps.sh" "$ROOT/scripts/blocking-stdio.sh")
+out=$(CI_HOST_PROOFS=off bash -c 'set -euo pipefail; mode=ci; . "$2"; . "$1"; step first; step second; false_status=3; end_step "$false_status"' _ "$TMP/steps.sh" "$ROOT/scripts/blocking-stdio.sh")
 grep -Eq '^::forge-gate:: start [0-9]+ first$' <<<"$out" || fail "no start marker for the first step"
 grep -Eq '^::forge-gate:: end [0-9]+ [0-9]+ ok first$' <<<"$out" || fail "no ok end marker for the first step"
 grep -Eq '^::forge-gate:: end [0-9]+ [0-9]+ fail second$' <<<"$out" || fail "no fail end marker for the failed step"

@@ -2,7 +2,8 @@
 # tests/ci-image-hand-run-logs-selftest.sh — scripts/ci-image-hand-run.sh keeps a run's logs under ~/tmp when a
 # run ends, prints the path, removes the copied logs and one run's HOME from the build dir, keeps target/ for the next
 # run (owner decision 11 December 2026, hand-runs-hit-the-shared-compile-store), keeps the command's exit code, and
-# never follows a symlink (build-logs-kept-on-every-cleanup-path). A fake `docker` writes the files a run would leave. A defeat run
+# never follows a symlink (build-logs-kept-on-every-cleanup-path). It registers the build dir with its worktree before
+# the container starts, and no forgectl problem stops the run (build-output-owned-by-worktree). A fake `docker` writes the files a run would leave. A defeat run
 # deletes the keep step from a copy of the script, and this test must then fail.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -11,8 +12,14 @@ T="$(mktemp -d "$HOME/tmp/hand-run-logs-selftest.XXXXXX")"; trap 'rm -rf "$T"' E
 fail() { echo "ci-image-hand-run-logs-selftest: FAIL: $1" >&2; exit 1; }
 
 mkdir -p "$T/bin" "$T/home" "$T/wt-sample" "$T/outside"
+# The fake forgectl: note each call. No run here reaches a real one.
+cat >"$T/bin/forgectl" <<'FORGECTL'
+#!/usr/bin/env bash
+echo "forgectl $*" >>"$HOME/calls"
+FORGECTL
 cat >"$T/bin/docker" <<'DOCKER'
 #!/usr/bin/env bash
+[ "$1" != run ] || echo "docker run" >>"$HOME/calls"
 # The fake: leave what a run leaves in the build dir, then exit with FAKE_RC.
 b=$HOME/tmp/monorepo-ci-user/$(basename "$FAKE_WT")
 mkdir -p "$b/logs/deep" "$b/target/debug" "$b/target/nextest/ci" "$b/home" "$b/target/ccsd-evidence"
@@ -25,7 +32,7 @@ ln -s "$FAKE_OUTSIDE/secret.log" "$b/linked.log"
 ln -s "$FAKE_OUTSIDE" "$b/target/logs"
 exit "${FAKE_RC:-0}"
 DOCKER
-chmod +x "$T/bin/docker"
+chmod +x "$T/bin/docker" "$T/bin/forgectl"
 git -C "$T/wt-sample" init -q
 git -C "$T/wt-sample" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
 
@@ -61,7 +68,7 @@ check_keeps "$ROOT/scripts/ci-image-hand-run.sh"
 # A run with no logs prints no path and keeps target/.
 rm -rf "$T/home/tmp"; mkdir -p "$T/bin2"
 printf '#!/usr/bin/env bash\nmkdir -p "$HOME/tmp/monorepo-ci-user/wt-sample/target/debug"\n' >"$T/bin2/docker"
-chmod +x "$T/bin2/docker"
+chmod +x "$T/bin2/docker"; cp "$T/bin/forgectl" "$T/bin2/forgectl"
 (cd "$T/wt-sample" && HOME="$T/home" PATH="$T/bin2:$PATH" MONOREPO_HAND_RUN_FLOOR_GB=0 \
   bash "$ROOT/scripts/ci-image-hand-run.sh" true 2>"$T/err")
 if grep -q 'logs kept' "$T/err"; then fail "a run with no logs printed a path"; fi
@@ -79,6 +86,45 @@ for tool in mktemp cp; do
   [ -f "$T/home/tmp/monorepo-ci-user/wt-sample/logs/fast.log" ] || fail "$tool failure: the logs were removed"
   grep -q 'so they stay in the build dir' "$T/err" || fail "$tool failure: no message: $(cat "$T/err")"
   if grep -q 'logs kept in' "$T/err"; then fail "$tool failure: claimed the logs were kept"; fi
+done
+
+# Registration: each run calls register with its worktree and build dir before the container starts.
+b="$T/home/tmp/monorepo-ci-user/wt-sample"
+rm -f "$T/home/calls"
+rc=0; run "$ROOT/scripts/ci-image-hand-run.sh" 4 || rc=$?
+[ "$rc" = 4 ] || fail "registered run: exit code $rc, wanted the command's 4"
+printf 'forgectl build-output register --worktree %s %s\ndocker run\n' "$T/wt-sample" "$b" >"$T/wanted"
+cmp -s "$T/wanted" "$T/home/calls" || fail "wrong calls: $(cat "$T/home/calls")"
+if grep -q 'owner record' "$T/err"; then fail "a good registration printed a problem: $(cat "$T/err")"; fi
+
+# A forgectl that fails, hangs, lacks the option or is absent: one line, the container still runs, its exit code is kept.
+# The tools of a run are linked into one dir, so the absent case has no forgectl anywhere on PATH.
+mkdir -p "$T/tools"
+for dir in /usr/local/bin /usr/bin /bin; do
+  for tool in "$dir"/*; do
+    [ "${tool##*/}" = forgectl ] || [ -e "$T/tools/${tool##*/}" ] || ln -s "$tool" "$T/tools/" 2>/dev/null || true
+  done
+done
+for case in fails hangs lacks absent; do
+  rm -rf "$T/bin4" "$T/home/calls"; mkdir -p "$T/bin4"; cp "$T/bin/docker" "$T/bin4/docker"
+  case $case in
+    fails) body='echo "forgectl 0.0.0 (x)"; echo "the ledger is broken" >&2; exit 6'; want='the ledger is broken' ;;
+    hangs) body='sleep 300'; want='exit 124' ;;
+    lacks) body="echo \"error: unexpected argument '--worktree' found\" >&2; exit 2"; want="unexpected argument" ;;
+    absent) body=""; want='exit 127' ;;
+  esac
+  if [ -n "$body" ]; then
+    printf '#!/usr/bin/env bash\n%s\n' "$body" >"$T/bin4/forgectl"; chmod +x "$T/bin4/forgectl"
+  fi
+  rc=0
+  (cd "$T/wt-sample" && HOME="$T/home" PATH="$T/bin4:$T/tools" FAKE_WT="$T/wt-sample" FAKE_OUTSIDE="$T/outside" \
+    FAKE_RC=5 MONOREPO_HAND_RUN_FLOOR_GB=0 MONOREPO_HAND_RUN_REGISTER_SECS=2 \
+    bash "$ROOT/scripts/ci-image-hand-run.sh" true 2>"$T/err") || rc=$?
+  [ "$rc" = 5 ] || fail "forgectl $case: exit code $rc, wanted the command's 5: $(cat "$T/err")"
+  grep -qx 'docker run' "$T/home/calls" || fail "forgectl $case: the container never ran"
+  [ "$(grep -c 'has no new owner record' "$T/err")" = 1 ] || fail "forgectl $case: not one line: $(cat "$T/err")"
+  grep 'has no new owner record' "$T/err" | grep -q -- "$want" || fail "forgectl $case: no reason: $(cat "$T/err")"
+  [ -z "$(find "$b" -maxdepth 1 -name '.register.*')" ] || fail "forgectl $case: left a file in the build dir"
 done
 
 # Defeat run: without the keep step the same check must fail.
