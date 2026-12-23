@@ -28,7 +28,7 @@ const ATTEMPT: &str = "attempt.json";
 // Plan: platform-forge-serial-queue and platform-forge-queue-actor-and-billing (forge plan §4.3 "What starts a run",
 //       §4.5 "Order of work", §4.9 steps 6 and 7)
 // Intent: a ticket in the line is tested with no agent asking. A ticket with a conflict nobody can settle leaves the line,
-//         and the tickets behind it continue.
+//         and the tickets behind it continue. One that depends on it waits in its place, and the ones behind that continue.
 // Approach: one thread in the worker. ctl owns the line and composes. The run is an ordinary service request under the
 //           entering agent, so quota, price, balance and receipt rules are the ones every request has, and its audit row
 //           names `system:forge-queue`. One candidate and one workflow have one idempotency key, so a repeated look files
@@ -85,8 +85,16 @@ fn step(
     let workflow = forge.landing_workflow(&project).map_err(said)?;
     for _ in 0..MAX_PASSED {
         let line = plan.line(&project).map_err(said)?;
-        let Some(head) = line.first() else {
-            return Ok(());
+        // A ticket whose dependency left the line has no candidate, and ctl leaves it out of the ones behind it.
+        let Some(head) = line.iter().find(|e| e.waits_for.is_none()) else {
+            return match line.first() {
+                None => Ok(()),
+                Some(first) => Err(format!(
+                    "no ticket has a candidate: {} waits for {}",
+                    first.ticket,
+                    first.waits_for.as_deref().unwrap_or("nothing")
+                )),
+            };
         };
         // Who pays is known before anything is composed.
         let filing = filing_for(project.tenant, head).map_err(said)?;
@@ -125,11 +133,9 @@ fn step(
         return match admit(admitter, pool, submission, Some(&run)) {
             Ok((_, doc)) if doc["status"] == "failed" && forge.parks_failed_runs(&project) => {
                 let request = doc["request_id"].as_str().unwrap_or("");
-                let Some(attempt) =
-                    failed_attempt(pool, admitter, &project, &candidate.candidate_oid, request)?
-                else {
-                    return Ok(());
-                };
+                let attempt =
+                    failed_attempt(pool, admitter, &project, &candidate.candidate_oid, request)
+                        .map_err(|why| format!("{} keeps its place: {why}", head.ticket))?;
                 plan.park_failed_run(
                     &project,
                     &head.ticket,
@@ -153,34 +159,54 @@ fn step(
     Ok(())
 }
 
-/// flowd's attempt of the failed request `request`, from the `attempt.json` its report left. `None` while another run of the
-/// same commit is waiting, running or green: that one may still land the candidate. A reused result lands nothing, so it is
-/// no such run. An error when the report left no attempt, because then nobody can ask flowd what happened.
+/// flowd's attempt of the failed request `request`, from the `attempt.json` its report left. An error, with the reason,
+/// while another run may still land the candidate: one of the same commit and the same pinned manifest that is waiting,
+/// running, or green by a receipt that is still fresh. A run of another workflow lands nothing, nor does a reused result, a
+/// stale receipt, or a run that was cancelled or whose end nobody knows. An error too when the report left no attempt,
+/// because then nobody can ask flowd what happened.
 fn failed_attempt(
     pool: &melt_pg::Pool,
     admitter: &Admitter,
     project: &ProjectRef,
     commit: &str,
     request: &str,
-) -> Result<Option<String>, String> {
+) -> Result<String, String> {
     let tenant = project.tenant.to_string();
     let id = project.project.to_string();
     let mut c = pool
         .get(Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
+    let oldest = crate::ci_runs::now_secs()
+        .saturating_sub(superfield_platform::ci_receipt::FRESHNESS_SECS)
+        .to_string();
     let other = c
         .query(
-            "select 1 from service_requests
-             where tenant_id = $1::uuid and project_id = $2::uuid and kind = 'ci' and commit_sha = $3
-               and request_id <> $4::uuid and status not in ('failed', 'expired', 'canceled')
-               and not exists (select 1 from ci_receipts c
-                   where c.request_id = service_requests.request_id and c.reused_execution_id is not null)
-             limit 1",
-            &[Some(&tenant), Some(&id), Some(commit), Some(request)],
+            "select o.request_id::text, o.status from service_requests o
+             join service_requests f on f.request_id = $4::uuid and f.tenant_id = o.tenant_id
+                 and f.params->>'workflow_digest' = o.params->>'workflow_digest'
+             where o.tenant_id = $1::uuid and o.project_id = $2::uuid and o.kind = 'ci' and o.commit_sha = $3
+               and o.request_id <> f.request_id
+               and (o.status in ('queued', 'running')
+                   or o.status = 'succeeded' and exists (select 1 from ci_receipts c
+                       where c.request_id = o.request_id and c.tenant_id = o.tenant_id
+                         and c.reused_execution_id is null and c.receipt_created_at >= $5::bigint))
+             order by o.created_at desc limit 1",
+            &[
+                Some(&tenant),
+                Some(&id),
+                Some(commit),
+                Some(request),
+                Some(&oldest),
+            ],
         )
         .map_err(|e| e.to_string())?;
-    if !other.rows.is_empty() {
-        return Ok(None);
+    if let Some(row) = other.rows.first() {
+        let text = |i: usize| row[i].as_deref().unwrap_or("unknown");
+        return Err(format!(
+            "run {} of the same candidate and workflow is {}, so it may still land",
+            text(0),
+            text(1)
+        ));
     }
     let kept = c
         .query(
@@ -208,7 +234,7 @@ fn failed_attempt(
     }
     let state: Value = serde_json::from_slice(&bytes).map_err(|_| none())?;
     let attempt = state["execution_id"].as_str().ok_or_else(none)?;
-    Ok(Some(attempt.to_string()))
+    Ok(attempt.to_string())
 }
 
 /// The candidate of the head holds the head's ticket and no other, so its one run names one agent.

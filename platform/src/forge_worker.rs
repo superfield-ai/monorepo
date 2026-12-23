@@ -863,6 +863,8 @@ impl Forge {
                         json!({
                             "position": place.get(&e.ticket), "ticket": e.ticket, "branch": e.branch,
                             "head": short(&e.head_oid), "entered_by": e.entered_by.map(|id| id.to_string()),
+                            // The ticket it depends on, which is not ahead of it any more. It has no candidate until then.
+                            "waits_for": e.waits_for,
                         })
                     })
                     .collect();
@@ -879,16 +881,19 @@ impl Forge {
                     None => json!({ "candidate": null }),
                     Some(c) => {
                         let runs = self.candidate_runs(project, &c.candidate_oid)?;
-                        let stored = runs.iter().any(|r| r["receipt_stored"] == true);
+                        let stored = runs
+                            .iter()
+                            .any(|r| r["receipt_stored"] == true && r["landing_workflow"] == true);
                         let mut doc = json!({
                             "name": c.name, "trunk": short(&c.trunk_oid), "candidate": short(&c.candidate_oid),
                             "tickets": c.tickets, "ctl_recorded_verdict": c.verdict, "landed": c.landed,
-                            // A stored receipt for this very commit and workflow. `queue.land` verifies it again.
+                            // A stored receipt for this very commit under the project's landing workflow. `queue.land`
+                            // verifies it again, and refuses one that is no longer fresh.
                             "green_by_receipt": stored,
                         });
                         // Plan: platform-forge-serial-queue (review of 1ecbaf46f, finding 2)
-                        // Intent: an agent lands from this one read: `queue.land` takes `candidate_oid` and a run's
-                        //         `request_id` as they stand here. A browser keeps the short ids and gets no run id.
+                        // Intent: an agent lands from this one read: `queue.land` takes `candidate_oid` and the
+                        //         `request_id` of a run with `lands`. A browser keeps the short ids and gets no run id.
                         // Status: implemented, compile only, untested.
                         if who.agent.is_some() {
                             doc["candidate_oid"] = c.candidate_oid.as_str().into();
@@ -1315,12 +1320,15 @@ impl Forge {
 
     /// The CI runs of this project on one commit, newest first, at most twenty. `receipt_stored` is true when Platform
     /// verified and stored a receipt for this very commit and the run's own workflow digest. A reused result is not one:
-    /// it lands nothing.
+    /// it lands nothing. `landing_workflow` is true for a run of the workflow whose green lands a candidate: one that named
+    /// that version, or one that pins the same manifest digest as such a run. `lands` adds a stored receipt that is still
+    /// fresh. `queue.land` checks all of it again.
     fn candidate_runs(&self, project: &ProjectRef, oid: &str) -> Result<Vec<Value>, Answer> {
         let r = self
             .connection()?
             .query(
-                "select r.request_id::text, r.status, c.receipt_digest
+                "select r.request_id::text, r.status, c.receipt_digest, r.params->>'workflow_version',
+                        r.params->>'workflow_digest', c.receipt_created_at::text
                  from service_requests r
                  left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
                      and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
@@ -1334,11 +1342,30 @@ impl Forge {
                 ],
             )
             .map_err(dave::pg)?;
+        // With none configured no run lands anything.
+        let landing = self.config.landing_workflow(project).ok();
+        let landing = landing.map(WorkflowDigest::as_str);
+        let named = |row: &[Option<String>]| landing.is_some() && row[3].as_deref() == landing;
+        let manifests: Vec<&str> = r
+            .rows
+            .iter()
+            .filter(|row| named(row))
+            .filter_map(|row| row[4].as_deref())
+            .collect();
+        let oldest = crate::ci_runs::now_secs()
+            .saturating_sub(superfield_platform::ci_receipt::FRESHNESS_SECS);
         Ok(r.rows
             .iter()
             .map(|row| {
                 let stored = row[1].as_deref() == Some("succeeded") && row[2].is_some();
-                json!({ "request_id": row[0], "status": row[1], "receipt_stored": stored })
+                let of_landing =
+                    named(row) || row[4].as_deref().is_some_and(|m| manifests.contains(&m));
+                let created = row[5].as_deref().and_then(|t| t.parse::<u64>().ok());
+                json!({
+                    "request_id": row[0], "status": row[1], "receipt_stored": stored,
+                    "workflow_version": row[3], "landing_workflow": of_landing,
+                    "lands": stored && of_landing && created.is_some_and(|t| t >= oldest),
+                })
             })
             .collect())
     }

@@ -66,6 +66,9 @@ pub struct QueueEntry {
     pub head_oid: String,
     /// The agent that entered the ticket. `None` when the queue did not record one.
     pub entered_by: Option<Uuid>,
+    /// The ticket this one depends on, when that one is neither merged nor ahead of it, such as a parked one. This entry
+    /// has no candidate until then, and the entries behind it do not wait for it.
+    pub waits_for: Option<String>,
 }
 
 /// The entries a candidate for `ticket` holds: every ticket ahead of it, then it. `None` when it is not in line.

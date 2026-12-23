@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::evidence_reuse::digest_lines;
 use crate::plan::schema::validate_entity_id;
-use crate::{Database, FailedRun, Feature, FeatureStatus};
+use crate::{Database, FailedRun, Feature, FeatureStatus, QueueEntry};
 
 /// The name of the contract. A consumer that keeps its own copy of the shapes pins this string.
 pub const HOSTED_PLAN_SCHEMA: &str = "forgectl.hosted-plan.v0";
@@ -361,7 +361,8 @@ pub enum HostedPlanCall {
         member: String,
     },
     /// The run of the ticket's candidate failed, so take the ticket out of the line. flowd has to say so itself. The
-    /// tickets behind it continue, and nothing lands.
+    /// tickets behind it continue, and nothing lands. One that depends on it stays and waits
+    /// (`HostedQueueEntry::waits_for`), and the ones behind that one continue too.
     ParkFailedRun {
         ticket: String,
         candidate_oid: String,
@@ -612,6 +613,42 @@ pub struct HostedQueueEntry {
     /// `None` for an entry `forgectl queue-add` made: it records no agent. A queue run needs one, so a hosted
     /// service must refuse to file for such an entry.
     pub entered_by: Option<String>,
+    /// The ticket this one depends on, when that one is neither merged nor able to be in this one's candidate, such as
+    /// a parked one. This entry then has no candidate. It keeps its place, and the entries behind it do not wait for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
+}
+
+/// The first dependency of `ticket` that is not merged and not among `ahead`, the tickets its candidate holds before it.
+pub fn missing_dependency<'a>(
+    db: &'a Database,
+    ticket: &str,
+    ahead: &[&QueueEntry],
+) -> Option<&'a String> {
+    db.features.get(ticket)?.dependencies.iter().find(|dep| {
+        db.features.get(*dep).is_none_or(|d| !d.status.is_done())
+            && !ahead.iter().any(|e| e.feature_id == **dep)
+    })
+}
+
+/// The line as a hosted service reads it.
+fn line_of(db: &Database) -> Vec<HostedQueueEntry> {
+    let mut ahead: Vec<&QueueEntry> = Vec::new();
+    let mut line = Vec::new();
+    for e in &db.merge_queue {
+        let waits_for = missing_dependency(db, &e.feature_id, &ahead).cloned();
+        if waits_for.is_none() {
+            ahead.push(e);
+        }
+        line.push(HostedQueueEntry {
+            ticket: e.feature_id.clone(),
+            branch: e.branch.clone(),
+            branch_sha: e.branch_sha.clone(),
+            entered_by: e.entered_by.clone(),
+            waits_for,
+        });
+    }
+    line
 }
 
 /// The candidate of one ticket: trunk plus `tickets`, in order.
@@ -996,16 +1033,7 @@ pub fn read(db: &Database, call: &HostedPlanCall) -> Result<HostedPlanReply, Hos
             Ok(HostedPlanReply::Ticket { ticket })
         }
         HostedPlanCall::ReadQueue {} => Ok(HostedPlanReply::Queue {
-            entries: db
-                .merge_queue
-                .iter()
-                .map(|e| HostedQueueEntry {
-                    ticket: e.feature_id.clone(),
-                    branch: e.branch.clone(),
-                    branch_sha: e.branch_sha.clone(),
-                    entered_by: e.entered_by.clone(),
-                })
-                .collect(),
+            entries: line_of(db),
         }),
         HostedPlanCall::ReadQueuePolicy {} => Ok(HostedPlanReply::QueuePolicy {
             policy: QueuePolicy::of(db),

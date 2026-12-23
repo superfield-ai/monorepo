@@ -311,7 +311,7 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "/v1/projects/:id/queue",
         "queue::MergeQueue::line",
         None,
-        "The project's merge queue in order, and its policy. Pages with limit and after.",
+        "The project's merge queue in order, and its policy. waits_for names a dependency that left the line. Pages with limit and after.",
     ),
     read(
         "queue.candidate",
@@ -319,7 +319,7 @@ pub const OPERATIONS: &[ForgeOp] = &[
         "/v1/projects/:id/queue/candidates/:ticket",
         "queue::MergeQueue::candidate",
         None,
-        "The candidate the queue holds for a ticket. An agent also reads the full ids and the runs that queue.land takes.",
+        "The candidate the queue holds for a ticket. An agent also reads the full ids and the runs. queue.land takes a run with lands.",
     ),
     read(
         "queue.questions",

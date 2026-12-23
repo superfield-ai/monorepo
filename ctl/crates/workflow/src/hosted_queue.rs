@@ -433,7 +433,8 @@ fn drop_candidate(db: &mut Database, ticket: &str, dir: &Path) {
     }
 }
 
-/// Take `ticket` out of the line until `term` is answered. The tickets behind it move up.
+/// Take `ticket` out of the line until `term` is answered. The tickets behind it move up. One that depends on it keeps its
+/// place and has no candidate until `ticket` lands ([`hosted_plan::HostedQueueEntry::waits_for`]).
 pub fn park(db: &mut Database, ticket: &str, term: &str, path: &str, now: u64) -> Outcome<()> {
     if db.parked.get(ticket).is_some_and(|p| p.term == term) {
         return Ok(());
@@ -464,7 +465,8 @@ fn failed_text(ticket: &str, run: &FailedRun) -> String {
     )
 }
 
-/// Take `ticket` out of the line because the run of its own candidate failed. The tickets behind it move up. `run` comes
+/// Take `ticket` out of the line because the run of its own candidate failed. The tickets behind it move up, as after
+/// [`park`]. `run` comes
 /// from [`adopt_ledger_red`] or [`adopt_attempt_red`]. A candidate that holds another ticket is refused: its failure
 /// names nobody until it is split.
 pub fn park_failed(
@@ -608,12 +610,8 @@ pub fn compose(
         let through: Vec<QueueEntry> = db.merge_queue[..at].to_vec();
         let mut taken: Vec<QueueEntry> = Vec::new();
         for entry in through {
-            let missing = db.features.get(&entry.feature_id).and_then(|f| {
-                f.dependencies.iter().find(|dep| {
-                    db.features.get(*dep).is_none_or(|d| !d.status.is_done())
-                        && !taken.iter().any(|t| t.feature_id == **dep)
-                })
-            });
+            let ahead: Vec<&QueueEntry> = taken.iter().collect();
+            let missing = hosted_plan::missing_dependency(db, &entry.feature_id, &ahead);
             match missing {
                 Some(dep) if entry.feature_id == ticket => {
                     let detail =

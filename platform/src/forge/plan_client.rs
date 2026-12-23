@@ -168,6 +168,8 @@ struct WireQueueEntry {
     branch: String,
     branch_sha: String,
     entered_by: Option<String>,
+    /// Absent from a `forgectl-hosted-plan` that does not say it.
+    waits_for: Option<String>,
 }
 
 impl WireTicket {
@@ -723,6 +725,7 @@ impl MergeQueue for HostedPlanClient {
                     branch: e.branch,
                     head_oid: e.branch_sha,
                     entered_by,
+                    waits_for: e.waits_for,
                 })
             })
             .collect()

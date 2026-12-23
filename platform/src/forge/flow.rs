@@ -723,6 +723,7 @@ pub fn walk(seams: &Seams<'_>, input: &FlowInput) -> FlowTrace {
                 branch: input.branch.clone(),
                 head_oid: head.value.clone(),
                 entered_by: Some(agent_id),
+                waits_for: None,
             };
             (vec![entry], "this ticket is alone in the line".to_string())
         },

@@ -143,6 +143,7 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
                 field("ticket", "ticket"),
                 field("branch", "branch"),
                 field("head_short_id", "head"),
+                field("waits_for", "waits for"),
             ],
         },
         EntityModel {
@@ -169,7 +170,7 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
             id: "waiting",
             title: "waiting",
             entity: "QueueEntry",
-            columns: &["ticket", "branch", "head_short_id"],
+            columns: &["ticket", "branch", "head_short_id", "waits_for"],
             opens: Some("questions"),
         },
         ViewModel {
@@ -268,7 +269,12 @@ impl PageRows {
                 })
             }
             "waiting" => rows(&self.line, |e| {
-                vec![e.ticket.clone(), e.branch.clone(), short(&e.head_oid)]
+                vec![
+                    e.ticket.clone(),
+                    e.branch.clone(),
+                    short(&e.head_oid),
+                    e.waits_for.clone().unwrap_or_default(),
+                ]
             }),
             "questions" => rows(&self.questions, |q| {
                 vec![q.ticket.clone(), q.path.clone(), short(&q.term)]
