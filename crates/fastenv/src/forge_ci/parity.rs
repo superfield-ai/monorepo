@@ -133,6 +133,27 @@ pub const DEADLINE: KnownGap = gap!(
     "wire_server.rs: enroll_deadline; docker/mod.rs: limits.wall_clock_secs"
 );
 
+// Plan: forge prototype checklist, "Next, in order" item 4 (docs/prototypes/forge-build-checklist.md).
+// Intent: say where each gap stands for the forge's CI as it runs today, which is not the server this list is about.
+// Approach: the forge demo's flowd runs each step as `fastenv exec --profile ci-step` (`crate::exec::exec_profiled`).
+//           The list below stays about the version 1 server. For the `exec` path, in the list's order:
+//           1. profile: `ci-step` is one named set of bounds, and `exec` refuses it when a bound is missing.
+//              `native-worker` still has no recorded proof.
+//           2. credentials: refused. flowd refuses a step that declares `secrets:` by name
+//              (`ci_step_secret_refused`). Deduced from docs/prd.md section 4.6, not decided by the owner.
+//           3. egress: none. `exec` grants no relay, so a job has loopback only and a step that asks for a network
+//              is refused by name (`ci_step_network_refused`). The operator's relay table is the version 1 server's.
+//           4. nested containers: refused. A step that asks for a Docker API is refused by name
+//              (`ci_step_docker_api_refused`). Deduced from docs/prd.md N-5, not decided by the owner.
+//           5. exec probe: refused, unchanged. It needs a new launcher and a new host grant, which is root's.
+//           6. image user: a step runs as the caller's own non-root identity.
+//           7. mount point: unchanged.
+//           8. hard disk: an OBSERVED bound only (`--disk-bytes`). The host's volume has no project quotas, and
+//              the installed launcher sizes no tmpfs. `exec` refuses the hostile-writer profiles by `disk:hard`.
+//           9. attestation: FastEnv signs nothing about such a step. flowd's receipt signs the attempt. The usage
+//              record (`fastenv.exec-usage.v1`) is an account and is in no receipt.
+//           10. deadline: `exec` ends a step at its wall clock and its CPU time limit.
+// Status: the `exec` path ran on the forge demo on 23 December 2026, no test. Parity stays refused.
 /// Every difference the code shows, with where it stands.
 pub const KNOWN_GAPS: [KnownGap; 10] = [
     PROFILE,

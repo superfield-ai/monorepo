@@ -223,6 +223,8 @@ message ExecutionState {
   string source_oid = 13;
   string workflow_digest = 14;
   string receipt_json = 15;
+  // The attempt record's step_runs as JSON text. Empty when it holds none.
+  string step_runs_json = 16;
 }
 
 message StepState {

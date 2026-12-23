@@ -113,6 +113,25 @@ enum Commands {
         /// (fastenv.exec-read-record.v1). Needs --workspace. The record names every gap it has.
         #[arg(long)]
         read_record: Option<PathBuf>,
+        /// The named set of bounds the job runs under. Only ci-step is served: it needs --memory, --pids,
+        /// --wall-clock-secs, --cpu-seconds and --disk-bytes, has loopback only and takes no secret. Its disk
+        /// bound is observed, never hard. ci-isolated is refused: it needs a hard disk bound.
+        #[arg(long)]
+        profile: Option<String>,
+        /// End the run when it has run this many seconds
+        #[arg(long)]
+        wall_clock_secs: Option<u64>,
+        /// End the run when it has used this many seconds of CPU time
+        #[arg(long)]
+        cpu_seconds: Option<u64>,
+        /// End the run when the fork's own layer, the workspace and, under a profile, the writable mounts hold
+        /// more than this many bytes. An observed bound: a walk about ten times a second
+        #[arg(long)]
+        disk_bytes: Option<u64>,
+        /// Write what the run used to this file, as JSON (fastenv.exec-usage.v1): CPU time, peak memory, bytes
+        /// on disk before and after, wall time, and the limit that ended the run. A refused run writes none.
+        #[arg(long)]
+        usage_record: Option<PathBuf>,
     },
     /// Serve the version 1 lifecycle server on --wire-socket. With the redesign-pending feature, the
     /// version 0 seam (fork, exec, diff, and du) is served on --socket only when that flag is given.
@@ -633,6 +652,11 @@ fn main() -> Result<()> {
             workspace,
             binds,
             read_record,
+            profile,
+            wall_clock_secs,
+            cpu_seconds,
+            disk_bytes,
+            usage_record,
         } => {
             let cpu_spec = cpu.as_deref().map(exec::parse_cpu_spec).transpose()?;
             let binds = binds
@@ -649,11 +673,18 @@ fn main() -> Result<()> {
                 workspace,
                 binds,
                 secret_leases: Vec::new(),
-                wall_clock: None,
-                cpu_seconds: None,
-                disk_bytes: None,
+                wall_clock: wall_clock_secs.map(std::time::Duration::from_secs),
+                cpu_seconds,
+                disk_bytes,
                 trace: JobTrace::from_env(),
             };
+            // A profile is checked before the read record starts, so a refused request leaves nothing behind.
+            if let Some(name) = &profile {
+                if let Err(r) = exec::check_profile(name, &opts) {
+                    eprintln!("{r}");
+                    std::process::exit(r.exit_code());
+                }
+            }
             let tel = Telemetry::from_env();
             // The record starts before the job and ends after its exit was observed (exec.rs, "The step read
             // record of one `exec`"). A record that cannot start refuses the run.
@@ -661,7 +692,21 @@ fn main() -> Result<()> {
                 .as_deref()
                 .map(|file| exec::begin_read_record(file, &fork_id, &command, &cli.root, &opts))
                 .transpose()?;
+            // A profile, a usage record or a stop limit takes the path that reports them. It writes no span.
+            let reported = profile.is_some()
+                || usage_record.is_some()
+                || opts.wall_clock.is_some()
+                || opts.cpu_seconds.is_some()
+                || opts.disk_bytes.is_some();
             let result = match opts.trace {
+                _ if reported => exec::exec_profiled(
+                    &fork_id,
+                    &command,
+                    &cli.root,
+                    &opts,
+                    profile.as_deref(),
+                    usage_record.as_deref(),
+                ),
                 // The traced path reports why fastenv stopped a run as well.
                 Some(_) => {
                     telemetry::exec_traced(&tel, &fork_id, &command, &cli.root, &opts).map(|o| {

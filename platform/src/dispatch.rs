@@ -248,6 +248,8 @@ struct Outcome {
     artifacts: Vec<(String, String, Vec<u8>, String)>,
     /// A succeeded CI outcome's verified receipt, recorded with the result (`ci_runs.rs`).
     ci_receipt: Option<ci_runs::Verified>,
+    /// What the executor says ran the steps and what each used, cut down to the known fields (`ci_runs::facts_of`).
+    ci_run: Option<Value>,
 }
 
 impl Outcome {
@@ -258,6 +260,7 @@ impl Outcome {
             logs,
             artifacts: Vec::new(),
             ci_receipt: None,
+            ci_run: None,
         }
     }
 }
@@ -701,7 +704,14 @@ impl Dispatcher {
             }
             "succeeded" | "failed" => {
                 let receipt = report.receipt.clone();
+                // A CI report's account of what ran. It is kept whatever the outcome, and it decides nothing.
+                let ran = report
+                    .run
+                    .as_ref()
+                    .filter(|_| d.kind == "ci")
+                    .and_then(ci_runs::facts_of);
                 let mut outcome = verify(d, report);
+                outcome.ci_run = ran;
                 if d.kind == "ci" && outcome.status == "succeeded" {
                     outcome = self.check_ci_receipt(d, receipt.as_ref(), outcome);
                 }
@@ -810,6 +820,9 @@ impl Dispatcher {
             };
             let refused = refusal
                 .map(|why| Outcome::failed(&format!("ci_receipt_refused: {why}"), String::new()));
+            if let Some(facts) = &outcome.ci_run {
+                ci_runs::record_facts(c, &d.tenant, &d.request_id, facts)?;
+            }
             let outcome = refused.as_ref().unwrap_or(outcome);
             let reused = outcome
                 .ci_receipt
@@ -950,6 +963,7 @@ fn verify(d: &Row, report: Report) -> Outcome {
             logs: report.logs,
             artifacts,
             ci_receipt: None,
+            ci_run: None,
         }
     } else {
         Outcome {
@@ -958,6 +972,7 @@ fn verify(d: &Row, report: Report) -> Outcome {
             logs: report.logs,
             artifacts,
             ci_receipt: None,
+            ci_run: None,
         }
     }
 }

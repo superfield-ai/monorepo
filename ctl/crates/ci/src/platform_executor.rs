@@ -102,6 +102,61 @@ struct Final {
     flowd_terminal: bool,
 }
 
+// Plan: flowd-fastenv-sandbox-parity (docs/prototypes/forge-prototype-plan.md §12; checklist "Next, in order" item 4).
+// Intent: the agent that filed a run reads what ran its steps, what each used, which bound ended one, and the end of
+//         what each printed.
+// Approach: flowd's attempt record holds it (`StepRunFacts`), and `GetExecution` hands it to the session that may
+//           read the attempt. With `--per-project-sessions` that is a child session bound to the run's own project,
+//           so no other project's adapter call reaches it. The adapter copies the end of each step's output into
+//           `logs`, which Platform scrubs and shows to the run's own organization (`requests.logs`), and puts the
+//           runtime and the numbers in `run`. A step that a bound ended fails the operation under the bound's
+//           stable name.
+// Status: prototype. Ran on the forge demo, no test.
+/// The most bytes of step output one report's `logs` take.
+const MAX_OUTPUT_IN_LOGS: usize = 256 * 1024;
+
+/// The `run` of a report and the text for `logs`, from flowd's `step_runs_json`, the first step a bound ended, and the
+/// first step that reached a limit without being ended for it.
+fn run_of(step_runs_json: &str) -> (Option<Value>, String, Option<String>, Option<String>) {
+    let facts: Vec<forge_flowd_protocol::StepRunFacts> =
+        serde_json::from_str(step_runs_json).unwrap_or_default();
+    if facts.is_empty() {
+        return (None, String::new(), None, None);
+    }
+    let mut output = String::new();
+    let mut stop = None;
+    let mut reached = None;
+    let mut steps = Vec::new();
+    for f in &facts {
+        if stop.is_none() {
+            if let Some((name, why)) = forge_sandbox::fastenv_exec::stop_of(&f.account_json) {
+                stop = Some(format!("{name}: step {}: {why}", f.step_id));
+            }
+        }
+        if reached.is_none() {
+            if let Some((name, why)) = forge_sandbox::fastenv_exec::reached_of(&f.account_json) {
+                reached = Some(format!("{name}: step {}: {why}", f.step_id));
+            }
+        }
+        if !f.output_tail.is_empty() && output.len() < MAX_OUTPUT_IN_LOGS {
+            let shown = f.output_tail.len() as u64;
+            output.push_str(&format!(
+                "-- output of step {} ({} of {} bytes{}) --\n{}{}",
+                f.step_id,
+                shown,
+                f.output_bytes,
+                if shown < f.output_bytes { ", the end" } else { "" },
+                f.output_tail,
+                if f.output_tail.ends_with('\n') { "" } else { "\n" },
+            ));
+        }
+        let account: Value = serde_json::from_str(&f.account_json).unwrap_or(Value::Null);
+        steps.push(json!({ "step": f.step_id, "runtime": f.runtime, "output_bytes": f.output_bytes, "account": account }));
+    }
+    let runtime = facts[0].runtime.clone();
+    (Some(json!({ "runtime": runtime, "steps": steps })), output, stop, reached)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     pin: Pin,
@@ -112,6 +167,9 @@ struct Entry {
     /// Why the operation has no attempt yet, in flowd's words: another attempt holds the project's one slot.
     #[serde(default)]
     waiting: Option<String>,
+    /// What really ran the steps ([`run_of`]), once flowd's record says.
+    #[serde(default)]
+    run: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Entry>>;
@@ -270,6 +328,7 @@ impl Adapter {
                 cancel_requested: false,
                 done: None,
                 waiting: None,
+                run: None,
             };
             // The record is on disk before the answer: a restart after a `202` still holds the operation.
             self.persist(&entry);
@@ -623,7 +682,22 @@ impl Adapter {
                 return;
             }
         };
-        let attempt = serde_json::to_value(&state).ok();
+        // What ran the steps, and the end of what each printed. The bound that ended a step names the failure.
+        // A limit a failed step reached without being ended for it is said after the step's own exit.
+        let (run, output, stop, reached) = run_of(&state.step_runs_json);
+        let failure = stop.or(match (failure, reached) {
+            (Some(failure), Some(reached)) => Some(format!("{failure}; {reached}")),
+            (failure, _) => failure,
+        });
+        self.update(shared, |e| {
+            e.logs.push_str(&output);
+            e.run = run;
+        });
+        // The output is in `logs` once. The artifact keeps the numbers and not a second copy of the text.
+        let mut attempt = serde_json::to_value(&state).ok();
+        if let Some(a) = attempt.as_mut().and_then(Value::as_object_mut) {
+            a.remove("step_runs_json");
+        }
         let terminal = is_terminal(&state.status);
         if state.status == "succeeded" && !state.receipt_json.is_empty() {
             match serde_json::from_str::<Value>(&state.receipt_json) {
@@ -840,6 +914,9 @@ fn report_of(e: &Entry) -> Value {
         r["receipt"] = receipt.clone();
     }
     r["artifacts"] = artifacts.into();
+    if let Some(run) = &e.run {
+        r["run"] = run.clone();
+    }
     // Empty lists only when flowd reports the attempt ended. Otherwise the lists are left out, which Platform
     // never reads as "nothing survives".
     if done.flowd_terminal || (e.execution_id.is_none() && done.status == "canceled") {

@@ -456,6 +456,18 @@ impl<'a> GateRunPort<'a> {
 
         let step_bytes = (run.stdout.len() + run.stderr.len()) as u64;
         self.record.output_bytes = self.record.output_bytes.saturating_add(step_bytes);
+        // What really ran the step, what it used and the end of what it printed, for whoever may read the attempt.
+        // After the scrub `stdout` holds both streams, and `stderr` is still as the step wrote it, so only
+        // `stdout` is kept.
+        self.record.step_runs.retain(|f| f.step_id != step_id);
+        self.record.step_runs.push(forge_flowd_protocol::StepRunFacts {
+            step_id: step_id.clone(),
+            runtime: engine.step_runner.kind().to_string(),
+            account_json: engine.step_runner.take_account(&label).unwrap_or_default(),
+            output_tail: forge_flowd_protocol::StepRunFacts::tail_of(&run.stdout),
+            // The size of the text the tail is cut from. `step_bytes` above counts `stderr` a second time.
+            output_bytes: run.stdout.len() as u64,
+        });
         self.record.steps[idx].finished_at = Some(now);
         self.record.steps[idx].exit_code = run.exit_code;
         self.record.steps[idx].failed_command = run.failed_command.clone();

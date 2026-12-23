@@ -124,6 +124,45 @@ pub struct RunRow {
     pub requested_by: Option<String>,
     /// The run's `operation` label. The queue's own runs say `queue-candidate`.
     pub operation: Option<String>,
+    /// What flowd reported really ran the run's steps and what each used (`ci_runs::facts_of`). `None` when
+    /// nothing was reported.
+    pub ran: Option<Value>,
+}
+
+impl RunRow {
+    /// One line for a page: the runtime, then the sums of what the steps used.
+    pub fn ran_line(&self) -> String {
+        let Some(ran) = &self.ran else {
+            return "not recorded".to_string();
+        };
+        let steps = ran["steps"].as_array().cloned().unwrap_or_default();
+        let sum = |part: &str, key: &str| -> u64 {
+            steps.iter().filter_map(|s| s[part][key].as_u64()).sum()
+        };
+        let peak = steps
+            .iter()
+            .filter_map(|s| s["usage"]["memory_peak_bytes"].as_u64())
+            .max()
+            .unwrap_or(0);
+        // The bound that ended a step comes first: a page cuts a long cell at its end.
+        let mut line = match steps.iter().find_map(|s| s["stopped"]["limit"].as_str()) {
+            Some(limit) => format!("stopped: {limit}. "),
+            None => String::new(),
+        };
+        line.push_str(ran["runtime"].as_str().unwrap_or("unknown"));
+        if let Some(profile) = steps.iter().find_map(|s| s["profile"].as_str()) {
+            line.push_str(&format!(" {profile}"));
+        }
+        if steps.iter().any(|s| s["usage"].is_object()) {
+            line.push_str(&format!(
+                ": cpu {} ms, peak {} KiB, wrote {} KiB",
+                sum("usage", "cpu_usec") / 1000,
+                peak / 1024,
+                sum("disk", "bytes_written") / 1024
+            ));
+        }
+        line
+    }
 }
 
 // Plan: platform-forge-serial-queue (forge plan §4.9 step 8; decision 2; PRD P5); it waits on

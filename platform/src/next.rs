@@ -460,6 +460,16 @@ pub const ADVICE: &[Advice] = &[
     a("flowd_policy_denied", "flowd's policy does not let this project do that.", &[], Some(HOST)),
     a("flowd_session_refused", "flowd refused the plan service's own session.", &[], Some(HOST)),
     a("flowd_limit_reached", "flowd holds as many workflow versions as it takes for one project.", &[h("workflows.list", "use a version that is registered")], None),
+    // What FastEnv's step runtime never gives a step (`forge_sandbox::fastenv_exec::refused` in ctl). The flow file is
+    // refused when it is registered. The detail quotes the line of FastEnv's canon. Ran on the forge demo, no test.
+    a("ci_step_secret_refused", "A step of the flow file declares secrets. On this runner a step gets no secret: FastEnv's requirements keep a secret out of a job unless a broker hands it over at the point of use, and no broker is built for a CI step. No setting of yours changes that.",
+      &[h("workflows.register", "send the file again with no secrets: on any step"), h("guide.read", "the section ci says what a step may ask for")], None),
+    a("ci_step_docker_api_refused", "A step of the flow file asks for a Docker API or for containers of its own (capabilities: docker_api or nested_containers). On this runner a step gets neither: FastEnv needs no Docker daemon and puts no Docker socket in a job, and a job cannot start a container. No setting of yours changes that.",
+      &[h("workflows.register", "send the file again without that capability, and run the tool itself in the step"), h("guide.read", "the section ci says what a step runs in")], None),
+    a("ci_step_network_refused", "A step of the flow file asks for a network (capabilities: network). On this runner a step has loopback only: no route to the host and no route out. FastEnv's one bounded way out is an endpoint an operator declares on its version 1 server, which this runner does not use.",
+      &[h("workflows.register", "send the file again without that capability, with what the step needs committed in the repository"), h("guide.read", "the section ci says what a step runs in")], None),
+    a("ci_step_capability_refused", "A step of the flow file declares a capability that is a setting of a Docker container (image or docker_arg). This runner has no such thing.",
+      &[h("workflows.register", "send the file again without capabilities: on the step")], None),
     a("evidence_unavailable", "flowd could not show the run's evidence just now.", &[h("wait.retry", "send the call again")], None),
     // ---- The build store ----
     a("forge_build_store_unbuilt", "This server holds no build store, so there is no compile cache to read or size.", &[], Some(HOST)),

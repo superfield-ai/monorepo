@@ -475,6 +475,7 @@ impl BlueprintExecutor {
     fn report(&self, op: &Operation, profile: &Profile) -> Result<Report, Submit> {
         let mut report = Report {
             operation_id: op.operation_id.clone(),
+            run: None,
             tool_version: Some(op.tool_version.clone()),
             policy_version: Some(op.policy_version.clone()),
             commit_sha: Some(op.commit_sha.clone()),

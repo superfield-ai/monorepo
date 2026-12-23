@@ -12,6 +12,10 @@
 //!         no network, no secrets, no environment, no cache mounts by volume, no image build, no hard disk bound.
 //!         The independent watchdog still looks for a Docker container, so it does not stop a step of this runner.
 //!         The runner stops a step itself after `step_seconds`. The v1 `run_step` socket path still runs Docker.
+//!         With `step_runtime.profile` (checklist "Next, in order" item 4) every step runs under FastEnv's `ci-step`
+//!         profile: memory, processes, time, CPU time and an OBSERVED disk bound, with FastEnv's account of the
+//!         step in the attempt record. A flow file that asks for a secret, a Docker API or a network is refused
+//!         when it is registered. Ran on the forge demo, no test.
 //!         The native backend (`forge_sandbox::native_ci`) stays the path to parity and stays unselectable.
 
 use std::io::Read;
@@ -24,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use forge_core::SandboxConfig;
 use forge_flowd_protocol::AttemptRecord;
-use forge_sandbox::fastenv_exec::{plan_step, FastenvProgram};
+use forge_sandbox::fastenv_exec::{plan_step_profiled, FastenvProgram, StepProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::attempt_state::{RuntimeProbe, RuntimeSupervisor};
@@ -56,8 +60,47 @@ pub enum StepRuntimeConfig {
         /// step has none.
         #[serde(default)]
         build_store: Option<crate::build_store_mounts::BuildStoreMounts>,
+        /// The named set of bounds every step runs under ([`StepProfileConfig`]). Absent, a step has the memory,
+        /// process and CPU limits of flowd's execution profile and no bound on disk or CPU time, as before.
+        #[serde(default)]
+        profile: Option<StepProfileConfig>,
     },
 }
+
+// Plan: flowd-fastenv-sandbox-parity (docs/prototypes/forge-prototype-plan.md §5 ctl and §12; owner decision 4;
+//       checklist "Next, in order" item 4).
+// Intent: a step of an outside agent's workflow runs under one named set of bounds, and its record says what it
+//         used and which bound ended it.
+// Approach: `step_runtime.profile` names FastEnv's `ci-step` (`crates/fastenv/src/exec.rs`). flowd passes the
+//           memory and process limits of its own execution profile, the step time, and the two bounds below.
+//           FastEnv refuses the profile when one bound is missing, so nothing runs half bounded. FastEnv writes
+//           what the step used, and the engine puts it in the attempt record (`StepRunFacts`).
+//           The disk bound is observed: FastEnv walks the checkout and the writable mounts about ten times a
+//           second. It is not flowd's `workspace_bytes`, which promises a hard quota and stays refused on this
+//           runtime (`capabilities`).
+// Status: prototype, off by default. Ran on the forge demo, no test.
+/// `step_runtime.profile` in flowd's config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepProfileConfig {
+    /// The profile `fastenv exec` is asked for. It serves `ci-step`.
+    pub name: String,
+    /// The most bytes a step's checkout and its writable mounts may hold together. Observed, not hard.
+    pub disk_bytes: u64,
+    /// The most CPU time one step may use, in seconds.
+    pub cpu_seconds: u64,
+}
+
+/// How long the runner waits after `step_seconds` before it kills a step that FastEnv bounds itself. FastEnv ends
+/// the step at `step_seconds` and then writes its account. Its own exit took up to six minutes on the forge demo.
+const PROFILE_GRACE_SECS: u64 = 600;
+
+/// Where FastEnv leaves its account of the last step of an attempt.
+fn usage_path(run_root: &Path, id: &str) -> PathBuf {
+    run_root.join("step-usage").join(format!("{id}.json"))
+}
+
+pub use forge_sandbox::fastenv_exec::{reached_of, stop_of};
 
 fn default_step_seconds() -> u64 {
     900
@@ -130,6 +173,7 @@ pub struct FastenvStepRunner {
     run_root: PathBuf,
     step_seconds: u64,
     read_records: bool,
+    profile: Option<StepProfileConfig>,
     counter: AtomicU64,
 }
 
@@ -140,8 +184,15 @@ impl FastenvStepRunner {
             run_root,
             step_seconds,
             read_records: false,
+            profile: None,
             counter: AtomicU64::new(0),
         }
+    }
+
+    /// Run every step under FastEnv's named profile (`step_runtime.profile`).
+    pub fn with_profile(mut self, profile: Option<StepProfileConfig>) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// Ask for a step read record of every step (`step_runtime.read_records`).
@@ -227,7 +278,35 @@ impl AttemptStepRuntime for FastenvStepRunner {
             std::process::id(),
             self.counter.fetch_add(1, Ordering::SeqCst)
         );
-        let mut step = plan_step(&self.fastenv, sandbox, workspace, env, &fork_name, command)?;
+        // FastEnv's account of this step. One file per attempt, as for the read record below. An old one is never
+        // taken for this step's.
+        let usage = usage_path(&self.run_root, &id);
+        let _ = std::fs::remove_file(&usage);
+        let profile = match &self.profile {
+            None => None,
+            Some(profile) => {
+                if let Some(dir) = usage.parent() {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+                }
+                Some(StepProfile {
+                    name: profile.name.clone(),
+                    disk_bytes: profile.disk_bytes,
+                    cpu_seconds: profile.cpu_seconds,
+                    wall_clock_secs: self.step_seconds,
+                    usage_record: usage.clone(),
+                })
+            }
+        };
+        let mut step = plan_step_profiled(
+            &self.fastenv,
+            sandbox,
+            workspace,
+            env,
+            &fork_name,
+            command,
+            profile.as_ref(),
+        )?;
         // The record of what this step reads, for the shadow log. One file per attempt: its steps run one by one,
         // and the engine takes the file when the step ends. An old one is never taken for this step's.
         let observed = crate::check_reuse_inputs::observed_path(&self.run_root, &id);
@@ -288,6 +367,12 @@ impl AttemptStepRuntime for FastenvStepRunner {
         let err_flag = Arc::clone(&exhausted);
         let err_thread = std::thread::spawn(move || drain(err, limit, &err_flag));
 
+        // Under a profile FastEnv ends the step at `step_seconds` itself and then writes its account, so the
+        // runner's own stop comes later and is only for a FastEnv that does not end.
+        let runner_stop_after = match &self.profile {
+            Some(_) => self.step_seconds.saturating_add(PROFILE_GRACE_SECS),
+            None => self.step_seconds,
+        };
         let started = Instant::now();
         let mut stopped: Option<&str> = None;
         let status = loop {
@@ -302,7 +387,7 @@ impl AttemptStepRuntime for FastenvStepRunner {
             if stopped.is_none() {
                 if exhausted.load(Ordering::SeqCst) {
                     stopped = Some("the step's output passed its budget");
-                } else if started.elapsed() >= Duration::from_secs(self.step_seconds) {
+                } else if started.elapsed() >= Duration::from_secs(runner_stop_after) {
                     stopped = Some("the step ran longer than step_seconds");
                 }
                 if stopped.is_some() {
@@ -327,6 +412,21 @@ impl AttemptStepRuntime for FastenvStepRunner {
         if let Some(why) = stopped {
             stderr.push_str(&format!("\nflowd: stopped: {why}\n"));
         }
+        // The bound that ended the step, by its stable name, as the last line an agent reads.
+        if let Some((name, why)) = std::fs::read_to_string(&usage)
+            .ok()
+            .as_deref()
+            .and_then(stop_of)
+        {
+            stderr.push_str(&format!("\nflowd: step stopped: {name}: {why}\n"));
+        }
+        if let Some((name, why)) = std::fs::read_to_string(&usage)
+            .ok()
+            .as_deref()
+            .and_then(reached_of)
+        {
+            stderr.push_str(&format!("\nflowd: {name}: {why}\n"));
+        }
         let output_exhausted = exhausted.load(Ordering::SeqCst)
             || (stdout.len() + stderr.len()) as u64 > max_output_bytes;
         let passed = status.success() && stopped.is_none() && !output_exhausted;
@@ -340,13 +440,46 @@ impl AttemptStepRuntime for FastenvStepRunner {
     }
 
     /// `fastenv exec` sets `pids.max` on the run cgroup. No hard disk bound exists on this path, so a profile
-    /// with `workspace_bytes` is refused at admission (`profile_limits::admit`).
+    /// with `workspace_bytes` is refused at admission (`profile_limits::admit`). The observed bound of
+    /// `step_runtime.profile` is not a storage quota and does not change that answer.
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             pids_limit: true,
             storage_quota: false,
-            detail: "fastenv exec: run cgroup with pids.max, no hard disk bound".to_string(),
+            detail: match &self.profile {
+                Some(p) => format!(
+                    "fastenv exec, profile {}: run cgroup with pids.max, an observed disk bound of {} bytes, no \
+                     hard disk bound",
+                    p.name, p.disk_bytes
+                ),
+                None => "fastenv exec: run cgroup with pids.max, no hard disk bound".to_string(),
+            },
         }
+    }
+
+    fn kind(&self) -> &'static str {
+        "fastenv_exec"
+    }
+
+    /// FastEnv's account of the step that just ended (`fastenv.exec-usage.v1`), taken once.
+    fn take_account(&self, label: &str) -> Option<String> {
+        let path = usage_path(&self.run_root, &label_id(label));
+        let text = std::fs::read_to_string(&path).ok()?;
+        let _ = std::fs::remove_file(&path);
+        // Only a whole JSON object of a bounded size goes into the attempt record.
+        (text.len() <= 16 * 1024
+            && serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v| v.is_object()))
+        .then_some(text)
+    }
+
+    /// A step of this runtime gets no secret, no Docker API and no network. Each is refused by its stable name
+    /// (`forge_sandbox::fastenv_exec::refused`).
+    fn refuse_asks(&self, step: &str, secrets: &[String], capabilities: &[String]) -> Option<String> {
+        forge_sandbox::fastenv_exec::refuse_asks(&forge_sandbox::fastenv_exec::StepAsks {
+            step,
+            secrets,
+            capabilities,
+        })
     }
 }
 

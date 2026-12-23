@@ -44,8 +44,9 @@ pub use superfield_platform::ci_receipt::{
 use crate::dave::{self, Answer};
 use crate::defeat::{self, Hook};
 
-/// The CI sandbox Platform selects. Native FastEnv CI is not at parity yet, so every CI operation names Docker
-/// explicitly and nothing falls back to anything else.
+/// The CI sandbox admission pins on every CI operation, and the one the executor's contract names. It is what
+/// Platform asks for. It is not a record of what ran: an operator may point flowd at another step runtime
+/// (`step_runtime` in flowd's config), and the run's view then says what flowd reported (`facts_of`, `doc`).
 pub const SANDBOX: &str = "docker";
 /// The body field that pins the workflow.
 pub const WORKFLOW_FIELD: &str = "workflow_digest";
@@ -114,7 +115,115 @@ pub const DDL: &[&str] = &["create table if not exists ci_receipts (
                 check ((reused_receipt_digest is null) = (reused_execution_id is null)
                     and (execution_profile is null) = (reused_receipt_digest is not null));
         end if;
-    end $$"];
+    end $$",
+    // What the executor said really ran each CI request's steps, and what each step used (`facts_of`). One row per
+    // request that reported it. It is an account for a reader. No decision reads it.
+    "create table if not exists ci_run_facts (
+        request_id uuid primary key references service_requests (request_id),
+        tenant_id uuid not null references tenants (tenant_id),
+        facts jsonb not null,
+        recorded_at timestamptz not null default now()
+    )"];
+
+// Plan: forge prototype plan §12 and owner decision 4 (docs/prototypes/forge-prototype-plan.md); checklist "Next, in
+//       order" item 4 (docs/prototypes/forge-build-checklist.md).
+// Intent: a CI run's record says what really ran its steps, under which bounds, and what each step used. Before
+//         this the record said `"sandbox":"docker"` for every run, also when flowd ran the steps another way.
+// Approach: the executor's terminal report may carry `run`. `facts_of` keeps only the names and number shapes it
+//           knows, so no host path and no free text of the executor reaches a reader. The dispatcher stores it in
+//           the result transaction. `doc` shows it, and shows the admission pin apart as `sandbox_asked`.
+//           Nothing here is billed: `billing.md` has one CI meter, the run.
+// Status: prototype. Ran on the forge demo, no test.
+/// The step runtimes a report may name.
+const RUNTIMES: [&str; 2] = ["docker", "fastenv_exec"];
+/// The most steps one run's facts hold.
+const MAX_FACT_STEPS: usize = 64;
+
+fn short_name(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    })
+}
+
+/// The members of `from` named in `numbers` that are whole numbers, and those in `names` that are short names.
+fn picked(from: &Value, numbers: &[&str], names: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in numbers {
+        if let Some(n) = from.get(key).and_then(Value::as_u64) {
+            out.insert((*key).to_string(), n.into());
+        }
+    }
+    for key in names {
+        if let Some(s) = from.get(key).and_then(short_name) {
+            out.insert((*key).to_string(), s.into());
+        }
+    }
+    Value::Object(out)
+}
+
+/// The known part of an executor's `run`: the runtime, and for each step the profile, its limits, what it used and
+/// the bound that ended it. `None` when the report names no runtime Platform knows.
+pub fn facts_of(run: &Value) -> Option<Value> {
+    let runtime = run.get("runtime").and_then(short_name).filter(|r| RUNTIMES.contains(r))?;
+    let mut steps = Vec::new();
+    for step in run.get("steps").and_then(Value::as_array).into_iter().flatten().take(MAX_FACT_STEPS) {
+        let Some(id) = step.get("step").and_then(short_name) else { continue };
+        let account = step.get("account").unwrap_or(&Value::Null);
+        let mut out = json!({
+            "step": id,
+            "runtime": step.get("runtime").and_then(short_name).filter(|r| RUNTIMES.contains(r)),
+            "output_bytes": step.get("output_bytes").and_then(Value::as_u64),
+        });
+        if account.is_object() {
+            out["profile"] = account.get("profile").and_then(short_name).into();
+            out["network"] = account.get("network").and_then(short_name).into();
+            // How many secrets the runtime handed the step.
+            out["secrets"] = account.get("secrets").and_then(Value::as_u64).into();
+            out["disk_bound"] = account.get("disk_bound").and_then(short_name).into();
+            out["exit_code"] = account.get("exit_code").and_then(Value::as_i64).into();
+            out["wall_millis"] = account.get("wall_millis").and_then(Value::as_u64).into();
+            out["exit_was_late"] = account.get("exit_was_late").and_then(Value::as_bool).into();
+            out["limits"] = picked(
+                &account["limits"],
+                &["memory_bytes", "pids", "wall_clock_secs", "cpu_seconds", "disk_bytes"],
+                &[],
+            );
+            if let Some(cpus) = account["limits"].get("cpus").and_then(Value::as_f64) {
+                out["limits"]["cpus"] = cpus.into();
+            }
+            out["usage"] = picked(
+                &account["usage"],
+                &["cpu_usec", "memory_peak_bytes", "oom_kills", "io_read_bytes", "io_write_bytes", "pids_peak"],
+                &[],
+            );
+            out["usage"]["not_measured"] = account["usage"]["missing"]
+                .as_array()
+                .map(|m| m.iter().filter_map(short_name).take(8).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into();
+            out["disk"] = picked(&account["disk"], &["bytes_before", "bytes_after", "bytes_written"], &[]);
+            out["stopped"] = match &account["stopped"] {
+                s if s.is_object() => picked(s, &["limit_bytes", "used_bytes", "limit_secs", "used_secs"], &["limit"]),
+                _ => Value::Null,
+            };
+        }
+        steps.push(out);
+    }
+    Some(json!({ "runtime": runtime, "steps": steps }))
+}
+
+/// Keep `facts` for `request_id`. Runs inside the dispatcher's result transaction. The first record stands.
+pub fn record_facts(c: &mut Connection, tenant: &str, request_id: &str, facts: &Value) -> Result<(), Answer> {
+    c.query(
+        "insert into ci_run_facts (request_id, tenant_id, facts) values ($1::uuid, $2::uuid, $3::jsonb)
+         on conflict do nothing",
+        &[Some(request_id), Some(tenant), Some(&facts.to_string())],
+    )
+    .map_err(dave::pg)?;
+    Ok(())
+}
 
 /// A workflow digest: `sha256:` and 64 lowercase hex digits.
 pub fn valid_workflow_digest(text: &str) -> bool {
@@ -263,10 +372,29 @@ pub fn doc(
     // Green needs a succeeded request and its verified receipt. Only the defeat hook takes a success claim alone.
     let green =
         status == "succeeded" && (receipt.is_some() || defeat::on(Hook::TrustCiSuccessClaim));
+    // What flowd reported really ran the steps. A run recorded before the report carried it has none.
+    let r = c
+        .query(
+            "select facts::text from ci_run_facts where request_id = $1::uuid",
+            &[Some(request_id)],
+        )
+        .map_err(dave::pg)?;
+    let ran: Option<Value> = r
+        .rows
+        .first()
+        .and_then(|row| row[0].as_deref())
+        .and_then(|text| serde_json::from_str(text).ok());
     let mut doc = json!({
         "green": green,
         "workflow_digest": params[WORKFLOW_FIELD],
-        "sandbox": params["sandbox"],
+        // What ran the steps, as flowd reported it: `docker` or `fastenv_exec`. Null when nothing was reported:
+        // the run has not ended, never started a step, or ended before Platform recorded this.
+        "sandbox": ran.as_ref().map(|f| f["runtime"].clone()),
+        // What admission pinned on the operation. It is the ask, not what ran.
+        "sandbox_asked": params["sandbox"],
+        // Each step that ran: its profile, limits, what it used, and the bound that ended it. An account by the
+        // runtime. It is not in the receipt and it is not billed.
+        "steps": ran.as_ref().map(|f| f["steps"].clone()),
         "receipt": receipt,
     });
     // Only a run filed for a registered workflow has one.

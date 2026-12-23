@@ -472,7 +472,18 @@ fn refusal(error: ClientError) -> HostedPlanError {
                 detail: why.to_string(),
             }
         }
-        ProtocolError::InvalidRequest(detail) => HostedPlanError::Invalid(detail),
+        // What the step runtime never gives a step keeps its stable name on the way to the agent
+        // (`forge_sandbox::fastenv_exec::refused`): a secret, a Docker API, a network.
+        ProtocolError::InvalidRequest(detail) => {
+            match forge_sandbox::fastenv_exec::refused::name_of(&detail) {
+                Some(code) => HostedPlanError::Refused {
+                    code,
+                    detail: detail[code.len() + 1..].trim_start().to_string(),
+                    retryable: false,
+                },
+                None => HostedPlanError::Invalid(detail),
+            }
+        }
         ProtocolError::UnsupportedProtocol(_) => HostedPlanUnsupported::FlowdLacksCall.into(),
         ProtocolError::ResourceExhausted(detail) => HostedPlanError::Refused {
             code: "flowd_limit_reached",

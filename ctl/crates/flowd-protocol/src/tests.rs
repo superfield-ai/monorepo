@@ -328,6 +328,7 @@ fn attempt_record_names_only_the_next_step() {
         lifecycle: None,
         lifecycle_history: Vec::new(),
         runtime_name: None,
+        step_runs: Vec::new(),
     };
     assert_eq!(record.next_step_id(), Some("test"));
     assert_eq!(record.next_step_index(), Some(1));

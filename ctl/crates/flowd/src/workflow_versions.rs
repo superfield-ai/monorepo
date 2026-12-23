@@ -436,6 +436,19 @@ impl AttemptEngine {
         let text = std::str::from_utf8(file)
             .map_err(|_| ProtocolError::InvalidRequest("the flow file is not UTF-8".into()))?;
         let steps = steps_of(text, &registration.flow)?.steps;
+        // What the step runtime never gives a step is refused here too, by its stable name: with the prototype step
+        // runtime a secret, a Docker API and a network (`forge_sandbox::fastenv_exec::refuse_asks`). Docker
+        // refuses nothing here: the operator's grants decide at run time, as before.
+        let parsed = forge_flow::parse::parse_flow_yaml_named(text, &registration.flow.path)
+            .map_err(|why| ProtocolError::InvalidRequest(format!("flow file refused: {why}")))?;
+        for step in &parsed.steps {
+            if let Some(why) = self
+                .step_runner
+                .refuse_asks(&step.id, &step.secrets, &step.capabilities)
+            {
+                return Err(ProtocolError::InvalidRequest(why));
+            }
+        }
         // A declaration CI memory cannot read is refused here, where its author still looks at the file.
         forge_flow::gate::declared_inputs_from_flow_text(text, &registration.flow.path)
             .map_err(|why| ProtocolError::InvalidRequest(format!("flow file refused: {why}")))?;

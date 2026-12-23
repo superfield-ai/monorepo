@@ -465,6 +465,10 @@ pub struct ExecutionState {
     pub workflow_digest: String,
     #[serde(default)]
     pub receipt_json: String,
+    /// The attempt record's `step_runs`, as JSON text: what ran each step, what it used and the end of its output.
+    /// Empty when the record holds none. An account for a reader, never evidence.
+    #[serde(default)]
+    pub step_runs_json: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1138,6 +1142,53 @@ pub struct AttemptRecord {
     /// restart can find, adopt or kill exactly this attempt's container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_name: Option<String>,
+    /// What the step runtime said about each step that ran, oldest first (`StepRunFacts`). Empty on a record
+    /// written before the field existed. It is an account for a reader. It is not in the receipt and proves
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_runs: Vec<StepRunFacts>,
+}
+
+// Plan: flowd-fastenv-sandbox-parity (docs/prototypes/forge-prototype-plan.md §5 ctl and §12; checklist "Next, in
+//       order" item 4).
+// Intent: an attempt's record says what really ran each step, what the step used, and the end of what it printed.
+// Approach: the runtime's own account is kept as the JSON text the runtime wrote (`fastenv.exec-usage.v1` for the
+//           prototype step runtime), so this crate knows no FastEnv type. The output is the end of the step's
+//           scrubbed output, bounded. `GetExecution` carries the list as one JSON text (`step_runs_json`).
+// Status: prototype. Ran on the forge demo, no test.
+/// The most bytes of a step's output an attempt record keeps.
+pub const STEP_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+
+/// What the step runtime said about one step that ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRunFacts {
+    pub step_id: String,
+    /// What ran the step: `docker` or `fastenv_exec`.
+    pub runtime: String,
+    /// The runtime's own account of the step, as the JSON text it wrote. Empty when the runtime writes none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_json: String,
+    /// The end of the step's output, after flowd scrubbed the secrets it knows. At most
+    /// [`STEP_OUTPUT_TAIL_BYTES`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_tail: String,
+    /// All the bytes the step printed.
+    #[serde(default)]
+    pub output_bytes: u64,
+}
+
+impl StepRunFacts {
+    /// The end of `output`, cut at a character boundary.
+    pub fn tail_of(output: &str) -> String {
+        if output.len() <= STEP_OUTPUT_TAIL_BYTES {
+            return output.to_string();
+        }
+        let mut at = output.len() - STEP_OUTPUT_TAIL_BYTES;
+        while !output.is_char_boundary(at) {
+            at += 1;
+        }
+        output[at..].to_string()
+    }
 }
 
 impl AttemptRecord {

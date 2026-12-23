@@ -87,6 +87,10 @@ pub struct Report {
     pub logs: String,
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
+    /// What the executor says really ran the steps, and what each used. Platform keeps only the fields it knows
+    /// (`ci_runs::facts_of`). It is an account, never evidence: no decision reads it.
+    #[serde(default)]
+    pub run: Option<serde_json::Value>,
     /// What of the operation is still alive. `None` when the executor said nothing about it.
     #[serde(default)]
     pub inventory: Option<Inventory>,

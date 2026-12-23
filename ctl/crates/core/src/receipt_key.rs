@@ -435,6 +435,7 @@ pub fn sign_ci_manifest(
         lifecycle: Some(state),
         lifecycle_history: Vec::new(),
         runtime_name: None,
+        step_runs: Vec::new(),
     };
     key.sign_attempt(&record, now, cleanup_confirmed)
 }

@@ -521,6 +521,10 @@ fn run_json(run: &RunRow) -> Value {
         // agent that entered the ticket. The organization is billed, and the usage row names this agent.
         "requested_by": run.requested_by,
         "operation": run.operation,
+        // What flowd reported really ran the steps (`docker` or `fastenv_exec`), and each step's profile, limits and
+        // use. Null when nothing was reported. It is an account. It is not billed.
+        "sandbox": run.ran.as_ref().map(|f| f["runtime"].clone()),
+        "steps": run.ran.as_ref().map(|f| f["steps"].clone()),
     });
     match &run.view {
         RunView::Failed { summary } => doc["summary"] = summary.as_str().into(),
@@ -1359,11 +1363,12 @@ impl Forge {
             .query(
                 "select r.request_id::text, r.repository, r.commit_sha, r.params->>'workflow_digest', r.status,
                         c.receipt_digest, s.summary, r.params->>'workflow_version', c.reused_execution_id,
-                        r.agent_id::text, r.params->>'operation'
+                        r.agent_id::text, r.params->>'operation', f.facts::text
                  from service_requests r
                  left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
                      and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
                  left join service_request_results s on s.request_id = r.request_id and s.tenant_id = r.tenant_id
+                 left join ci_run_facts f on f.request_id = r.request_id and f.tenant_id = r.tenant_id
                  where r.tenant_id = $1::uuid and r.project_id = $2::uuid and r.kind = 'ci'
                    and ($3::uuid is null or (r.created_at, r.request_id) <
                        (select p.created_at, p.request_id from service_requests p
@@ -1438,6 +1443,7 @@ impl Forge {
                 view,
                 requested_by: row[9].clone(),
                 operation: row[10].clone(),
+                ran: row[11].as_deref().and_then(|text| serde_json::from_str(text).ok()),
             });
         }
         let next = out

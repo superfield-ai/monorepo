@@ -529,6 +529,10 @@ control_plane:
 #     root: /path/to/build-store     # <root>/<owner>/store is read-only in a job
 #     wrapper: /path/to/forge-rustc-cache
 #     job_budget_bytes: 1073741824   # the size limit of an attempt's own store
+#   profile:                         # every step runs under FastEnv's named profile. Absent: no disk or CPU time bound
+#     name: ci-step
+#     disk_bytes: 2147483648         # over the checkout and the writable mounts. Observed, not a hard quota
+#     cpu_seconds: 3600              # CPU time of one step
 ```
 
 ## The prototype step runtime over FastEnv
@@ -542,8 +546,9 @@ section 12). It ran once on the forge demo on 23 December 2026 and has no test.
   (`ctl/crates/sandbox/src/fastenv_exec.rs`, `ctl/crates/flowd/src/step_fastenv.rs`).
 - The project's `image` names a base of the fastenv data root as `fastenv:<base>`. Any other image is refused.
 - The job sees the workspace at `/workspace`, and flowd's clone of the project read-only at its own path.
-- Refused by name: a network other than `none`, a secret or an environment variable, a named volume, a
-  `dockerfile:` image, and an execution profile with `workspace_bytes`.
+- Refused by name: a network other than `none` (`ci_step_network_refused`), a secret (`ci_step_secret_refused`), a
+  Docker socket (`ci_step_docker_api_refused`), an environment variable, a named volume, a `dockerfile:` image, and
+  an execution profile with `workspace_bytes`.
 - The runner keeps one file per running step under `<run_root>/fastenv-steps`. The attempt supervisor reads it
   and stops the step's process group. No Docker call decides a step's fate.
 - Not covered: the independent watchdog of section 4.2 still looks for a Docker container, so it does not stop
@@ -556,6 +561,31 @@ section 12). It ran once on the forge demo on 23 December 2026 and has no test.
   failed lookup, a file of the image, the clock or a random number. `outside` is a digest of the base layer, the
   command, the limits and the binds. flowd's shadow predictions read it (`check_reuse`, below). Off by default.
   It ran on the forge demo on 23 December 2026 and has no test.
+- `profile` runs every step under FastEnv's named profile `ci-step` (`fastenv exec --profile`,
+  `crates/fastenv/src/exec.rs`). flowd passes the memory and process limits of its execution profile, `step_seconds`
+  as the wall clock, and the profile's `disk_bytes` and `cpu_seconds`. FastEnv refuses the profile when one of the
+  five bounds is missing, so no step runs half bounded. The disk bound counts the checkout and every writable mount.
+  FastEnv walks them about ten times a second, so it is observed and a step can pass it by a few megabytes. It is not
+  `workspace_bytes`, which promises a hard quota and stays refused here. A hard bound needs project quotas on the
+  volume, which an operator mounts as root.
+  FastEnv writes what the step used to `<run_root>/step-usage/<execution>.json` (`fastenv.exec-usage.v1`): CPU time,
+  peak memory, peak processes, bytes written, wall time and the bound that ended it. flowd keeps it in the attempt
+  record as `step_runs`, with the end of the step's scrubbed output (16 KiB), and `GetExecution` answers both as
+  `step_runs_json`. It is an account. It is not in the receipt. A step that a bound ended fails with a reason that
+  starts with `ci_step_disk_limit_exceeded`, `ci_step_memory_limit_exceeded`, `ci_step_cpu_time_limit_exceeded` or
+  `ci_step_time_limit_exceeded`. Under a profile the runner's own stop comes 600 seconds after `step_seconds`,
+  because FastEnv ends the step itself and then writes the account. Off by default. It ran on the forge demo on
+  23 December 2026 and has no test.
+- With this runtime `RegisterWorkflowVersion` refuses a flow file whose step asks for what FastEnv never gives a
+  job, by a stable name at the start of the refusal (`forge_sandbox::fastenv_exec::refused`). `secrets:` answers
+  `ci_step_secret_refused`: FastEnv's requirements keep a secret out of a job unless a broker hands it over
+  (`crates/fastenv/docs/prd.md`, section 4.6), and no broker is built for a step. `capabilities: docker_api` or
+  `nested_containers` answers `ci_step_docker_api_refused` (the same document, N-5, and
+  `redesign-architecture.md`, I-5). `capabilities: network` answers `ci_step_network_refused`: a job of
+  `fastenv exec` has loopback only, and FastEnv's one bounded way out is an endpoint an operator declares on its
+  version 1 server (`redesign-architecture.md`, I-3). `image` and `docker_arg` answer `ci_step_capability_refused`.
+  With Docker nothing changes: the operator's grants decide at run time. Both refusals of FastEnv's canon are
+  deduced from it, not decided by the owner.
 - `build_store` binds a store of compiled crates into every step (`ctl/crates/flowd/src/build_store_mounts.rs`,
   forge plan section 4.7). `<owner>` is the folder that holds the project's registered repository. A host program
   outside every job makes and fills `<root>/<owner>/store` as a trunk-only store of `forge-rustc-cache`. flowd binds

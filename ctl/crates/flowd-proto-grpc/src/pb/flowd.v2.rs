@@ -269,6 +269,9 @@ pub struct ExecutionState {
     pub workflow_digest: ::prost::alloc::string::String,
     #[prost(string, tag = "15")]
     pub receipt_json: ::prost::alloc::string::String,
+    /// The attempt record's step_runs as JSON text. Empty when it holds none.
+    #[prost(string, tag = "16")]
+    pub step_runs_json: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StepState {

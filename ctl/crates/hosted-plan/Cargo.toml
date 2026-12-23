@@ -20,6 +20,8 @@ forge-workflow = { path = "../workflow" }
 # The workflow calls go to flowd (`flowd_calls`).
 forge-flowd-client = { path = "../flowd-client" }
 forge-flowd-protocol = { path = "../flowd-protocol" }
+# The stable names of what the step runtime refuses a step (`fastenv_exec::refused`).
+forge-sandbox = { path = "../sandbox" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 

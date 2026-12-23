@@ -87,6 +87,7 @@ pub const CI: ReadOnlyPageModel = ReadOnlyPageModel {
                 field("commit_short_id", "commit"),
                 field("commit_subject", "subject"),
                 field("view", "result"),
+                field("ran", "ran in"),
             ],
         },
         // CI memory in shadow (forge plan §4.6): flowd's log, step by step. Every check still runs.
@@ -134,7 +135,7 @@ pub const CI: ReadOnlyPageModel = ReadOnlyPageModel {
             id: "runs",
             title: "runs",
             entity: "Run",
-            columns: &["request_id", "commit_short_id", "commit_subject", "view"],
+            columns: &["request_id", "commit_short_id", "commit_subject", "view", "ran"],
             opens: None,
         },
         ViewModel {
@@ -621,6 +622,8 @@ impl PageRows {
                     r.commit.short_id.clone(),
                     r.commit.subject.clone(),
                     r.view.as_str().to_string(),
+                    // What ran the steps and what they used, as flowd reported it.
+                    r.ran_line(),
                 ]
             }),
             "tickets" => {

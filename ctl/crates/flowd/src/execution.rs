@@ -86,6 +86,24 @@ pub trait AttemptStepRuntime: Send + Sync {
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities::enforcing_all()
     }
+
+    /// What runs a step, for the attempt record (`StepRunFacts::runtime`). The prototype step runtime answers
+    /// `fastenv_exec`.
+    fn kind(&self) -> &'static str {
+        "docker"
+    }
+
+    /// The runtime's own account of the step that just ended under `label`, as JSON text, taken once. `None`
+    /// when the runtime writes none.
+    fn take_account(&self, _label: &str) -> Option<String> {
+        None
+    }
+
+    /// Refuse a step of a flow file that asks this runtime for something it never gives, by a stable name.
+    /// `None` when the runtime decides such an ask at run time, as Docker does through the operator's grants.
+    fn refuse_asks(&self, _step: &str, _secrets: &[String], _capabilities: &[String]) -> Option<String> {
+        None
+    }
 }
 
 /// What running one step produced.
@@ -206,7 +224,7 @@ pub struct AttemptEngine {
     /// this, cancellation could free a slot and delete a workspace while a
     /// submitted step was still running in it.
     attempt_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
-    step_runner: Arc<dyn AttemptStepRuntime>,
+    pub(crate) step_runner: Arc<dyn AttemptStepRuntime>,
     pub(crate) docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
@@ -1805,6 +1823,28 @@ impl ExecutionBackend for AttemptEngine {
                     Some(limit) => format!("{reason}; {limit}"),
                     None => reason,
                 };
+                // The bound the step runtime ended the step for, by its stable name (`step_fastenv::stop_of`).
+                let stop = record
+                    .step_runs
+                    .iter()
+                    .rev()
+                    .find(|f| f.step_id == step.step_id)
+                    .and_then(|f| crate::step_fastenv::stop_of(&f.account_json));
+                let reason = match stop {
+                    Some((name, why)) => format!("{name}: {why}. {reason}"),
+                    None => reason,
+                };
+                // A limit the step reached and was not ended for. It is said after the step's own exit.
+                let reached = record
+                    .step_runs
+                    .iter()
+                    .rev()
+                    .find(|f| f.step_id == step.step_id)
+                    .and_then(|f| crate::step_fastenv::reached_of(&f.account_json));
+                let reason = match reached {
+                    Some((name, why)) => format!("{reason}; {name}: {why}"),
+                    None => reason,
+                };
                 self.stop(&mut record, StopCause::StepFailed, Some(reason), now)?;
             }
             _ => {
@@ -2080,6 +2120,7 @@ impl AttemptEngine {
             // Persisted with Preparing → Ready, before any step container
             // is created (`runtime-name-reconcile`).
             runtime_name: Some(crate::runtime_identity::runtime_name_here(execution_id)),
+            step_runs: Vec::new(),
         };
         if let Some(guard) = &self.protection {
             let own_workspace = intent.workspace.is_none();

@@ -376,6 +376,7 @@ fn main() -> ExitCode {
             step_seconds,
             read_records,
             build_store,
+            profile,
         } => {
             if let Some(store) = build_store {
                 if !store.wrapper.is_file() || !store.root.is_dir() {
@@ -407,7 +408,15 @@ fn main() -> ExitCode {
                 config.run_root.clone(),
                 *step_seconds,
             )
-            .with_read_records(*read_records);
+            .with_read_records(*read_records)
+            .with_profile(profile.clone());
+            if let Some(profile) = profile {
+                eprintln!(
+                    "flowd: PROTOTYPE ONLY: every step runs under FastEnv's profile `{}`: at most {} bytes on disk \
+                     (observed, not hard), {} seconds of CPU time and {} seconds",
+                    profile.name, profile.disk_bytes, profile.cpu_seconds, step_seconds
+                );
+            }
             match runner.probe() {
                 Ok(said) => eprintln!(
                     "flowd: PROTOTYPE ONLY: attempt steps run through `{} exec` (data root {}), not Docker: {said}",
