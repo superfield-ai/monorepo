@@ -8,6 +8,9 @@
 //           answers that fit an open term, and composes again. It moves no branch.
 //           The queue's checkout is no server, and nothing readied it for plain pushes. So the verb closes pushes to
 //           Sharp's own refs there first, once: a checkout that already holds such a ref is refused by name.
+//           `"gate": "caller"` in the request says that the caller runs the gate on the candidate itself. Sharp then
+//           runs no command and needs no sandbox, and the report names the gate it owes. Without that field Sharp
+//           runs the gate, and refuses with `sandbox_unavailable` when no launcher is named.
 // Status: implemented, compile only, untested. Its callers are `forgectl-hosted-plan --sharp` and
 //         `forgectl queue-split --sharp`.
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +41,21 @@ struct Request {
     /// Who keeps the record of the answers. Required with an answer.
     #[serde(default)]
     answered_by: String,
+    /// Who runs the gate on the candidate. `sharp` when the request does not say.
+    #[serde(default)]
+    gate: GateBy,
+}
+
+/// Who runs the gate on the candidate.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum GateBy {
+    /// Sharp, in the sandbox that `SHARP_CHECK_SANDBOX` names. With none the verb refuses.
+    #[default]
+    Sharp,
+    /// The caller, with a check of its own on the candidate, before it lands it. Sharp runs no command, and the
+    /// report names the gate it owes (`gate_owed`).
+    Caller,
 }
 
 pub fn command() -> Command {
@@ -64,7 +82,11 @@ pub fn run(_: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let runner = SandboxedCheck::from_env();
     let mut kept = BTreeSet::new();
     loop {
-        let report = forge::compose_candidate(&request, &runner).map_err(named)?;
+        let report = match asked.gate {
+            GateBy::Sharp => forge::compose_candidate(&request, &runner),
+            GateBy::Caller => forge::compose_candidate_gate_by_caller(&request),
+        }
+        .map_err(named)?;
         let mut again = false;
         for (_, outcome) in &report.members {
             let MemberOutcome::Question { terms } = outcome else {

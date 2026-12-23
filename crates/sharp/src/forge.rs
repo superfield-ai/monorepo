@@ -304,6 +304,11 @@ pub struct CandidateReport {
     pub members: Vec<(String, MemberOutcome)>,
     /// Whether a gate command ran on the candidate tree and passed. `false` when trunk names no gate.
     pub gated: bool,
+    /// The gate command that the candidate tree asks for and that Sharp did not run, because the caller said it
+    /// runs the gate itself ([`compose_candidate_gate_by_caller`]). `None` in every other report. With it the
+    /// candidate is not proven to compile, and the caller must not land it before its own check passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_owed: Option<Vec<String>>,
 }
 
 /// Trunk plus the members merged so far.
@@ -331,19 +336,7 @@ pub fn compose_candidate(
         )));
     }
     // Every ref is read once, here. A push during the fold changes the next candidate, not this one.
-    let mut heads = Vec::new();
-    for member in &request.members {
-        let wanted =
-            ObjectId::from_hex(&member.head_oid).map_err(|e| ForgeError::Request(e.to_string()))?;
-        let observed = branch_target(&repo, &member.branch_ref)?;
-        heads.push(if observed == Some(wanted) {
-            Ok(gitlib::read_commit(&repo, wanted)?)
-        } else {
-            Err(MemberOutcome::Moved {
-                observed_oid: observed.map(|id| id.to_hex()),
-            })
-        });
-    }
+    let heads = member_heads(&repo, request)?;
     let (mut stack, mut outcomes) = fold(&repo, &trunk, request, &heads, None)?;
     if stack.tip.id != trunk.id {
         let report = run_gate(&repo, stack.tip.tree, trunk.id, runner)?;
@@ -363,7 +356,70 @@ pub fn compose_candidate(
             .zip(outcomes)
             .collect(),
         gated: stack.gated,
+        gate_owed: None,
     })
+}
+
+// Plan: sharp-forge-compose-candidate (forge plan section 4.9 step 6: "The queue tests trunk, plus the tickets
+//       ahead, plus this ticket. Sharp merges."); forge prototype, 23 December 2026
+// Intent: a hosted queue whose host has no sandbox launcher still composes with Sharp. Its own CI run of the
+//         candidate is the gate, and it lands nothing without that run.
+// Approach: the caller asks for it by name. Nothing here is a fallback: [`compose_candidate`] still refuses with
+//           no sandbox. This fold runs no command at all, so no member's code runs on the host. The report names
+//           the gate command it owes, and `gated` is false. A member that would change trunk's gate is still a
+//           question, because that is read from the trees and runs nothing.
+// Status: implemented, compile only, untested. Ran once on the development host's demo.
+/// [`compose_candidate`] for a caller that runs the gate itself, on the candidate, before it lands it. Sharp runs
+/// no gate command and needs no sandbox. The report's `gate_owed` names the command the candidate tree asks for.
+pub fn compose_candidate_gate_by_caller(
+    request: &CandidateRequest,
+) -> Result<CandidateReport, ForgeError> {
+    require_plain_push_merge(&request.repo)?;
+    let repo = open_repo(&request.repo)?;
+    let trunk = commit(&repo, &request.trunk_oid)?;
+    if branch_target(&repo, &request.trunk_ref)? != Some(trunk.id) {
+        return Err(ForgeError::Request(format!(
+            "{} no longer names {}",
+            request.trunk_ref, request.trunk_oid
+        )));
+    }
+    let heads = member_heads(&repo, request)?;
+    let (stack, outcomes) = fold(&repo, &trunk, request, &heads, None)?;
+    let policy = land::load_trunk_policy(&repo, trunk.id)?;
+    let owed = land::detect_gate(&repo, stack.tip.tree, &policy)?.map(|(argv, _)| argv);
+    Ok(CandidateReport {
+        trunk_oid: request.trunk_oid.clone(),
+        candidate_oid: (stack.tip.id != trunk.id).then(|| stack.tip.id.to_hex()),
+        members: request
+            .members
+            .iter()
+            .map(|m| m.ticket.clone())
+            .zip(outcomes)
+            .collect(),
+        gated: false,
+        gate_owed: Some(owed.unwrap_or_default()),
+    })
+}
+
+/// The commit of each member, or `Moved` when its ref names another one.
+fn member_heads(
+    repo: &Repo,
+    request: &CandidateRequest,
+) -> Result<Vec<Result<gitlib::Commit, MemberOutcome>>, ForgeError> {
+    let mut heads = Vec::new();
+    for member in &request.members {
+        let wanted =
+            ObjectId::from_hex(&member.head_oid).map_err(|e| ForgeError::Request(e.to_string()))?;
+        let observed = branch_target(repo, &member.branch_ref)?;
+        heads.push(if observed == Some(wanted) {
+            Ok(gitlib::read_commit(repo, wanted)?)
+        } else {
+            Err(MemberOutcome::Moved {
+                observed_oid: observed.map(|id| id.to_hex()),
+            })
+        });
+    }
+    Ok(heads)
 }
 
 /// One pass over the members. With `gate`, each step is gated before it joins the stack.
