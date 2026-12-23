@@ -126,6 +126,9 @@ pub fn host_arch() -> &'static str {
 pub struct Image {
     pub layers: Vec<Vec<Entry>>,
     pub entrypoint: Vec<String>,
+    /// The config's `Cmd` and `WorkingDir`. Empty writes neither.
+    pub cmd: Vec<String>,
+    pub working_dir: String,
     pub env: Vec<String>,
     pub user: String,
     /// The paths of the config's `Volumes`. Empty writes no `Volumes`.
@@ -140,6 +143,8 @@ impl Image {
         Image {
             layers,
             entrypoint: vec![],
+            cmd: vec![],
+            working_dir: String::new(),
             env: vec![],
             user: String::new(),
             volumes: vec![],
@@ -205,6 +210,12 @@ pub fn write_image(layout: &Path, image: &Image) -> Built {
         },
         "rootfs": {"type": "layers", "diff_ids": diff_ids},
     });
+    if !image.cmd.is_empty() {
+        config["config"]["Cmd"] = json!(image.cmd);
+    }
+    if !image.working_dir.is_empty() {
+        config["config"]["WorkingDir"] = json!(image.working_dir);
+    }
     if !image.volumes.is_empty() {
         config["config"]["Volumes"] = image
             .volumes
