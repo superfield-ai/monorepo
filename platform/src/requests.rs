@@ -1624,8 +1624,28 @@ async fn cancel_op(
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         let tenant = dave::tenant(&mut c, &agent)?;
-        let recorded =
-            crate::cancellation::request(&mut c, &tenant, &agent, &id, incarnation.as_deref())?;
+        let recorded = match crate::cancellation::request(
+            &mut c,
+            &tenant,
+            &agent,
+            &id,
+            incarnation.as_deref(),
+        ) {
+            Ok(recorded) => recorded,
+            // The request has its result, and the cancel does not change it. Its executor may still hold something
+            // of it: flowd keeps a CI attempt whose outcome it calls unknown, with the project's one slot. The
+            // cancel is passed on once, and a repeat is harmless by the executor's contract (`executor.rs`). The
+            // refusal stays, and its `next` says what to read.
+            Err((409, body)) if body["error"] == "already_terminal" => {
+                if let Some(d) = dispatcher.as_ref() {
+                    if let Err(e) = d.cancel_leftover(&mut c, &id) {
+                        eprintln!("cancel: leftover of {id}: {e}");
+                    }
+                }
+                return Err((409, body));
+            }
+            Err(e) => return Err(e),
+        };
         if recorded.new {
             crate::cancellation::audit_requested(
                 audit.as_deref(),
@@ -2956,7 +2976,9 @@ const COLUMNS: &str =
     snapshot_id::text, manifest_digest,
     (select d.operation_id from service_request_dispatches d where d.request_id = service_requests.request_id),
     (select d.tool_version from service_request_dispatches d where d.request_id = service_requests.request_id),
-    (select d.status from service_request_dispatches d where d.request_id = service_requests.request_id)";
+    (select d.status from service_request_dispatches d where d.request_id = service_requests.request_id),
+    (select d.last_error from service_request_dispatches d where d.request_id = service_requests.request_id
+       and d.status = 'submitted' and d.last_error like 'waiting %')";
 
 /// One record and its artifacts, or `None`.
 fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Option<Value>, Answer> {
@@ -3042,6 +3064,11 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
         if let Some(v) = row.get(i).and_then(|v| v.as_ref()) {
             doc[field] = v.as_str().into();
         }
+    }
+    // What the executor says a run that has not started waits for (`dispatch.rs`), such as flowd's one slot of the
+    // project held by an attempt whose outcome is unknown.
+    if let Some(v) = row.get(20).and_then(|v| v.as_ref()) {
+        doc["waiting"] = v.as_str().into();
     }
     // The request's cancel and how far it reconciled (`cancellation.rs`), when it has one.
     if let Some(k) = crate::cancellation::doc(c, &id)? {
