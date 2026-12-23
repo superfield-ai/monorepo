@@ -633,11 +633,11 @@ Evidence: the `image extend` tests of `crates/melt-cli/tests/image.rs` (a two-la
 
 ## Operator order for a new host
 
-`melt new` writes this order as `deploy/database.yaml`, `deploy/deploy.yaml` and `docs/deploy.md` (`docs/design/new.md`, "The deploy spec").
+`melt new` writes this order as `deploy/database.yaml`, `deploy/deploy.yaml` and `docs/deploy.md`, with the settings files `deploy/cred.yaml` for the serving host and `deploy/cred-seal.yaml` for the control host (`docs/design/new.md`, "The deploy spec").
 
 Every step is a shipped command (feature `ccsd-ctl-imports-admin-password`). No password is a file at any step.
 
-Each `ccsd-ctl` and `ccsd-pg-broker` command below is also `melt cred ctl` and `melt cred pg-broker`, so the host needs no CCSD program beside `melt` ("The `melt cred` command"). The guide `melt new` writes still names CCSD's own programs.
+Each `ccsd-ctl` and `ccsd-pg-broker` command below is also `melt cred ctl` and `melt cred pg-broker`, so the host needs no CCSD program beside `melt` ("The `melt cred` command"). The guide `melt new` writes spells them that way.
 
 This order is for a host that serves a release. It runs the one-account model, the default ("The one-account model", below). On the dev path, `melt dev up`, `run` and `hold` do steps 1 to 4 themselves, on a new store at `<root>/ccsd/store` that the run's teardown removes ("The CCSD stage of a dev run"). With `--init-host` they also do steps 5 and 6 ("The two phases of a dev run").
 
@@ -645,7 +645,7 @@ Binaries and images are built on a development or control host, never on a stagi
 
 Every host path of the scaffold's specs and guide is under one directory the operator owns: `--host-dir` of `melt new`, or `$HOME/.local/state/melt/<app>` (`docs/design/new.md`, "The host dir"). The guide's first step makes it. No step needs an administrator for a directory, and Superfield's tools need no root.
 
-**CCSD starts on the remote operator seal** (feature `melt-host-guide-uses-remote-operator-seal`, 12 December 2026; ccsd ADR 0022, profile `operator-seal-remote-ssh`, qualified by `ccsd-operator-seal-remote-over-ssh`). Step 1 keeps CCSD's KEK off the serving host. The operator starts `ccsd-seal-service --dir DIR --socket B_SOCK --allow-uid UID` on the control host, by hand or with `melt init-host --cred-only` there, and a supervised `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -R A_SOCK:B_SOCK` from there to the serving host. The serving host's sshd sets `StreamLocalBindUnlink yes`, `StreamLocalBindMask 0177`, `AllowStreamLocalForwarding remote` and `AllowTcpForwarding remote`. `ccsd` starts with `--seal-service A_SOCK --seal-service-uid <the operator's UID on the serving host> --seal-service-key <the service's public key>`. No `ccsd` command of the guide lacks `--seal-service`, and a melt-cli test of `melt new` holds the emitted guide to that. A dropped forward makes CCSD refuse calls that need the key with `Unavailable`, and the same process serves again once ssh reconnects. A host that ran the software seal moves with the guide's "Moving a host to the remote seal": `ccsd-ctl seal migrate A_SOCK`, a restart with the seal flags, then `ccsd-ctl seal erase-retired`, or in team mode `seal request migrate|erase-retired --out-dir DIR`, the approvers' bundle, and the step with `--bundle FILE` (ccsd ADR 0029). The guide's commands run in `ccsd/crates/core/tests/session_keep_process.rs` on one host, with a stand-in for ssh. `melt init-host` and `melt deploy`'s `pg_rotation` call `VaultInit` on whatever seal `ccsd` runs, so they need no change. `tests/init_host_remote_seal.rs` runs `melt init-host` against a `ccsd` on the seal service.
+**CCSD starts on the remote operator seal** (feature `melt-host-guide-uses-remote-operator-seal`, 12 December 2026; ccsd ADR 0022, profile `operator-seal-remote-ssh`, qualified by `ccsd-operator-seal-remote-over-ssh`). Step 1 keeps CCSD's KEK off the serving host. The operator starts `ccsd-seal-service --dir DIR --socket B_SOCK --allow-uid UID` on the control host, by hand or with `melt init-host --cred-only` there, and a supervised `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -R A_SOCK:B_SOCK` from there to the serving host. The serving host's sshd sets `StreamLocalBindUnlink yes`, `StreamLocalBindMask 0177`, `AllowStreamLocalForwarding remote` and `AllowTcpForwarding remote`. `ccsd` starts with `--seal-service A_SOCK --seal-service-uid <the operator's UID on the serving host> --seal-service-key <the service's public key>`. The settings file `melt new` writes names the seal's socket, UID and key, and a melt-cli test of `melt new` holds it to that. A dropped forward makes CCSD refuse calls that need the key with `Unavailable`, and the same process serves again once ssh reconnects. A host that ran the software seal moves with the guide's "Moving a host to the remote seal": `ccsd-ctl seal migrate A_SOCK`, a restart with the seal flags, then `ccsd-ctl seal erase-retired`, or in team mode `seal request migrate|erase-retired --out-dir DIR`, the approvers' bundle, and the step with `--bundle FILE` (ccsd ADR 0029). The guide's commands run in `ccsd/crates/core/tests/session_keep_process.rs` on one host, with a stand-in for ssh. `melt init-host` and `melt deploy`'s `pg_rotation` call `VaultInit` on whatever seal `ccsd` runs, so they need no change. `tests/init_host_remote_seal.rs` runs `melt init-host` against a `ccsd` on the seal service.
 
 **No development-only exception is left** (feature `ccsd-software-seal-retired`, owner decision of 12 December 2026, ccsd ADR 0005 "Owner decision, 12 December 2026"). No supported path starts `ccsd` with the software key beside its store: `ccsd` has no `--dev-software-seal` or `--kek-dir`, and a start with `--store` and no `--seal-service` exits 2. `melt dev` runs a local `ccsd-seal-service` under its run root ("The CCSD stage of a dev run"). The test fixtures that start `ccsd` with a store start a local `ccsd-seal-service` first and pass `--seal-service`, `--seal-service-uid` and `--seal-service-key`: `crates/melt-cli/tests/support_ccsd_proc` (`ccsd_args` takes the seal service), `crates/melt-cli/src/scheduler_ccsd_secrets.rs` and `crates/melt-cli/src/scheduler_wiring.rs` (`dev_ccsd::tests::TestSeal`), `crates/melt-cli/tests/deploy_pg_rotation.rs`, `deploy_redeploy_after_stop.rs`, `deploy_telemetry_readers.rs`, `native_reference_real.rs`, `separate_accounts_deploy_hand_run.rs`, `web_bundle_ccsd.rs`, `crates/melt-cred/tests/ccsd.rs`, and Platform's `tests/common/ccsd.rs` and `tests/db_password_rotation.rs`. A repository test in ccsd fails on any `ccsd` start with `--store` and no `--seal-service` in melt, Platform and ccsd test code.
 
@@ -1539,7 +1539,7 @@ users:
 
 The file holds no secret and has no key for one. It must be a regular file, not a link. Its owner must be the calling user or root, and group and other must not be able to write it, because another user could otherwise point a command at a false core.
 
-Melt refuses a named file that does not exist, a file that does not parse, an unknown key, a path that is not absolute, a UID that is not a number, a profile word CCSD does not have, and a wrong owner or mode. It exits 2 before any CCSD code runs, with a line that starts `melt cred:` and names the file and the key. This holds for every role, those that get nothing filled among them. Melt checks nothing else about a value.
+Melt refuses a named file that does not exist, a file that does not parse, an unknown key, a path that is not absolute, a UID that is not a number, a `store_id` or `seal.key` with a character that is no hex digit, a profile word CCSD does not have, and a wrong owner or mode. It exits 2 before any CCSD code runs, with a line that starts `melt cred:` and names the file and the key. This holds for every role, those that get nothing filled among them. Melt checks nothing else about a value.
 
 ### What is filled
 
@@ -1577,7 +1577,7 @@ The filled flags come first. The user's arguments follow as one unbroken run. A 
 
 `melt cred` fills nothing from `state` and `start`. Only `melt init-host` uses them.
 
-Not built yet: `melt dev`, `melt deploy` and `melt web-bundle sign` do not read this file, and `melt new` writes none.
+Not built yet: `melt dev`, `melt deploy` and `melt web-bundle sign` do not read this file. `melt new` writes one for each host (`docs/design/new.md`, "The deploy spec").
 
 ## The CCSD roles `melt init-host` starts
 
@@ -1608,7 +1608,7 @@ start:
 
 A serving host lists `audit-sink`, `audit-verifier` and `core`. A control host that holds the seal lists `seal-service` alone. A host that keeps its seal local lists `seal-service` before `core`. Paths in `args` are best absolute: a role runs in the directory the command ran in.
 
-`--cred-only` needs `state` and `start`, and `socket` when `core` is listed. It exits 2 and names a missing key before it makes a directory or starts a role.
+`--cred-only` needs `state` and `start`, and `socket` when `core` is listed. It refuses a value that still holds `FILL-IN-`, the mark of a value `melt new` left for the operator. It exits 2 and names the key, or the role and its flag, before it makes a directory or starts a role.
 
 **Setting up.** Melt makes these directories when they are missing, with mode 0700: `state`, the directory of `socket` and the one above `store` when `core` is listed, and the directory of `seal.socket` when `seal-service` is listed. A directory that exists is never changed. For a role under another user Melt makes none of them. Melt makes no user, no mount and no unit, and runs nothing as root.
 
@@ -1629,9 +1629,9 @@ After an unclean stop CCSD opens its store only with a `--responder`, and starts
 
 **What stays with the operator:** the settings file, the ssh forward of a remote seal, importing the admin password, applying the policy, keeping sessions, and the brokers. Each is a `melt cred` command or a `melt deploy` action.
 
-Not built: a boot unit, and a settings file from `melt new`.
+Not built: a boot unit.
 
-Tests, advisory, one host and one UID: `tests/init_host_cred.rs` runs the `melt` program, a real core and a real seal service, and for the full run a real Postgres and brokers. No host restart is run, and the audit roles are not started.
+Tests, advisory, one host and one UID: `tests/init_host_cred.rs` runs the `melt` program, a real core and a real seal service, and for the full run a real Postgres and brokers. No host restart is run, and the audit roles are not started. `tests/new_cred_settings.rs` starts them, with core, from the settings `melt new` writes.
 
 ## Node registry
 

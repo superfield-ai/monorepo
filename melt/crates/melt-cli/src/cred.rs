@@ -79,6 +79,11 @@ const ROLES: &[Role] = &[
     ),
 ];
 
+/// Whether `word` names a role.
+pub(crate) fn is_role(word: &str) -> bool {
+    ROLES.iter().any(|r| r.name == word)
+}
+
 /// The words that make `melt` CCSD's program of `role` with no settings file read, in front of that program's own
 /// arguments. `melt dev` and `melt deploy` start each CCSD role with them.
 pub const fn leading_words(role: &'static str) -> [&'static str; 3] {
