@@ -1,0 +1,36 @@
+# The CCSD settings of the serving host. `melt cred` and `melt init-host` read this file from the app's directory.
+# docs/deploy.md says when to replace each FILL-IN- value. The file holds no secret. Only you may be able to write it.
+socket: __HOST_DIR__/ccsd/core.sock
+store: __HOST_DIR__/ccsd/store
+# Where `melt init-host` keeps the store id, the logs and the pids of the roles it starts.
+state: __HOST_DIR__/ccsd/state
+users:
+  allow: [FILL-IN-OPERATOR-UID]
+  admin: [FILL-IN-OPERATOR-UID]
+  pg_brokers:
+    - { uid: FILL-IN-OPERATOR-UID, provider: melt-pg }
+# The seal service runs on the control host (deploy/cred-seal.yaml). The ssh forward puts its socket here.
+seal:
+  socket: __HOST_DIR__/ccsd/seal.sock
+  uid: FILL-IN-OPERATOR-UID
+  key: "FILL-IN-SEAL-KEY"
+# The CCSD roles of this host, in start order. `args` holds only the flags that have no key above.
+start:
+  - role: audit-sink
+    args: ["--dir", "__HOST_DIR__/ccsd/audit/sink", "--socket", "__HOST_DIR__/ccsd/audit/sink.sock"]
+  - role: audit-verifier
+    args: [
+      "--serve", "__HOST_DIR__/ccsd/audit/verifier.sock",
+      "--sink", "__HOST_DIR__/ccsd/audit/sink.sock",
+      "--seed-file", "__HOST_DIR__/ccsd/audit/verifier/seed",
+      "--key-id", "FILL-IN-VERIFIER-KEY-ID",
+      "--core-socket", "__HOST_DIR__/ccsd/core.sock",
+      "--core-uid", "FILL-IN-OPERATOR-UID"
+    ]
+  # Without a responder CCSD refuses to open its store again after a crash or a power loss.
+  - role: core
+    args: [
+      "--responder", "FILL-IN-OPERATOR-UID",
+      "--audit-shipper", "__HOST_DIR__/ccsd/audit/shipper.json",
+      "--receipt-issuer-key", "FILL-IN-RECEIPT-ISSUER-KEY"
+    ]

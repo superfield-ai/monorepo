@@ -23,6 +23,14 @@ The notes of each ctl release. See "Release notes" in [AGENTS.md](AGENTS.md).
   otherwise it is refused as `batch-lane-mismatch`, or `batch-lane-no-scope`
   when trunk has no picker. `show-batch` and `check-merge-ready --batch` print
   the lane. A `gate-packages` line is handled as before.
+- `forge-rustc-cache` never sets the time of a hardlinked file
+  (`rustc-cache-restore-changes-files-a-linker-reads`). A cache hit in one
+  build dir no longer stops a wild link in another with "was changed while we
+  were running". The smallest output of each crate, usually its `.rmeta`, is
+  now a private copy with a new time, so a restored build dir takes more disk
+  than before. Store entries keep their format. The fix works once every build
+  on the host runs the new wrapper, so install it before you drop
+  `FORGE_RUSTC_CACHE_RESTORE=copy`.
 
 - `build-output register --worktree <path> <dir>` records who owns a build
   dir: the plan feature of the worktree's branch, or the worktree itself when
