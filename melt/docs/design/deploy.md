@@ -717,6 +717,57 @@ Limits. Not proven, and not built:
 - Separate accounts do not make a host fit for production alone. The risks of the one-account model that this removes are the workload's reach into CCSD's policy, secrets, sessions and files. The unprivileged tier's confinement remains an aid and not a boundary against a hostile image (`docs/design/runtime-unprivileged.md`).
 - An administrator's account that holds `CAP_SETUID` can become any account, so its compromise is CCSD's. That account runs only `melt deploy` and CCSD.
 
+### The CCSD roles under their own users
+
+Feature `melt-init-host-starts-ccsd-roles-as-their-own-users`. Code: `crates/melt-cli/src/init_host/cred_user.rs`. `melt init-host` starts a CCSD role as the user the settings file gives it ("The CCSD roles `melt init-host` starts"). It is an opt-in per role. With none of the keys below every role runs as the calling user, and nothing here applies.
+
+The user of a role is the first of these:
+
+1. `user` of the role's `start` entry, a UID or `UID:GID`. A UID alone gets its primary group from the host's user database.
+2. For `core`, `users.core`. For `seal-service`, `users.service`.
+3. The calling user.
+
+```yaml
+users: { core: 991, service: 992, allow: [1000], admin: [1000] }
+seal: { socket: /srv/ccsd/seal/s.sock, uid: 992, dir: /srv/ccsd/key }
+start:
+  - role: seal-service
+    user: "992:991"
+    args: ["--socket-gid", "991"]
+  - role: core
+```
+
+A role whose user is given starts through `melt_runtime::as_account`. Before CCSD's code runs, the process sets `no_new_privs`, drops every supplementary group, sets its real, effective and saved UID and GID, and drops every capability. A caller that names its own UID and holds no `CAP_SETGID` cannot drop its groups, so the role keeps them. A role under another user starts in `/`, so its `args` need absolute paths. Because core holds no capability, it starts a child role only as its own user.
+
+**What the operator makes.** Melt makes no user, no directory for another user, and changes no owner. For a role under another user:
+
+- The directory of `socket` and the one above `store` belong to core's user. The directory of `seal.socket` and `seal.dir` belong to the seal service's user.
+- Root owns the settings file, and the role's user can read it. A role reads only a file of its own user or root's.
+- The role's user can run the `melt` file.
+- CCSD's sockets open to their own user alone. The seal service's socket opens to core's group with `--socket-gid`. The service gives its socket that group only when it runs with it, so its `user` names the group, as in the example, and its socket directory lets the group through. Core's socket opens to other accounts when the operator changes its mode after core starts.
+
+`state` stays the caller's. The keeper opens a role's log there and hands it to the role.
+
+**The refusals.** `--cred-only` checks every role before it makes a directory or starts a process, and the keeper checks again when it starts. Each refusal exits 2 and names the role. No role is ever started as the caller in place of the user it was given. Refused are:
+
+- root as the user or the group, and the id 4294967295, which the kernel reads as "no change";
+- a UID the host's user database does not hold. The caller's own UID is not looked up;
+- another user or group while the calling account lacks `CAP_SETUID` or `CAP_SETGID`;
+- a settings file that root does not own, for a role under another user;
+- one of the directories above that is missing, is a link, or belongs to another user than the role's;
+- a role that runs already under another user than the settings now give. Run `--cred-stop` first.
+
+`--cred-stop` signals a role under another user, which needs `CAP_KILL` on the calling account. Without it the stop exits 2, names the role, and ends nothing, the keeper included.
+
+Melt checks no rule of CCSD's about users. `users.allow`, `users.admin`, `users.service` and `seal.uid` reach core as flags, and a set CCSD does not accept is CCSD's own refusal at start.
+
+Limits:
+
+- The calling account that holds `CAP_SETUID` can become any account, core's among them. So this separates core from the workloads and the brokers, and not from the account that runs `melt init-host`.
+- Melt finds a running role by its command line in `/proc`. A `/proc` that hides other users' processes (`hidepid`) hides such a role from Melt.
+
+Evidence, advisory. CI has one account. `tests/init_host_cred.rs` starts roles with the user set to the test's own UID, and proves each refusal with true facts or injected ones. That the kernel gives each role its own account is not shown: the hand run for it, `tests/init_host_cred_users_hand_run.sh`, is written and has not run (`ci/not-run-in-ci.tsv`).
+
 ### Separate accounts on the fastenv provider
 
 Built by `melt-fastenv-separate-accounts` (12 December 2026). One fastenv server runs every job as its own host UID (fastenv RL-6, `crates/fastenv/docs/prd.md`), and it serves no controller whose UID differs from its own (`crates/fastenv/docs/service-seam.md`, the socket grant). So one server cannot give two workloads two host UIDs. Several servers can: each workload account runs a `fastenv serve` of its own, as that account, and maps only its own UID. No request carries a host-account key, and nothing in fastenv's UID model changes.
@@ -1460,8 +1511,8 @@ YAML. Every key is optional.
 | `store` | core's store directory, an absolute path |
 | `store_id` | the store's id, 32 hex digits in quotes |
 | `profile` | `development` or `hardened` |
-| `users.core` | the UID core runs as |
-| `users.service` | the UID of CCSD's service user |
+| `users.core` | the UID core runs as. `melt init-host` starts core as it |
+| `users.service` | the UID of CCSD's service user. `melt init-host` starts the seal service as it |
 | `users.allow` | a list of UIDs |
 | `users.admin` | a list of UIDs |
 | `users.pg_brokers` | a list of `uid` and `provider` pairs |
@@ -1530,12 +1581,12 @@ Not built yet: `melt dev`, `melt deploy` and `melt web-bundle sign` do not read 
 
 Feature `melt-init-host-starts-ccsd-roles`. Code: `crates/melt-cli/src/init_host/cred_stage.rs`. Owner decision of 21 December 2026 in `docs/decisions.md`, "`melt-cred` is a pass-through of CCSD, and Melt ships CCSD".
 
-`melt init-host` sets up and starts the CCSD roles the settings file lists. Each role is a process of the `melt` program, started as `melt cred --settings FILE ROLE`, so it fills its flags from the same file. Every role runs as the user who runs the command ("The one-account model"). A role under another user is not built.
+`melt init-host` sets up and starts the CCSD roles the settings file lists. Each role is a process of the `melt` program, started as `melt cred --settings FILE ROLE`, so it fills its flags from the same file. By default every role runs as the user who runs the command ("The one-account model"). The settings can give a role a user of its own ("The CCSD roles under their own users").
 
 | Command | What it does |
 | --- | --- |
 | `melt init-host --cred-only [--settings FILE]` | Starts each listed role that does not run, waits for it and prints one line per role. It reads nothing from standard input |
-| `melt init-host --cred-status [--settings FILE]` | Prints one line per role: `running` with its pid, `stopped`, or `failed` with the reason. It exits 0 only when every role is ready and the keeper runs |
+| `melt init-host --cred-status [--settings FILE]` | Prints one line per role: `running` with its pid and its UID, `stopped`, or `failed` with the reason. It exits 0 only when every role is ready and the keeper runs |
 | `melt init-host --cred-stop [--settings FILE]` | Ends the keeper, then the roles in reverse order |
 
 A full `melt init-host` first does what `--cred-only` does when the settings hold a `start` list. It checks its own flags before that, and reads the recovery phrase after it.
@@ -1543,7 +1594,7 @@ A full `melt init-host` first does what `--cred-only` does when the settings hol
 **The settings.** The file is the one of "Project settings for `melt cred`". Two keys are for this command.
 
 - `state` is an absolute directory. It holds each role's pid, log and last status, the keeper's pid and log, the store id (`store-id`) and the seal key (`seal-key`).
-- `start` is the list of the roles this host runs, in start order. Each entry has `role`, a role of `melt cred`. It may have `args`, a list of texts passed after the role unchanged, which win over the settings as any argument does. It may have `ready`, a text to wait for in the role's output. A role is listed once.
+- `start` is the list of the roles this host runs, in start order. Each entry has `role`, a role of `melt cred`. It may have `args`, a list of texts passed after the role unchanged, which win over the settings as any argument does. It may have `ready`, a text to wait for in the role's output. It may have `user`, the UID or `UID:GID` the role runs as. A role is listed once.
 
 ```yaml
 state: /srv/app/ccsd/state
@@ -1557,7 +1608,7 @@ A serving host lists `audit-sink`, `audit-verifier` and `core`. A control host t
 
 `--cred-only` needs `state` and `start`, and `socket` when `core` is listed. It refuses a value that still holds `FILL-IN-`, the mark of a value `melt new` left for the operator. It exits 2 and names the key, or the role and its flag, before it makes a directory or starts a role.
 
-**Setting up.** Melt makes these directories when they are missing, with mode 0700: `state`, the directory of `socket` and the one above `store` when `core` is listed, and the directory of `seal.socket` when `seal-service` is listed. A directory that exists is never changed. Melt makes no user, no mount and no unit, and runs nothing as root.
+**Setting up.** Melt makes these directories when they are missing, with mode 0700: `state`, the directory of `socket` and the one above `store` when `core` is listed, and the directory of `seal.socket` when `seal-service` is listed. A directory that exists is never changed. For a role under another user Melt makes none of them. Melt makes no user, no mount and no unit, and runs nothing as root.
 
 **Starting.** The command starts one detached keeper, the hidden word `melt init-host cred-keep FILE`, as `melt deploy` starts `pg-supervise`. The keeper starts the roles in order. Each gets an empty environment, `/dev/null` as standard input, a process group of its own and `<state>/<role>.log` for its output.
 
@@ -1576,7 +1627,7 @@ After an unclean stop CCSD opens its store only with a `--responder`, and starts
 
 **What stays with the operator:** the settings file, the ssh forward of a remote seal, importing the admin password, applying the policy, keeping sessions, and the brokers. Each is a `melt cred` command or a `melt deploy` action.
 
-Not built: a role under another user, and a boot unit.
+Not built: a boot unit.
 
 Tests, advisory, one host and one UID: `tests/init_host_cred.rs` runs the `melt` program, a real core and a real seal service, and for the full run a real Postgres and brokers. No host restart is run, and the audit roles are not started. `tests/new_cred_settings.rs` starts them, with core, from the settings `melt new` writes.
 

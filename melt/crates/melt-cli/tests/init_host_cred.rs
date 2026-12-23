@@ -1,17 +1,23 @@
 //! `melt init-host` sets up, starts and keeps the CCSD roles of the project's settings (feature
-//! `melt-init-host-starts-ccsd-roles`).
+//! `melt-init-host-starts-ccsd-roles`), each as the user they give it
+//! (`melt-init-host-starts-ccsd-roles-as-their-own-users`).
 //!
 //! REAL: the `melt` program in every part: the command, the keeper, core and the operator seal service, on a new store in
 //! a temporary directory. The full run has a real Postgres from `melt_runtime::testpg` and real brokers. Nothing is a
 //! double. Each test has a directory, settings file and sockets of its own, and ends its processes when it drops.
 //!
 //! NOT PROVEN (evidence tier: advisory): one host and one UID. No host restart is run: a killed role and a stopped
-//! keeper stand in for it. The audit roles are not started.
+//! keeper stand in for it. The audit roles are not started. A role under another user is refused here, or checked with
+//! injected capabilities and owners (`MELT_TEST_CRED_CAPS`, `MELT_TEST_CRED_OWNERS`). None starts:
+//! `init_host_cred_users_hand_run.rs` does that on a host with three accounts.
 //!
 //! Defeat runs, by hand, each in `src/init_host/cred_stage.rs`: pass `--create-store` on every start of core, and
 //! `a_role_that_exits_is_started_again_on_the_same_store` fails. Take no running role over, and
 //! `a_second_run_starts_nothing` fails. Let `dev_ccsd::daemon` inherit standard input, and
-//! `the_phrase_reaches_no_started_role` fails.
+//! `the_phrase_reaches_no_started_role` fails. Start a role without `as_account`, and
+//! `a_role_starts_as_the_user_of_its_entry` fails. In `src/init_host/cred_user.rs`, leave out the capability check, and
+//! `another_user_without_the_capabilities_is_refused` fails. Let UID 0 through, and `root_and_unknown_users_are_refused`
+//! fails.
 
 mod support_ccsd;
 // Shared with the deploy tests: not every item is used here.
@@ -237,7 +243,7 @@ fn cred_only_starts_the_roles_of_the_settings() {
 
     let status = site.init_ok(&["--cred-status"]);
     let want: String = ["seal-service", "core"]
-        .map(|r| format!("{r} running (pid {})\n", site.live(r)))
+        .map(|r| format!("{r} running (pid {}, UID {})\n", site.live(r), me()))
         .concat();
     assert_eq!(status, want);
 }
@@ -439,6 +445,273 @@ fn directories_are_made_once_and_never_changed() {
     std::fs::set_permissions(site.path("state"), std::fs::Permissions::from_mode(0o750)).unwrap();
     site.init_ok(&["--cred-only"]);
     assert_eq!(mode(&site.path("state")), 0o750);
+}
+
+// ---- the user of a role --------------------------------------------------------------------------
+
+/// Users of this host that are neither root nor this one.
+fn others() -> impl Iterator<Item = u32> {
+    (1..65_536).filter(|uid| *uid != me() && has_user(*uid))
+}
+
+fn has_user(uid: u32) -> bool {
+    // SAFETY: getpwuid returns null or a pointer to libc's own record, and only the pointer is looked at.
+    !unsafe { libc::getpwuid(uid) }.is_null()
+}
+
+/// The value of `name` in `/proc/PID/status`.
+fn status_of(pid: u32, name: &str) -> String {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = text.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+    line.trim_start_matches(':').trim().to_string()
+}
+
+/// `NoNewPrivs` of `pid`, which must run with every UID this one's and no effective capability.
+fn no_new_privs(pid: u32) -> String {
+    let uid = me().to_string();
+    let uids = status_of(pid, "Uid");
+    assert!(uids.split_whitespace().all(|u| u == uid), "{uids}");
+    assert_eq!(
+        u64::from_str_radix(&status_of(pid, "CapEff"), 16).unwrap(),
+        0
+    );
+    status_of(pid, "NoNewPrivs")
+}
+
+impl Site {
+    /// A site whose settings hold `users`, the keys before `allow`, and `start`.
+    fn with_users(users: &str, start: &str) -> Site {
+        let site = Site::new("");
+        site.users(users, start);
+        site
+    }
+
+    fn users(&self, users: &str, start: &str) {
+        self.settings(&["users"], "");
+        let me = me();
+        let rest = self.read("f.yaml");
+        self.write(
+            "f.yaml",
+            &format!("{rest}users: {{{users}allow: [{me}], admin: [{me}]}}\n{start}"),
+        );
+    }
+
+    /// `--cred-only` with the capabilities to start another user, and `owners` as the owner of each path.
+    fn start_with_facts(&self, owners: &[(&str, u32)]) -> Output {
+        let root = std::fs::canonicalize(&self.0 .0).unwrap();
+        // The settings file is named by its resolved path, and the directories as the settings hold them.
+        let owners: String = [&root, &self.0 .0]
+            .iter()
+            .flat_map(|root| {
+                owners
+                    .iter()
+                    .map(move |(name, uid)| format!("{}={uid}\n", root.join(name).display()))
+            })
+            .collect();
+        self.melt(&["init-host", "--cred-only", "--settings", "f.yaml"])
+            .env("MELT_TEST_CRED_CAPS", "c0")
+            .env("MELT_TEST_CRED_OWNERS", owners)
+            .output()
+            .unwrap()
+    }
+
+    /// `--cred-only` exits 2, starts nothing and makes nothing. Returns what it said.
+    fn refused(&self) -> String {
+        let o = self.init(&["--cred-only"]);
+        let (out, err) = text(&o);
+        assert_eq!(o.status.code(), Some(2), "{out}{err}");
+        assert_eq!(out, "");
+        assert_eq!(self.processes(), Vec::<Vec<String>>::new());
+        let made: Vec<_> = std::fs::read_dir(&self.0 .0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(made, ["f.yaml"]);
+        err
+    }
+}
+
+/// The line of `text` that names `role` first, after the file's name if any.
+fn line_of<'a>(text: &'a str, role: &str) -> &'a str {
+    text.lines()
+        .find(|l| l.contains(&format!("{role}: ")) || l.contains(&format!("{role} ")))
+        .unwrap_or_else(|| panic!("{role}: {text}"))
+}
+
+#[test]
+fn a_role_starts_as_the_user_of_its_entry() {
+    let site = Site::with_users(
+        "",
+        &format!(
+            "start: [{{role: seal-service}}, {{role: core, user: {}}}]\n",
+            me()
+        ),
+    );
+    site.init_ok(&["--cred-only"]);
+    let core = site.live("core");
+    assert_eq!(no_new_privs(core), "1");
+    let status = site.init_ok(&["--cred-status"]);
+    let want = format!("core running (pid {core}, UID {})", me());
+    assert!(status.lines().any(|l| l == want), "{status}");
+}
+
+#[test]
+fn users_core_and_users_service_are_the_defaults() {
+    let mut others = others();
+    let (core, service) = (others.next().unwrap(), others.next().unwrap());
+    let users = format!("core: {core}, service: {service}, ");
+    let site = Site::with_users(&users, "start: [{role: seal-service}, {role: core}]\n");
+    // Neither user can be used here, so each refusal says which one the stage resolved.
+    let err = site.refused();
+    for (role, uid, key) in [
+        ("core", core, "users.core"),
+        ("seal-service", service, "users.service"),
+    ] {
+        let line = line_of(&err, role);
+        assert!(line.contains(&format!("UID {uid}, ")), "{role}: {err}");
+        assert!(line.contains(key), "{role}: {err}");
+    }
+
+    // The entry's user wins over both. The seal service serves `users.core` unless its arguments say otherwise.
+    let me = me();
+    site.users(
+        &users,
+        &format!("start:\n  - {{role: seal-service, user: {me}, args: [--allow-uid, \"{me}\"]}}\n  - {{role: core, user: {me}}}\n"),
+    );
+    site.init_ok(&["--cred-only"]);
+    for role in ["seal-service", "core"] {
+        assert_eq!(no_new_privs(site.live(role)), "1", "{role}");
+    }
+}
+
+#[test]
+fn another_user_without_the_capabilities_is_refused() {
+    let held = u64::from_str_radix(&status_of(std::process::id(), "CapEff"), 16).unwrap();
+    assert_eq!(held & 0xc0, 0, "this test needs an account without them");
+    let uid = others().next().unwrap();
+    let start = format!("start: [{{role: seal-service}}, {{role: core, user: {uid}}}]\n");
+    let err = Site::with_users("", &start).refused();
+    for part in ["core ", &format!("UID {uid},"), "CAP_SETUID", "CAP_SETGID"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+}
+
+#[test]
+fn root_and_unknown_users_are_refused() {
+    let me = me();
+    let start =
+        |user: &str| format!("start: [{{role: seal-service}}, {{role: core, user: {user}}}]\n");
+    for user in ["0".to_string(), "\"0:0\"".into(), format!("\"{me}:0\"")] {
+        let err = Site::with_users("", &start(&user)).refused();
+        assert!(
+            err.contains("core: ") && err.contains("root"),
+            "{user}: {err}"
+        );
+    }
+    let unknown = (60_000..u32::MAX).find(|uid| !has_user(*uid)).unwrap();
+    // The kernel takes the last UID for "no change", which would leave the role the caller's.
+    for uid in [unknown, u32::MAX] {
+        let err = Site::with_users("", &start(&uid.to_string())).refused();
+        assert!(err.contains("core: "), "{err}");
+        assert!(err.contains(&uid.to_string()), "{err}");
+        assert!(
+            err.contains("no such user") || err.contains("no user"),
+            "{err}"
+        );
+    }
+    let err = Site::with_users("", &start(&format!("\"{me}:{}\"", u32::MAX))).refused();
+    assert!(err.contains("core: ") && err.contains("no user"), "{err}");
+}
+
+#[test]
+fn a_directory_of_the_wrong_owner_is_refused() {
+    let mut others = others();
+    let (user, wrong) = (others.next().unwrap(), others.next().unwrap());
+    let start = format!(
+        "start:\n  - {{role: seal-service, user: {user}}}\n  - {{role: core, user: {user}}}\n"
+    );
+    let site = Site::with_users("", &start);
+    for dir in ["run", "var", "seal", "key"] {
+        std::fs::create_dir(site.path(dir)).unwrap();
+    }
+    let owners = |run| {
+        [
+            ("f.yaml", 0),
+            ("run", run),
+            ("var", user),
+            ("seal", user),
+            ("key", user),
+        ]
+    };
+    let o = site.start_with_facts(&owners(wrong));
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    let run = site.path("run").display().to_string();
+    for part in [
+        "core ",
+        &format!("the directory of socket {run} belongs to UID {wrong}"),
+        &format!("UID {user},"),
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert_eq!(site.processes(), Vec::<Vec<String>>::new());
+    assert!(!site.path("state").exists());
+
+    // A missing one is refused too, and not made.
+    std::fs::remove_dir(site.path("key")).unwrap();
+    let (_, err) = text(&site.start_with_facts(&owners(user)));
+    assert!(
+        err.contains("seal-service ") && err.contains("seal.dir"),
+        "{err}"
+    );
+    assert!(!site.path("key").exists() && !site.path("state").exists());
+    std::fs::create_dir(site.path("key")).unwrap();
+
+    // With every owner right these checks pass. The keeper then reads the true facts, and no role starts as the caller.
+    let o = site.start_with_facts(&owners(user));
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}{err}");
+    assert!(
+        err.contains("the keeper ended") && err.contains("CAP_SETUID"),
+        "{err}"
+    );
+    assert_eq!(site.processes(), Vec::<Vec<String>>::new());
+    assert!(!site.path("state/core.log").exists());
+    assert!(!site.path("state/seal-service.log").exists());
+}
+
+#[test]
+fn a_role_that_runs_under_an_earlier_user_is_refused() {
+    let site = Site::with_users("", SEAL_ALONE);
+    site.init_ok(&["--cred-only"]);
+    let (keeper, seal) = (site.live("keeper"), site.live("seal-service"));
+    std::fs::create_dir(site.path("key")).ok();
+    let user = others().next().unwrap();
+    site.users(
+        "",
+        &format!("start: [{{role: seal-service, user: {user}}}]\n"),
+    );
+    let o = site.start_with_facts(&[("f.yaml", 0), ("seal", user), ("key", user)]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}{err}");
+    let runs = format!("seal-service runs as UID {} (pid {seal})", me());
+    assert!(err.contains(&runs) && err.contains("--cred-stop"), "{err}");
+    assert_eq!(
+        (site.live("keeper"), site.live("seal-service")),
+        (keeper, seal)
+    );
+}
+
+#[test]
+fn the_one_account_model_is_unchanged() {
+    let site = Site::with_users("", "start: [{role: seal-service}, {role: core}]\n");
+    site.init_ok(&["--cred-only"]);
+    let own = status_of(std::process::id(), "NoNewPrivs");
+    for role in ["seal-service", "core"] {
+        // Nothing is asked of the kernel for it, so it has what this process has.
+        assert_eq!(no_new_privs(site.live(role)), own, "{role}");
+    }
 }
 
 // ---- the full run --------------------------------------------------------------------------------
