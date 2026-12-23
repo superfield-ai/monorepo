@@ -965,5 +965,8 @@ fn four_program_flags_that_name_the_running_program_add_that_one_path() {
     for (bin, arg) in CHILD_FLAGS {
         a.extend([bin, me.to_str().unwrap(), arg, "cred"]);
     }
-    assert_eq!(programs_checked(&CHILD_ROLES, &a), [me.clone()]);
+    assert_eq!(
+        programs_checked(&CHILD_ROLES, &a),
+        std::slice::from_ref(&me)
+    );
 }
