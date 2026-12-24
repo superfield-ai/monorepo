@@ -34,7 +34,7 @@ struct Served {
 
 impl Served {
     fn start(store: &Path, listen: &str, extra: &[&str], envs: &[(&str, &str)]) -> Served {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["registry", "serve", "--listen", listen, "--store"])
             .arg(store)
             .args(extra)
@@ -281,7 +281,7 @@ fn a_pushed_layout_is_served_by_digest_and_a_repush_sends_no_blob() {
 fn tags_bad_digests_and_a_non_loopback_listen_are_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
     for listen in ["0.0.0.0:0", "192.0.2.1:5000", "[::]:0", "example.com:5000"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["registry", "serve", "--listen", listen, "--store"])
             .arg(dir.path().join("refused"))
             .output()
@@ -627,7 +627,7 @@ fn the_store_survives_a_restart() {
         .push_layout(&layout, "acme/app", &image.digest())
         .unwrap();
     // One server per store.
-    let second = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let second = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["registry", "serve", "--listen", "127.0.0.1:0", "--store"])
         .arg(&store)
         .output()

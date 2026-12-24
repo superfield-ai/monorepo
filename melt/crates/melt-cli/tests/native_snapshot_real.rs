@@ -98,7 +98,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 /// The repository root: `melt/crates/melt-cli` is three levels below it.
 fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .ancestors()
         .nth(3)
         .unwrap()
@@ -107,7 +107,7 @@ fn workspace() -> PathBuf {
 
 /// The cargo target dir of this test: the melt binary is at `<target>/<profile>/melt`.
 fn target_dir() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_melt"))
+    Path::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .ancestors()
         .nth(2)
         .unwrap()
@@ -434,7 +434,7 @@ struct Ran {
 
 /// One `melt deploy …` command, enrolled with the server as [`DEPLOY_PRINCIPAL`].
 fn melt(server: &ThrowawayServer, args: &[&str], grant: &Grant, token: &Path) -> Ran {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     cmd.arg("deploy").args(args);
     let mut child = server
         .spawn_enrolled(&cmd, DEPLOY_PRINCIPAL, grant, token)

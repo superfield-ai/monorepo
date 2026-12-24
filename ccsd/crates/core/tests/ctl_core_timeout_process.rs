@@ -42,16 +42,17 @@ fn ccsd_ctl_refuses_by_name_when_core_never_replies() {
             let socket = &socket;
             scope.spawn(move || {
                 let begun = Instant::now();
-                let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
-                    .arg("--socket")
-                    .arg(socket)
-                    .args(args)
-                    .env_clear()
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap();
+                let mut child =
+                    Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
+                        .arg("--socket")
+                        .arg(socket)
+                        .args(args)
+                        .env_clear()
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
                 while child.try_wait().unwrap().is_none() {
                     if begun.elapsed() > BOUND * 2 {
                         child.kill().unwrap();

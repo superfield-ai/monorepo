@@ -78,7 +78,19 @@ fn delegated(test: &str) -> bool {
 fn recorded_dir() -> PathBuf {
     match std::env::var_os("FASTENV_PROFILE_EVIDENCE_DIR") {
         Some(p) => PathBuf::from(p),
-        None => Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-service-profile"),
+        None => Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join("native-service-profile"),
     }
 }
 

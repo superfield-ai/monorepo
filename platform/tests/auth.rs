@@ -25,10 +25,14 @@ impl Drop for Api {
 
 fn start(dir: &PathBuf) -> Api {
     let (child, port) = common::spawn_ready(
-        Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-            .env("PLATFORM_TOKEN", BOOTSTRAP)
-            .env("PLATFORM_DATA_DIR", dir)
-            .stderr(Stdio::null()),
+        Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        )
+        .env("PLATFORM_TOKEN", BOOTSTRAP)
+        .env("PLATFORM_DATA_DIR", dir)
+        .stderr(Stdio::null()),
     );
     Api { child, port }
 }

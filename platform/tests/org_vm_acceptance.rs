@@ -156,7 +156,7 @@ const NOT_RUN: &[&str] = &[
 ];
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .unwrap()
         .to_path_buf()
@@ -165,10 +165,21 @@ fn root() -> PathBuf {
 fn target_dir() -> PathBuf {
     match std::env::var_os("CARGO_TARGET_DIR") {
         Some(d) => PathBuf::from(d),
-        None => Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .parent()
-            .expect("target dir")
-            .to_path_buf(),
+        None => Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .parent()
+        .expect("target dir")
+        .to_path_buf(),
     }
 }
 
@@ -228,7 +239,19 @@ struct Running {
 fn spawn(i: usize, c: &Component, epoch: Instant) -> Result<Running, String> {
     let mut args = test_args(c);
     args.extend(["--", "--exact", c.test]);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("org-vm-acceptance-logs");
+    let dir = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("org-vm-acceptance-logs");
     std::fs::create_dir_all(&dir).map_err(|e| format!("log dir: {e}"))?;
     let log = dir.join(format!("{i:02}-{}-{}.log", c.package, c.target));
     let out = std::fs::File::create(&log).map_err(|e| format!("log file: {e}"))?;
@@ -284,7 +307,7 @@ fn finish(c: &Component, mut r: Running) -> Result<u32, String> {
 fn git(args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .output()
         .expect("run git");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -608,7 +631,19 @@ fn two_orgs_run_at_once_and_the_org_vm_gate_refuses_for_exactly_the_recorded_rea
         "not_run": NOT_RUN,
     });
     let text = serde_json::to_string_pretty(&evidence).unwrap();
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("org-vm-acceptance-evidence.json");
+    let path = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("org-vm-acceptance-evidence.json");
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     std::fs::write(&path, &text).expect("write the evidence record");
     println!("{text}");

@@ -41,7 +41,7 @@ const DAEMON: &str = "--allow-uid";
 const PARSER_TESTS: &str = "ccsd/crates/core/src/programs/ccsd/tests.rs";
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../..")
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

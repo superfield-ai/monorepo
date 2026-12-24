@@ -163,7 +163,11 @@ pub fn start_sink(root: &Path, sock: &Path) -> Proc {
 pub fn start_sink_with(root: &Path, sock: &Path, extra: &[&str]) -> Proc {
     let dir = root.join("sink");
     private(&dir);
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-sink"));
+    let mut c = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-sink")
+            .unwrap()
+            .leak(),
+    );
     c.args([
         "--dir",
         dir.to_str().unwrap(),
@@ -191,7 +195,11 @@ pub fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
     let sock = root.join("c.sock");
     // The verifier learns every epoch's audit key from core's own socket and
     // checks the kernel's answer for who runs core (ADR 0032). No key file.
-    let mut v = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-verifier"));
+    let mut v = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-verifier")
+            .unwrap()
+            .leak(),
+    );
     v.args([
         "--serve",
         ver_sock.to_str().unwrap(),
@@ -208,7 +216,9 @@ pub fn stack(name: &str, lie: bool, trusted_issuer: bool, sink: bool) -> Stack {
     ]);
     let verifier = spawn_ready(v);
 
-    let shipper = env!("CARGO_BIN_EXE_ccsd-audit-shipper");
+    let shipper = &*std::env::var("CARGO_BIN_EXE_ccsd-audit-shipper")
+        .unwrap()
+        .leak();
     let prog = root.join("ship.sh");
     let extra = if lie { " --test-lie" } else { "" };
     std::fs::write(&prog, format!("#!/bin/sh\nexec {shipper} \"$@\"{extra}\n")).unwrap();

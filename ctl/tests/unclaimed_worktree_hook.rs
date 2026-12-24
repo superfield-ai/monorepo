@@ -32,7 +32,8 @@ use crate::support;
 /// The script under test, resolved from this file: `cargo test` promises
 /// nothing about the directory it runs us from.
 fn hook() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/forgectl/scripts/trunk-clean-check.sh")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("plugins/forgectl/scripts/trunk-clean-check.sh")
 }
 
 /// A scratch root nothing else will touch. Pid-stamped because several test
@@ -155,7 +156,10 @@ fn run_hook_with(project_dir: &Path, store: &Path, stop_hook_active: bool) -> Ho
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env("CLAUDE_PROJECT_DIR", project_dir)
-        .env("FORGECTL_BIN", env!("CARGO_BIN_EXE_forgectl"))
+        .env(
+            "FORGECTL_BIN",
+            &*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak(),
+        )
         .env("FORGECTL_DB", store)
         .env("FORGECTL_STATE_DIR", state_dir(store))
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())

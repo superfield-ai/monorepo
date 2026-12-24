@@ -55,7 +55,11 @@ use support::*;
 /// The image of a customer app: Platform's image (the libraries the app needs are already in it) with the app's
 /// binary added, and the app as the entrypoint. `release` makes each release's digest its own.
 fn app_image(release: &str) -> Image {
-    let app = PathBuf::from(env!("CARGO_BIN_EXE_hosted-customer-app"));
+    let app = PathBuf::from(
+        &*std::env::var("CARGO_BIN_EXE_hosted-customer-app")
+            .unwrap()
+            .leak(),
+    );
     let mut image = platform_image(&format!("app-{release}"));
     image.layers.push(vec![file(
         "usr/bin/hosted-customer-app",
@@ -290,7 +294,7 @@ fn customer_apps_on_the_host_target_survive_a_restart_roll_back_and_export_telem
     assert_eq!(s, 200, "{body}");
 
     let ccsd = Ccsd::start();
-    let sf = PathBuf::from(env!("CARGO_BIN_EXE_sf"));
+    let sf = PathBuf::from(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak());
     let acme = enroll_tenant(&h, &api, &ccsd, &sf, "acme", &"a1".repeat(16));
     // The seed made the `episodes` store and made `app_rw`, the login `melt init-host` created, a member of
     // `platform_app` (`seed.rs`). The collector stores the first span with no step by the operator.

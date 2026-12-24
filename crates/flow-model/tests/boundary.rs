@@ -51,7 +51,7 @@ const FORBIDDEN: &[&str] = &[
 fn tree(extra: &[&str]) -> Vec<String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(cargo)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .args([
             "tree",
             "--offline",
@@ -127,7 +127,7 @@ fn no_process_or_filesystem_use_in_the_shipped_source() {
     }
     let mut files = Vec::new();
     walk(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src"),
         &mut files,
     );
     assert!(!files.is_empty());
@@ -154,7 +154,7 @@ fn no_process_or_filesystem_use_in_the_shipped_source() {
 fn the_crate_lives_in_the_shared_crates_directory() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(cargo)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .args([
             "metadata",
             "--offline",
@@ -182,7 +182,7 @@ fn the_crate_lives_in_the_shared_crates_directory() {
         root.join("crates/flow-model/Cargo.toml")
     );
     assert_eq!(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()),
         root.join("crates/flow-model")
     );
     for gone in ["crates/flow", "crates/flow-model"] {

@@ -147,7 +147,7 @@ fn fixture(name: &str) -> Vec<u8> {
 
 /// A binary built next to `melt`: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker`.
 fn bin(name: &str) -> PathBuf {
-    let p = Path::new(env!("CARGO_BIN_EXE_melt"))
+    let p = Path::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .parent()
         .unwrap()
         .join(name);
@@ -436,7 +436,7 @@ impl Host {
     }
 
     fn melt(&self, args: &[&str]) -> Run {
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(args)
             .arg(self.dir.join("src/deploy.yaml"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
@@ -489,7 +489,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         if self.dir.join("src/deploy.yaml").exists() {
-            let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+            let _ = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
                 .args(["deploy", "stop"])
                 .arg(self.dir.join("src/deploy.yaml"))
                 .env("XDG_CACHE_HOME", self.dir.join("cache"))

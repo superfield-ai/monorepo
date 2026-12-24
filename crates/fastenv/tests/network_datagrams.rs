@@ -2068,7 +2068,7 @@ fn grant_prerequisites(test: &str) -> bool {
 /// Build melt-quic's `relay_peer` example into this run's own target directory. fastenv links no
 /// melt crate, so the melt-quic server and client are a program the jobs run.
 fn build_relay_peer() -> PathBuf {
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let workspace = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .ancestors()
         .nth(2)
         .expect("the workspace root");

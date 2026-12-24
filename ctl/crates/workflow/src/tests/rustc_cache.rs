@@ -10,7 +10,7 @@
     fn static_wrapper_dir() -> PathBuf {
         static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         DIR.get_or_init(|| {
-            let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let ws = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../..");
             let target = ws.join("target/rustc-cache-static-test");
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
             let out = std::process::Command::new(cargo)

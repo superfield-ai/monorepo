@@ -28,7 +28,7 @@ const TOLERANCE: f64 = 0.10;
 const BUDGETS: &[(&str, u64)] = &[("hello", 10 * 1024 * 1024), ("cli", 125 * 1024 * 1024)];
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).to_path_buf()
 }
 
 fn scratch(name: &str) -> PathBuf {

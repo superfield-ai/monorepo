@@ -526,6 +526,11 @@ if step "coverage truth" check; then
   check bash tests/coverage-truth-selftest.sh
 fi
 
+if step "test path env" check; then
+  check python3 scripts/check-test-path-env.py
+  check python3 scripts/check-test-path-env.py --selftest
+fi
+
 if step "document format" check; then
   check bash scripts/check-doc-prettier.sh
   check bash tests/doc-prettier-coverage-selftest.sh

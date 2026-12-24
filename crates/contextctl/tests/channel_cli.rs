@@ -96,7 +96,7 @@ fn publish(root: &Path, id: &str, rev: &str, text: &str, audiences: &[&str]) {
 
 fn contextctl(root: &Path, who: &[&str], args: &[&str]) -> Output {
     let _guard = guard();
-    Command::new(env!("CARGO_BIN_EXE_contextctl"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_contextctl").unwrap().leak())
         .arg("channel")
         .arg("--root")
         .arg(root)
@@ -440,7 +440,7 @@ fn watch_streams_jsonl_with_a_cursor_and_capabilities_list_the_baseline() {
     );
 
     let caps = json(
-        &Command::new(env!("CARGO_BIN_EXE_contextctl"))
+        &Command::new(&*std::env::var("CARGO_BIN_EXE_contextctl").unwrap().leak())
             .args(["channel", "capabilities", "--provider", "vector"])
             .output()
             .unwrap(),
@@ -457,12 +457,12 @@ fn watch_streams_jsonl_with_a_cursor_and_capabilities_list_the_baseline() {
 
 #[test]
 fn a_missing_root_or_an_invalid_namespace_is_a_json_error_not_a_panic() {
-    let out = Command::new(env!("CARGO_BIN_EXE_contextctl"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_contextctl").unwrap().leak())
         .args(["channel", "read", "--channel", "x"])
         .output()
         .unwrap();
     assert_eq!(error_code(&out), "invalid");
-    let out = Command::new(env!("CARGO_BIN_EXE_contextctl"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_contextctl").unwrap().leak())
         .args([
             "channel",
             "--root",

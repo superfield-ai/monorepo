@@ -32,7 +32,7 @@ const VERBS: [&str; 20] = [
 ];
 
 fn sharp(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_sharp"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_sharp").unwrap().leak())
         .args(args)
         .output()
         .expect("run sharp")

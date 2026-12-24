@@ -103,7 +103,11 @@ fn open(workload: Workload, faults: bool) -> Option<NativeHarness> {
             integrations: job_root(),
         },
         workload,
-        client: Some(PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client"))),
+        client: Some(PathBuf::from(
+            &*std::env::var("CARGO_BIN_EXE_fastenv-line-client")
+                .unwrap()
+                .leak(),
+        )),
         authorized_image: None,
     };
     let started = if faults {
@@ -127,9 +131,20 @@ fn open(workload: Workload, faults: bool) -> Option<NativeHarness> {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("native-conformance")
-        .join(format!("{name}-{}", std::process::id()));
+    let d = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("native-conformance")
+    .join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -167,7 +182,21 @@ fn check_run(h: &NativeHarness, profile: &str) -> Report {
     let report = &run.report;
     println!("{}", report.summary());
     let path = run
-        .write_to(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-conformance"))
+        .write_to(
+            &Path::new(
+                &*std::env::current_exe()
+                    .unwrap()
+                    .ancestors()
+                    .nth(3)
+                    .unwrap()
+                    .join("tmp")
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+                    .leak(),
+            )
+            .join("native-conformance"),
+        )
         .expect("write the run");
     println!("ran: {profile} recorded at {}", path.display());
 

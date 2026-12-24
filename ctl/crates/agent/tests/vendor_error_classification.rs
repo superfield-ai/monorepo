@@ -13,7 +13,14 @@ use forge_agent::InvokeOptions;
 use forge_core::{PromptDelivery, RegisteredVendor, VendorOutput};
 use std::path::{Path, PathBuf};
 
-const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+static FIXTURE_DIR: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+    &*format!(
+        "{}{}",
+        std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+        "/tests/fixtures"
+    )
+    .leak()
+});
 
 /// The classes that accuse the vendor's account or the provider. Reaching one
 /// of these parks work and opens the breaker for as long as the policy's cap,
@@ -169,7 +176,7 @@ fn session_id(raw: &str) -> String {
 }
 
 fn fixture(name: &str) -> String {
-    let path = Path::new(FIXTURE_DIR).join(name);
+    let path = Path::new(*FIXTURE_DIR).join(name);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("fixture {} is unreadable: {e}", path.display()))
 }

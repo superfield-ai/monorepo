@@ -880,8 +880,12 @@ fn each_independent_check_is_load_bearing_and_the_canary_is_exposed_without_it()
 
 #[test]
 fn the_launcher_never_builds_a_weakened_layer_set() {
-    let src =
-        |p: &str| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).unwrap();
+    let src = |p: &str| {
+        std::fs::read_to_string(
+            Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(p),
+        )
+        .unwrap()
+    };
     for file in [
         "src/ns/mod.rs",
         "src/ns/nest/spawner.rs",

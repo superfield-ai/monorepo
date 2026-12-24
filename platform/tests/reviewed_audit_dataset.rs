@@ -41,7 +41,19 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let d = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!(
             "reviewed-{tag}-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
@@ -58,7 +70,7 @@ impl Drop for Dir {
 }
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .unwrap()
         .to_path_buf()
@@ -90,14 +102,18 @@ fn cut_release(out: &Path) -> String {
         .unwrap();
     assert!(head.status.success());
     let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
-    let res = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .env("NODE_PATH", node_path())
-        .args(["blueprint-release", "--repo"])
-        .arg(repo_root())
-        .args(["--rev", &head, "--out"])
-        .arg(out)
-        .output()
-        .unwrap();
+    let res = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .env("NODE_PATH", node_path())
+    .args(["blueprint-release", "--repo"])
+    .arg(repo_root())
+    .args(["--rev", &head, "--out"])
+    .arg(out)
+    .output()
+    .unwrap();
     assert!(
         res.status.success(),
         "{}",

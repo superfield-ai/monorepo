@@ -23,7 +23,11 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const DB: &str = "credit";
 
 fn platform(pg: &TestPg) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())
         .env("MELT_DB_USER", USER)
@@ -50,7 +54,7 @@ impl Drop for Api {
 
 /// Pair through `sf` with a key in `ccsd`, and return the agent ID and its session token.
 fn sf_pair(url: &str, socket: &Path, state: &Path) -> (String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_sf"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .args(["pair", url])
         .env("SF_CCSD_SOCKET", socket)
         .env("SF_STATE", state)

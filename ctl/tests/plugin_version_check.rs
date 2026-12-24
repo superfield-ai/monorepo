@@ -19,7 +19,8 @@ use std::process::{Command, Output};
 /// The script under test, resolved from this file rather than the working
 /// directory: `cargo test` does not promise where it runs us from.
 fn script() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/check-plugin-version.sh")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("scripts/check-plugin-version.sh")
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -466,7 +467,7 @@ fn a_missing_manifest_fails_rather_than_reporting_nothing_to_do() {
 /// already published it to the trunk.
 #[test]
 fn this_repository_satisfies_the_invariant() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     if !run(root, "git", &["rev-parse", "--is-inside-work-tree"])
         .status
         .success()

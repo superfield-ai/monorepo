@@ -121,7 +121,7 @@ fn prepare_prefetch_e2e(image: &str, root: &Path, test: &str) -> Option<u32> {
                 ("GIT_CONFIG_VALUE_0", Some("*".as_ref())),
             ],
             // Not the inherited cwd: another test may have deleted it.
-            Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+            Some(Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())),
         );
         return None;
     }

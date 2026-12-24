@@ -327,7 +327,9 @@ mod tests {
     /// older than HEAD~1.
     #[test]
     fn ancestry_is_read_from_git() {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let repo = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("..")
+            .join("..");
         let head = forge_git::run_in("git", &["rev-parse", "--short", "HEAD"], repo.to_str())
             .stdout
             .trim()
@@ -350,7 +352,9 @@ mod tests {
     }
 
     fn repo_root() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("..")
+            .join("..")
     }
 
     fn short(rev: &str) -> String {

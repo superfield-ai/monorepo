@@ -41,7 +41,7 @@ const RIG_FACTS: [&str; 4] = [
 ];
 
 fn docs() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs")
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../docs")
 }
 
 /// The section that starts at the line `heading`, up to the next `## ` heading.

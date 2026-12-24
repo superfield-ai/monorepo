@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../..")
         .canonicalize()
         .unwrap()
@@ -140,7 +140,7 @@ fn developer_install(scratch: &Scratch) -> PathBuf {
         .args(["--profile", "developer", "--prefix"])
         .arg(&prefix)
         .arg("--binary")
-        .arg(env!("CARGO_BIN_EXE_flowd"))
+        .arg(&*std::env::var("CARGO_BIN_EXE_flowd").unwrap().leak())
         .output()
         .expect("run the developer install");
     assert!(
@@ -204,7 +204,7 @@ fn a_same_user_install_declaring_protected_refuses_to_start_by_name() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_flowd"))
+    let output = Command::new(&*std::env::var("CARGO_BIN_EXE_flowd").unwrap().leak())
         .arg("--config")
         .arg(&config_path)
         .stdin(std::process::Stdio::null())

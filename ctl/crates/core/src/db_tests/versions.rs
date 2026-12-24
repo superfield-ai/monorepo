@@ -1248,7 +1248,7 @@
             ("pairing.rs", "Command::new(\"ssh-keygen\")"),
         ];
 
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let src_dir = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src");
         for entry in std::fs::read_dir(&src_dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {

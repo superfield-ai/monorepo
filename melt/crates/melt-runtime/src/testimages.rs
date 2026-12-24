@@ -30,7 +30,14 @@ mod tests {
     use super::*;
     use crate::ImageRef;
 
-    const CONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.forgectl.yaml");
+    static CONFIG: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/../../../.forgectl.yaml"
+        )
+        .leak()
+    });
 
     /// The node registry's name for a reference: the registry host, Docker Hub's `library/` and the digest dropped.
     fn registry_name(reference: &str) -> &str {
@@ -57,7 +64,8 @@ mod tests {
 
     #[test]
     fn the_pinned_list_and_forgectl_yaml_name_the_same_images() {
-        let config = std::fs::read_to_string(CONFIG).unwrap_or_else(|e| panic!("{CONFIG}: {e}"));
+        let config =
+            std::fs::read_to_string(*CONFIG).unwrap_or_else(|e| panic!("{}: {e}", *CONFIG));
         let mut listed = listed_names(&config);
         let mut pinned: Vec<&str> = PINNED.iter().map(|r| registry_name(r)).collect();
         listed.sort_unstable();

@@ -232,7 +232,8 @@ fn a_killed_docker_api_job_leaves_nothing_behind() {
 fn static_oci_server() -> std::path::PathBuf {
     static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("../..");
         let target = root.join("target/oci-static-flowd-tests");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let out = Command::new(cargo)

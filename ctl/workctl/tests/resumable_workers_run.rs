@@ -23,7 +23,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 struct Fixture {

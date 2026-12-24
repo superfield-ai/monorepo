@@ -22,7 +22,11 @@ const LINK_X: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 const LINK_Y: &str = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy";
 
 fn platform(pg: &TestPg) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())
         .env("MELT_DB_USER", USER)
@@ -48,7 +52,7 @@ impl Drop for Api {
 }
 
 fn sf(args: &[&str], socket: &Path, state: &Path) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_sf"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .args(args)
         .env("SF_CCSD_SOCKET", socket)
         .env("SF_STATE", state)
@@ -314,7 +318,7 @@ fn only_the_paired_browser_with_a_proven_key_opens_the_billing_page() {
         "amount_owed": { "minor": 1001, "currency": "USD" },
         "billing_url": page_x,
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sf"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .arg("billing")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

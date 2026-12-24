@@ -472,7 +472,8 @@ fn a_skip_reaches_the_ci_skip_log_and_the_gate_fails_unless_it_is_declared() {
     );
 
     // ci/skips.sh, the repository gate, reads that log.
-    let gate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ci/skips.sh");
+    let gate = PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../ci/skips.sh");
     let run = |declared: &str| {
         let tsv = dir.path().join("declared.tsv");
         std::fs::write(&tsv, declared).unwrap();

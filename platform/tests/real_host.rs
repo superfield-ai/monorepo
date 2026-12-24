@@ -18,7 +18,9 @@ use std::process::Command;
 
 #[test]
 fn the_separate_host_run_serves_app_superfield_co_over_local_acme_to_another_host() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .parent()
+        .unwrap();
     let home = std::env::var("HOME").expect("HOME names the developer's home");
     let ev = Path::new(&home).join(format!(
         "tmp/sf-real-host-evidence/test-{}",

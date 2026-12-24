@@ -31,14 +31,25 @@ impl Drop for Fixture {
 }
 
 fn workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 impl Fixture {
     /// A plan store with one registered vendor, `agent`, scripted in sh.
     fn new(name: &str) -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("flow-run-once-{name}-{}", std::process::id()));
+        let root = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!("flow-run-once-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let fx = Fixture {

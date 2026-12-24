@@ -51,7 +51,11 @@ fn scratch_socket_path(name: &str) -> PathBuf {
 }
 
 fn serve_harness_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_flowd_serve_harness"))
+    PathBuf::from(
+        &*std::env::var("CARGO_BIN_EXE_flowd_serve_harness")
+            .unwrap()
+            .leak(),
+    )
 }
 
 fn wait_for_socket(socket_path: &Path, timeout: Duration) -> bool {

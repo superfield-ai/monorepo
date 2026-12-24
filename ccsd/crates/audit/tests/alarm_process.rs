@@ -83,7 +83,11 @@ impl Rig {
         let sdir = root.join("s");
         private(&sdir);
         let sock = root.join("sink.sock");
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-sink"));
+        let mut c = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-audit-sink")
+                .unwrap()
+                .leak(),
+        );
         c.args([
             "--dir",
             sdir.to_str().unwrap(),
@@ -113,7 +117,11 @@ impl Rig {
     fn start_with(&mut self, skip: bool, extra: &[&str]) {
         self.verifier = None;
         let v = self.dir.join("v");
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-audit-verifier"));
+        let mut c = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-audit-verifier")
+                .unwrap()
+                .leak(),
+        );
         c.args([
             "--serve",
             self.dir.join("v.sock").to_str().unwrap(),

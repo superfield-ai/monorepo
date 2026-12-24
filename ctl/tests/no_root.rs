@@ -377,7 +377,7 @@ fn the_allowlist_must_name_a_reason_for_every_row() {
 
 #[test]
 fn no_production_source_assumes_root_outside_the_allowlist() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let findings = workspace_findings(root);
     let allowed = parse_allowlist(&std::fs::read_to_string(root.join(ALLOWLIST)).unwrap())
         .expect("allowlist parses");

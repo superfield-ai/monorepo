@@ -70,7 +70,7 @@ fn ccsd(
     core_dumps: bool,
     env: &[(&str, &str)],
 ) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+    let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
     c.args([
         "--socket",
         sock,
@@ -128,7 +128,7 @@ fn hardened_aborts_by_name_when_core_dumps_are_enabled() {
 fn hardened_with_no_service_uid_or_no_store_aborts_and_never_runs_as_development() {
     // software-seal-scan: expects a refusal
     let (t, store, sock) = dirs(0o700);
-    let o = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args([
             "--socket",
             &sock,
@@ -141,7 +141,7 @@ fn hardened_with_no_service_uid_or_no_store_aborts_and_never_runs_as_development
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(err(&o).contains("needs --store"), "{}", err(&o));
-    let o = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args([
             "--socket",
             &sock,
@@ -177,7 +177,7 @@ fn defeat_run_skipping_the_store_directory_check_wrongly_gets_past_it() {
 #[test]
 fn install_check_reports_each_control_by_name_from_real_facts() {
     let (_t, store, sock) = dirs(0o755);
-    let o = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args([
             "install",
             "check",
@@ -208,7 +208,7 @@ fn install_check_reports_each_control_by_name_from_real_facts() {
 
 /// The `ccsd-ctl` under test, by its resolved path. The test's own user owns it.
 fn ctl() -> std::path::PathBuf {
-    std::fs::canonicalize(env!("CARGO_BIN_EXE_ccsd-ctl")).unwrap()
+    std::fs::canonicalize(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak()).unwrap()
 }
 
 /// Why a file this test's own user owns fails the program check.
@@ -385,7 +385,7 @@ fn install_plan_refuses_a_service_socket_core_does_not_reach() {
 fn install_plan_prints_commands_and_changes_nothing() {
     let (_t, store, sock) = dirs(0o700);
     let before = std::fs::metadata(&store).unwrap().permissions().mode();
-    let o = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args([
             "install",
             "plan",

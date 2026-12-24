@@ -116,7 +116,7 @@ pub(super) fn melt_program() -> &'static Path {
                 .arg("--target-dir")
                 .arg(target.join("melt-program"))
                 .env("CARGO_BUILD_BUILD_DIR", &target)
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
                 .status()
                 .expect("run cargo build for the melt program");
             assert!(
@@ -138,7 +138,7 @@ pub(crate) fn ccsd_bins() -> &'static Path {
         let status = Command::new(env!("CARGO"))
             .args(["build", "-q", "-p", "ccsd-core", "--bins", "--target-dir"])
             .arg(&target)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .status()
             .expect("run cargo build for the ccsd programs");
         assert!(status.success(), "cargo build -p ccsd-core --bins failed");
@@ -226,7 +226,7 @@ const STORE: &str = "000102030405060708090a0b0c0d0e0f";
 const ADMIN_PATH: &str = "/melt/db/postgres";
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dev_ccsd")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests/fixtures/dev_ccsd")
 }
 
 fn fixture(name: &str) -> String {
@@ -1414,7 +1414,7 @@ fn teardown_on_failure() {
 #[test]
 fn docs_name_the_stage() {
     let read = |path: &str| {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(path);
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     };
     let guide = read("templates/deploy-guide.md");
@@ -1435,7 +1435,7 @@ fn docs_name_the_stage() {
 #[test]
 fn deploy_doc_names_the_session_changes() {
     let read = |path: &str| {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(path);
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     };
     let design = read("../../docs/design/deploy.md");

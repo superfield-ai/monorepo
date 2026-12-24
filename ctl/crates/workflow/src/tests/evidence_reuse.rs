@@ -8,7 +8,7 @@
 const SHADOW_MANIFEST: &str = "ci:\n  command: 'true'\n  evidence_reuse:\n    mode: shadow\n  profiles:\n    - name: docs\n      when_only: ['**/*.md', 'docs/**']\n      command: 'true'\n";
 
 fn real_selector() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ci/affected-packages.py");
+    let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../../ci/affected-packages.py");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 

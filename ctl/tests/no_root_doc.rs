@@ -5,8 +5,10 @@
 use std::path::Path;
 
 fn read(rel: &str) -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
-        .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
+    std::fs::read_to_string(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(rel),
+    )
+    .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
 }
 
 /// The lines under `## Never root`, up to the next level-two heading.

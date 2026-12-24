@@ -22,7 +22,19 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let d = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!(
             "proj-{tag}-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
@@ -236,7 +248,11 @@ fn local_repo(dir: &Path, readme: &str) -> String {
 }
 
 fn run_moves(pg: &TestPg, db: &str) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.args(["moves", "run"])
         .env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())

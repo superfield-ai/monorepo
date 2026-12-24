@@ -427,7 +427,12 @@ fn core(tag: &str, fe: Option<&Fastenv>) -> Core {
     let sup = Arc::new(
         Supervisor::start(
             socket.clone(),
-            PathBuf::from(env!("CARGO_BIN_EXE_ccsd-pg-broker")).into(),
+            PathBuf::from(
+                &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                    .unwrap()
+                    .leak(),
+            )
+            .into(),
             vec![WorkloadBroker {
                 workload: "app".into(),
                 workload_uid: me(),
@@ -904,7 +909,7 @@ fn without_an_enrolled_fastenv_the_daemon_answers_the_watcher_bind_unavailable()
 /// Runs the shipped `ccsd` with `args` until it prints its listening line or
 /// exits, and returns the child (if it listens) and its stderr so far.
 fn ccsd(args: &[String]) -> (Option<std::process::Child>, Arc<Mutex<String>>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::null())

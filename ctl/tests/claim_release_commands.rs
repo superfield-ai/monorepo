@@ -693,7 +693,7 @@ fn the_plugin_does_not_tell_agents_the_lease_is_the_only_way_out_of_a_claim() {
         "plugins/forgectl/skills/next/SKILL.md",
         "plugins/forgectl/skills/demo-loop/SKILL.md",
     ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(rel);
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} must be readable: {}", path.display(), e));
         assert!(
@@ -717,7 +717,8 @@ fn the_plugin_does_not_tell_agents_the_lease_is_the_only_way_out_of_a_claim() {
     // /forgectl:next is where an agent is told to make a worktree, so it is
     // where the agent has to learn that making one records nothing.
     let next = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/forgectl/skills/next/SKILL.md"),
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("plugins/forgectl/skills/next/SKILL.md"),
     )
     .unwrap();
     assert!(

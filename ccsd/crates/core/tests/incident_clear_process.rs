@@ -126,7 +126,7 @@ impl Ccsd {
     fn start(socket: &Path, store: &Path, admin: bool) -> Ccsd {
         let _ = std::fs::remove_file(socket);
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--responder", &uid])
@@ -203,7 +203,7 @@ impl Ccsd {
 
     /// `ccsd-ctl incidents ...`: success and its output.
     fn incidents(&self, args: &[&str]) -> (bool, String) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
         cmd.arg("--socket")
             .arg(&self.socket)
             .arg("incidents")
@@ -221,7 +221,7 @@ fn output(mut cmd: Command) -> (bool, String) {
 
 /// `ccsd-approver ...`, which must succeed.
 fn approver(args: &[&str]) -> String {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-approver"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-approver").unwrap().leak());
     cmd.args(args);
     let (ok, text) = output(cmd);
     assert!(ok, "{text}");

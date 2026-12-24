@@ -87,15 +87,19 @@ impl Service {
     /// Starts the service and reads its public key from its stderr.
     fn start_keyed(dir: &Path, socket: &Path) -> (Service, String) {
         let _ = std::fs::remove_file(socket);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"))
-            .arg("--dir")
-            .arg(dir)
-            .arg("--socket")
-            .arg(socket)
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        )
+        .arg("--dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
         let mut reader = BufReader::new(child.stderr.take().unwrap());
         let mut key = String::new();
         let mut line = String::new();
@@ -117,7 +121,11 @@ impl Service {
     fn start(dir: &Path, socket: &Path, defeat: bool) -> Service {
         // A killed service leaves its socket file: wait for the new one.
         let _ = std::fs::remove_file(socket);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        );
         cmd.arg("--dir").arg(dir).arg("--socket").arg(socket);
         if defeat {
             cmd.arg("--test-defeat-binding-check");
@@ -164,7 +172,7 @@ impl Ccsd {
         extra: &[&str],
     ) -> Ccsd {
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--store"])
@@ -421,7 +429,7 @@ fn the_vault_works_through_the_service_and_core_fails_closed_when_it_dies() {
     // A restart of core with the service down does not start: fail closed.
     p.svc.take().unwrap().kill();
     p.ccsd.take().unwrap().stop();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(p.core_sock())
         .args(["--allow-uid", &me().to_string(), "--store"])
@@ -523,7 +531,7 @@ fn core_pinned_to_the_service_key_refuses_a_same_uid_impostor_by_name() {
     );
     // A restart of core under the fake does not start, and says why.
     ccsd.stop();
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(&core)
         .args(["--allow-uid", &me().to_string(), "--store"])
@@ -548,7 +556,7 @@ fn core_pinned_to_the_service_key_refuses_a_same_uid_impostor_by_name() {
 #[test]
 fn hardened_needs_the_pinned_service_key() {
     let root = private_dir("hard");
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(root.path().join("core.sock"))
         .args(["--allow-uid", &me().to_string(), "--profile", "hardened"])

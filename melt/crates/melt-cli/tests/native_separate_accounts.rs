@@ -188,7 +188,7 @@ impl Accounts {
 
     /// `melt deploy [sub] <spec>` with `env`: its exit code, its output, and its process id.
     fn melt(&self, sub: Option<&str>, env: &[(&str, String)]) -> (i32, String, i32) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         cmd.arg("deploy");
         cmd.args(sub);
         cmd.arg(self.spec());
@@ -623,7 +623,7 @@ impl SnapAccounts {
     /// `melt deploy <args...>` with the accounts as UIDs of this process, and `env`: its exit code and output.
     fn melt(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
         let spec = self.spec();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         cmd.arg("deploy");
         match args {
             [] => cmd.arg(&spec),

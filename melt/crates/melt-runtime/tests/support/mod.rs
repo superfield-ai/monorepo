@@ -279,10 +279,21 @@ pub fn hello_binary() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         // Relative to the crate that includes this file, so `melt-cli` can use it too.
-        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .join("../melt-runtime/tests/fixtures/hello_service.rs");
-        let out_dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hello-{}", std::process::id()));
+        let out_dir = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!("hello-{}", std::process::id()));
         fs::create_dir_all(&out_dir).unwrap();
         let out = out_dir.join("hello");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());

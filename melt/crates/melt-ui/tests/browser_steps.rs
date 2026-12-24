@@ -183,7 +183,19 @@ async fn walks_a_record_through_four_lifecycle_states() {
 async fn uploads_a_file_through_the_native_picker() {
     let (url, stop, uploads) = serve().await;
     let contents: &[u8] = b"sku,qty\nA-100,12\n\xff\x00\x7f";
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("steps-{}", std::process::id()));
+    let dir = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("steps-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("receiving.csv");
     std::fs::write(&path, contents).unwrap();

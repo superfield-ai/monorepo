@@ -19,7 +19,7 @@ mod dev_plan;
 
 fn git(args: &[&str]) -> String {
     let out = Command::new("git")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .args(args)
         .output()
         .expect("git is required for this test");
@@ -38,7 +38,7 @@ fn scratch(tag: &str) -> PathBuf {
 fn scaffold(dir: &Path) -> PathBuf {
     let repo = git(&["rev-parse", "--show-toplevel"]);
     let rev = git(&["rev-parse", "HEAD"]);
-    let status = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let status = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .current_dir(dir)
         .args([
             "new",
@@ -136,7 +136,7 @@ fn backend_paths() -> Vec<String> {
 
 /// Runs `melt` in `cwd` with the network off for cargo, so a stray lockfile step fails fast instead of fetching.
 fn melt(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_melt"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .current_dir(cwd)
         .env("CARGO_NET_OFFLINE", "true")
         .args(args)
@@ -516,7 +516,7 @@ fn scaffolded_dev_spec_plans_with_no_refusal() {
     );
     // The shipped command reads, renders and plans the two files too: its first refusal is the launcher, which is not
     // there.
-    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .current_dir(&app)
         .args(["dev", "check", "deploy/dev.yaml", "--relay"])
         .arg("deploy/dev.relay.json")
@@ -542,7 +542,7 @@ fn the_default_host_dir_is_under_home() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let home = dir.join("home");
-    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .current_dir(&dir)
         .env("CARGO_NET_OFFLINE", "true")
         .env("HOME", &home)
@@ -645,7 +645,7 @@ impl DevRun {
 
     /// `melt runbook <args>` from the app root, as the operator runs it.
     fn runbook(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_melt"))
+        Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .current_dir(&self.app)
             .arg("runbook")
             .args(args)

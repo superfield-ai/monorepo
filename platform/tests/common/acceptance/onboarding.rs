@@ -206,7 +206,10 @@ pub fn m1_onboarding(t: &Target) {
     assert_eq!(doc["pairing"]["address"], addr_a.as_str());
     let downloads = Dir::new("agent-downloads");
     let bin = install_verified_sf(t, &doc, &downloads);
-    assert_ne!(bin, PathBuf::from(env!("CARGO_BIN_EXE_sf")));
+    assert_ne!(
+        bin,
+        PathBuf::from(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
+    );
     let ccsd = Ccsd::start();
     let sf = Sf {
         t,

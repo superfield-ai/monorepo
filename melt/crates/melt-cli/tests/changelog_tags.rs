@@ -16,7 +16,7 @@ use std::process::Command;
 const LEGACY_DATE_TAGS: [&str; 3] = ["melt/v2026.11.03", "melt/v2026.11.05", "melt/v2026.11.06"];
 
 fn melt_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../..")
 }
 
 fn git(args: &[&str]) -> std::process::Output {

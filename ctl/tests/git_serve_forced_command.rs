@@ -42,7 +42,7 @@ fn write_wrapper(dir: &Path, node_id: &str, repo: &Path) -> PathBuf {
         &script,
         format!(
             "#!/bin/sh\nshift\nexport SSH_ORIGINAL_COMMAND=\"$1\"\nexec {bin:?} git-serve --node {node_id:?} --repo {repo:?}\n",
-            bin = env!("CARGO_BIN_EXE_forgectl"),
+            bin = (&*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak()),
         ),
     )
     .unwrap();

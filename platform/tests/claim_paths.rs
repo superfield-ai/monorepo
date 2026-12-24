@@ -32,7 +32,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn only_the_claim_protocol_tests_send_claims_by_hand() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let root = PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests");
     let mut files = Vec::new();
     rust_files(&root, &mut files);
     assert!(files.len() > 20, "the scan found the test files: {files:?}");

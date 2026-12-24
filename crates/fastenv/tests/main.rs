@@ -30,7 +30,8 @@ mod fastenv_bin;
 fn only_the_helper_names_the_cargo_built_fastenv() {
     // Split so this file does not hold the name it looks for.
     let name = concat!("CARGO_BIN_EXE_", "fastenv");
-    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let tests =
+        std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests");
     let helper = tests.join("support").join("fastenv_bin.rs");
     let mut dirs = vec![tests];
     let (mut scanned, mut wrong) = (0, Vec::new());

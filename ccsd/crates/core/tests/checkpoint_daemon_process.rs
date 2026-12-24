@@ -113,7 +113,7 @@ struct Ccsd {
 impl Ccsd {
     fn start(socket: &Path, store: &Path, extra: &[&str]) -> Ccsd {
         let uid = me().to_string();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
@@ -151,7 +151,7 @@ impl Ccsd {
     }
 
     fn ctl(&self, args: &[&str]) -> (bool, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .args(["--socket", self.socket.to_str().unwrap()])
             .args(args)
             .env_clear()
@@ -238,7 +238,7 @@ fn the_checkpoint_flags_go_together() {
     let r = root();
     let store = private(r.path(), "s");
     stocked_store(&store);
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(r.path().join("c.sock"))
         .args(["--allow-uid", &me().to_string()])
@@ -260,7 +260,7 @@ fn a_hardened_checkpoint_config_needs_the_publisher_seed() {
     let r = root();
     let store = private(r.path(), "s");
     stocked_store(&store);
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(r.path().join("c.sock"))
         .args(["--allow-uid", &me().to_string()])

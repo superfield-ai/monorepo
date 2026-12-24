@@ -152,7 +152,7 @@ struct Ccsd {
 
 /// Runs `ccsd` with `args` to completion and returns its exit code and stderr.
 fn ccsd_refused(args: &[String]) -> (Option<i32>, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -166,7 +166,7 @@ fn ccsd_refused(args: &[String]) -> (Option<i32>, String) {
 impl Ccsd {
     /// Starts `ccsd` on `socket` and waits for it to listen.
     fn start(socket: &Path, args: &[String]) -> Ccsd {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(socket)
             .args(args)
@@ -444,24 +444,28 @@ struct Broker {
 
 impl Broker {
     fn start(d: &Deployment) -> Broker {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-pg-broker"))
-            .arg("--core-socket")
-            .arg(&d.ccsd.socket)
-            .args(["--broker-uid", &me().to_string()])
-            .args(["--session-id", &hex(&d.session)])
-            .args(["--incarnation-id", &hex(&INCARNATION)])
-            .arg("--socket-dir")
-            .arg(d.endpoint_dir.path())
-            .args(["--socket-number", &SOCKET_NUMBER.to_string()])
-            .args(["--upstream", &upstream()])
-            .args(["--path", PATH, "--database", DATABASE, "--role", ROLE])
-            .args(["--scope", SCOPE])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start ccsd-pg-broker");
+        let mut child = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                .unwrap()
+                .leak(),
+        )
+        .arg("--core-socket")
+        .arg(&d.ccsd.socket)
+        .args(["--broker-uid", &me().to_string()])
+        .args(["--session-id", &hex(&d.session)])
+        .args(["--incarnation-id", &hex(&INCARNATION)])
+        .arg("--socket-dir")
+        .arg(d.endpoint_dir.path())
+        .args(["--socket-number", &SOCKET_NUMBER.to_string()])
+        .args(["--upstream", &upstream()])
+        .args(["--path", PATH, "--database", DATABASE, "--role", ROLE])
+        .args(["--scope", SCOPE])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start ccsd-pg-broker");
         let stderr = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = std::sync::mpsc::channel();
         let mut reader = BufReader::new(child.stderr.take().unwrap());
@@ -1156,7 +1160,7 @@ fn workload_file(dir: &Path, endpoint_dir: &Path, broker_uid: u32) -> PathBuf {
 /// `ccsd-ctl session bind` for [`WORKLOAD`], as this test's UID, the
 /// administrator. Returns the session ID.
 fn ctl_bind(socket: &Path) -> [u8; 16] {
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .arg("--socket")
         .arg(socket)
         .args(["session", "bind", "--workload", WORKLOAD])
@@ -1237,7 +1241,10 @@ fn the_daemon_starts_the_broker_of_a_bound_workload_and_restarts_it_when_killed(
             "--pg-workload".into(),
             file.display().to_string(),
             "--pg-broker-bin".into(),
-            env!("CARGO_BIN_EXE_ccsd-pg-broker").into(),
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                .unwrap()
+                .leak())
+                .into(),
         ],
     );
     let endpoint = endpoint_dir

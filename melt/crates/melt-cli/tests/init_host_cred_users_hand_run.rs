@@ -21,7 +21,8 @@
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-const MELT: &str = env!("CARGO_BIN_EXE_melt");
+static MELT: std::sync::LazyLock<&str> =
+    std::sync::LazyLock::new(|| std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
 
 struct Site {
     dir: PathBuf,
@@ -86,7 +87,7 @@ impl Site {
     }
 
     fn init(&self, word: &str) -> Command {
-        let mut cmd = Command::new(MELT);
+        let mut cmd = Command::new(*MELT);
         cmd.args(["init-host", word, "--settings"])
             .arg(self.dir.join("f.yaml"))
             .stdin(Stdio::null());
@@ -143,7 +144,7 @@ fn init_host_cred_users_hand_run_each_role_has_its_own_account_and_core_refuses_
     );
     std::fs::write(&policy, rules).unwrap();
     let ctl = |args: &[&str]| {
-        let mut cmd = Command::new(MELT);
+        let mut cmd = Command::new(*MELT);
         cmd.args(["cred", "--no-settings", "ctl", "--socket"])
             .arg(&socket)
             .args(args)

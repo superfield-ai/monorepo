@@ -9,8 +9,19 @@ use std::process::Command;
 
 #[test]
 fn a_melt_cli_only_change_selects_the_host_postgres_scan() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let repo = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../..");
+    let tmp = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    );
     let meta = Command::new(env!("CARGO"))
         .args([
             "metadata",

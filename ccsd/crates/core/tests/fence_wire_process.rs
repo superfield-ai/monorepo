@@ -139,15 +139,19 @@ struct Service {
 
 impl Service {
     fn start(dir: &Path, socket: &Path) -> Service {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"))
-            .arg("--dir")
-            .arg(dir)
-            .arg("--socket")
-            .arg(socket)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        )
+        .arg("--dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
         wait_for(socket, &mut child);
         Service { child }
     }
@@ -181,7 +185,7 @@ impl Ccsd {
     ) -> Ccsd {
         let _ = std::fs::remove_file(socket);
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])
@@ -229,7 +233,7 @@ impl Ccsd {
 
     /// `ccsd-ctl` against this daemon: success and its output.
     fn ctl(&self, args: &[&str]) -> (bool, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .arg("--socket")
             .arg(&self.socket)
             .args(args)
@@ -683,7 +687,7 @@ fn infrastructure_evidence_activates_a_restored_store() {
     assert!(ok && field(&status, "state") == "activated", "{status}");
     // Dropping the flag does not skip the fence: the daemon refuses to start.
     drop(again);
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(w.root.join("nofence.sock"))
         .args([

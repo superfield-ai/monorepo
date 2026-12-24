@@ -66,16 +66,20 @@ use support::*;
 
 /// The `sf` binary this test run built. It is the same CLI the local tests use.
 fn sf_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_sf"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
 }
 
 /// `superfield-platform cert <args>` as its own process, the way an operator runs it.
 fn cert_cli(args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .arg("cert")
-        .args(args)
-        .output()
-        .unwrap();
+    let out = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .arg("cert")
+    .args(args)
+    .output()
+    .unwrap();
     assert!(
         out.status.success(),
         "cert {args:?}: {}",
@@ -630,7 +634,8 @@ fn defeat_without_a_deployed_run_criterion_1_has_no_evidence() {
 #[test]
 fn the_stage_3_exit_line_cites_the_run_at_the_host_neutral_tier() {
     let doc = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/engineering-strategy.md"),
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("../docs/engineering-strategy.md"),
     )
     .unwrap();
     let line = doc

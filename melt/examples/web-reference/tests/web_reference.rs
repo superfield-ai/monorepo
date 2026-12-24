@@ -57,11 +57,11 @@ const KEY_ID: &str = "web-reference/outside";
 const EDIT: &str = "Edited in the browser by ada";
 
 fn web_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("web")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("web")
 }
 
 fn studio_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../studio")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../../studio")
 }
 
 fn read(path: &Path) -> Value {
@@ -90,7 +90,19 @@ fn build_into(out: &Path) {
 fn dist_dir() -> &'static Path {
     static DIST: OnceLock<PathBuf> = OnceLock::new();
     DIST.get_or_init(|| {
-        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("web-reference-dist");
+        let out = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join("web-reference-dist");
         build_into(&out);
         out
     })
@@ -98,7 +110,19 @@ fn dist_dir() -> &'static Path {
 
 /// A copy of the bundle that a test may damage.
 fn copy_dist(name: &str) -> PathBuf {
-    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let to = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(name);
     let _ = std::fs::remove_dir_all(&to);
     std::fs::create_dir_all(&to).unwrap();
     for entry in std::fs::read_dir(dist_dir()).unwrap() {
@@ -165,7 +189,7 @@ const CHORD_TICKET_SECRET: &[u8; 32] = b"web-reference-test-chord-ticket!";
 async fn chord_server(app_origin: Option<String>) -> String {
     let chord_dir = studio_dir().join("chord");
     let contract = Contract::load(&chord_dir).unwrap();
-    let surface = Path::new(env!("CARGO_MANIFEST_DIR")).join("surface");
+    let surface = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("surface");
     let opts = BuildOpts {
         join_ticket_key: Some(JoinTicketKey::new(CHORD_TICKET_SECRET).unwrap()),
         base_spec: read(&surface.join("baseline.json")),
@@ -494,7 +518,7 @@ async fn sign_in_failures_are_refused_and_the_page_is_policed() {
 // Vamp.
 
 fn vamp_inputs() -> (Contract, Value, Value) {
-    let surface = Path::new(env!("CARGO_MANIFEST_DIR")).join("surface");
+    let surface = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("surface");
     (
         Contract::load(&studio_dir().join("chord")).unwrap(),
         read(&surface.join("baseline.json")),
@@ -637,7 +661,7 @@ fn cargo_tree_for_the_example_has_no_wham_crate() {
             "--prefix",
             "none",
         ])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .output()
         .unwrap();
     assert!(
@@ -659,9 +683,10 @@ fn cargo_tree_for_the_example_has_no_wham_crate() {
 
 #[test]
 fn readme_names_the_reference_app_and_does_not_link_wham_for_it() {
-    let readme =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
-            .unwrap();
+    let readme = std::fs::read_to_string(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../README.md"),
+    )
+    .unwrap();
     let lines: Vec<&str> = readme
         .lines()
         .filter(|l| l.contains("examples/web-reference"))

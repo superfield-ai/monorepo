@@ -7,15 +7,19 @@ mod common;
 use common::{client, Double, BIG_CAP};
 use melt_inference::{InferenceRequest, ItemError};
 
-const RECORDED: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/batch_results_shuffled.jsonl"
-);
+static RECORDED: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+    &*format!(
+        "{}{}",
+        std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+        "/tests/fixtures/batch_results_shuffled.jsonl"
+    )
+    .leak()
+});
 
 #[tokio::test]
 async fn a_recorded_shuffled_results_file_gives_each_item_by_custom_id() {
     let double = Double::start().await;
-    let order = double.load_results_file(RECORDED).unwrap();
+    let order = double.load_results_file(*RECORDED).unwrap();
     assert_eq!(
         order,
         ["doc-3", "doc-0", "doc-2", "doc-1"],

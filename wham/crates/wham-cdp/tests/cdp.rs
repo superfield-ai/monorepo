@@ -391,7 +391,8 @@ fn layout_regions_expose_landmarks_and_the_collapsible_toggles() {
 
 #[test]
 fn file_input_delivers_selected_file_to_app() {
-    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    let pkg = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
         skip_log::record_skip(
             env!("CARGO_CRATE_NAME"),
@@ -406,7 +407,18 @@ fn file_input_delivers_selected_file_to_app() {
 
     let contents: &[u8] =
         b"sku,qty,received_at\nA-100,12,2026-10-13\nB-200,3,2026-10-13\n\xff\x00\x7f";
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = std::path::PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    );
     std::fs::create_dir_all(&dir).expect("create tmp dir");
     let path = dir.join("receiving-snapshot.csv");
     std::fs::write(&path, contents).expect("write csv");
@@ -449,7 +461,8 @@ fn find_ax<'a>(
 
 #[test]
 fn chromium_ax_tree_exposes_each_view_role() {
-    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    let pkg = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
         skip_log::record_skip(
             env!("CARGO_CRATE_NAME"),
@@ -611,7 +624,8 @@ fn chromium_ax_tree_exposes_each_view_role() {
 /// Hand the app the bundled test font, which the example page does not load itself.
 fn load_test_font(session: &mut wham_cdp::DemoSession) {
     let font = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wham-test/assets/Fallback.ttf"),
+        std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("../wham-test/assets/Fallback.ttf"),
     )
     .expect("read font");
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -659,7 +673,8 @@ fn dark_pixels(session: &mut wham_cdp::DemoSession) -> usize {
 
 #[test]
 fn instanced_solid_draws_do_not_blank_the_text_drawn_after_them() {
-    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    let pkg = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
         skip_log::record_skip(
             env!("CARGO_CRATE_NAME"),
@@ -692,7 +707,8 @@ fn instanced_solid_draws_do_not_blank_the_text_drawn_after_them() {
 
 #[test]
 fn an_open_select_does_not_blank_the_text_drawn_after_it() {
-    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    let pkg = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
         skip_log::record_skip(
             env!("CARGO_CRATE_NAME"),
@@ -727,7 +743,8 @@ fn an_open_select_does_not_blank_the_text_drawn_after_it() {
 
 #[test]
 fn chromium_banner_mirror_text_is_the_full_message() {
-    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    let pkg = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
         skip_log::record_skip(
             env!("CARGO_CRATE_NAME"),
@@ -768,7 +785,8 @@ fn chromium_banner_mirror_text_is_the_full_message() {
 
 #[test]
 fn role_and_name_steps_read_the_canvas_app_through_its_mirror() {
-    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    let pkg = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../examples/web/pkg");
     if !pkg.join("ui_wasm.js").exists() {
         skip_log::record_skip(
             env!("CARGO_CRATE_NAME"),

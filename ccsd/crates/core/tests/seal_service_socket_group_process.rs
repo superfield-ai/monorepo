@@ -119,7 +119,11 @@ impl Drop for Proc {
 }
 
 fn service(dir: &Path, socket: &Path, gid: u32) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"));
+    let mut c = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+            .unwrap()
+            .leak(),
+    );
     c.arg("--dir")
         .arg(dir)
         .arg("--socket")
@@ -206,7 +210,7 @@ fn the_socket_gid_path_binds_0660_to_a_supplementary_group() {
 
     let core_sock = root.path().join("core.sock");
     let uid = me().to_string();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
     cmd.arg("--socket")
         .arg(&core_sock)
         .args(["--allow-uid", &uid, "--admin", &uid, "--store"])

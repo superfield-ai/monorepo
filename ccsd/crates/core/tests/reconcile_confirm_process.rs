@@ -97,7 +97,7 @@ fn policy_json(store_id: &[u8; 16], epoch: u64, uids: &[u32]) -> String {
 
 /// Runs `ccsd-ctl` with `args` as this test's UID.
 fn ctl(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::null())
@@ -193,7 +193,7 @@ struct Ccsd {
 
 impl Ccsd {
     fn start(socket: &Path, args: &[String]) -> Ccsd {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(socket)
             .args(args)

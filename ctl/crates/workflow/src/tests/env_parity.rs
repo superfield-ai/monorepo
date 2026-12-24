@@ -31,7 +31,7 @@ fn sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set() {
     // test may have `set_current_dir`'d into a scratch dir and deleted —
     // and the child's `current_dir()` then fails with NotFound.
     if !forge_core::test_home::is_rerun_of(TEST) {
-        let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cwd = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
         forge_core::test_home::rerun_with_env(
             TEST,
             &[("FORGECTL_AGENT", Some("ultracode-wave-x".as_ref()))],

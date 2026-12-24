@@ -43,11 +43,23 @@ const BIN: &str = "/usr/lib/postgresql/16/bin";
 const DATA: &str = "/var/lib/postgresql/data";
 
 fn runs_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("melt-deploy-redeploy")
+    PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("melt-deploy-redeploy")
 }
 
 fn melt(dir: &Path, args: &[&str], spec: &str) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .arg("deploy")
         .args(args)
         .arg(dir.join("src").join(spec))

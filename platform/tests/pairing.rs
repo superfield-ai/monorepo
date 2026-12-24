@@ -35,7 +35,11 @@ impl Drop for Api {
 fn start(tag: &str, ttl: Option<&str>) -> Api {
     let dir = std::env::temp_dir().join(format!("platform-pairing-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", BOOTSTRAP)
         .env("PLATFORM_DATA_DIR", &dir)
         .env("PLATFORM_PUBLIC_ORIGIN", "https://app.superfield.test")

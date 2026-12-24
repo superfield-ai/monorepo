@@ -28,7 +28,7 @@ impl Daemon {
     fn start(allowed_uids: &[u32]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("ccsd.sock");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket").arg(&socket);
         for uid in allowed_uids {
             cmd.arg("--allow-uid").arg(uid.to_string());

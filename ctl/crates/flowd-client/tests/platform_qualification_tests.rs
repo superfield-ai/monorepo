@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests/fixtures")
 }
 
 #[derive(Default)]

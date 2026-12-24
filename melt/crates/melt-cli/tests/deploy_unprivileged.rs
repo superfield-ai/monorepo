@@ -28,7 +28,7 @@ impl Dirs {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("deploy")
             .args(args)
             .arg(self.dir.join("deploy.yaml"))

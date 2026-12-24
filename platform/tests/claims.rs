@@ -37,7 +37,11 @@ fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
 }
 
 fn platform(pg: Option<(&TestPg, &str)>, dir: &PathBuf) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", dir)
         .env("PLATFORM_PUBLIC_ORIGIN", ORIGIN)

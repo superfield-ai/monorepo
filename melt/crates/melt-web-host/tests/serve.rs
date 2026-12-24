@@ -160,12 +160,13 @@ struct Running {
 
 impl Running {
     fn start(args: &[String]) -> Running {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_melt-web-host"))
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child =
+            Command::new(&*std::env::var("CARGO_BIN_EXE_melt-web-host").unwrap().leak())
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
@@ -778,7 +779,7 @@ fn sigterm_stops_the_host_with_exit_zero() {
 fn refusal(args: &mut [String]) -> String {
     let held = TcpListener::bind("127.0.0.1:0").unwrap();
     args[1] = held.local_addr().unwrap().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_melt-web-host"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_melt-web-host").unwrap().leak())
         .args(&*args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1047,7 +1048,7 @@ fn a_wrong_command_line_exits_2() {
         cases.push(line);
     }
     for line in cases {
-        let out = Command::new(env!("CARGO_BIN_EXE_melt-web-host"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt-web-host").unwrap().leak())
             .args(&line)
             .output()
             .unwrap();
@@ -1238,7 +1239,7 @@ fn no_transform_is_a_bare_flag_given_at_most_once() {
     let listen = held.local_addr().unwrap().to_string();
     let good = args(&world, &bundle, &listen, DEAD);
     let run = |extra: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_melt-web-host"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt-web-host").unwrap().leak())
             .args(&good)
             .args(extra)
             .output()

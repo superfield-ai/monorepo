@@ -9,8 +9,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn scratch(tag: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("melt-new-forgectl-{tag}-{}", std::process::id()));
+    let d = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("melt-new-forgectl-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
@@ -53,7 +64,7 @@ fn path_with(bin: &Path) -> String {
 }
 
 fn melt(dir: &Path, bin: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_melt"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .current_dir(dir)
         .env("PATH", path_with(bin))
         .args(args)

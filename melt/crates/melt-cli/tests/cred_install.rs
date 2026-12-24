@@ -30,7 +30,7 @@ const CONTROLS: [&str; 10] = [
 
 /// The `melt` under test, by its resolved path, as the check names the running program.
 fn melt() -> PathBuf {
-    let p = std::fs::canonicalize(env!("CARGO_BIN_EXE_melt")).unwrap();
+    let p = std::fs::canonicalize(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak()).unwrap();
     assert_ne!(
         std::fs::metadata(&p).unwrap().uid(),
         0,

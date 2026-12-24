@@ -37,7 +37,8 @@ const REASON: &str = "needs the fastenv host grant: the installed fastenv-ns wit
                       userns profile; set FASTENV_HOST_GRANT=1 on a grant host";
 
 fn launcher() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/sharp-check-sandbox")
+    Path::new((&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()))
+        .join("scripts/sharp-check-sandbox")
 }
 
 /// True when the grant-host tests should run. Prints "not run" otherwise.

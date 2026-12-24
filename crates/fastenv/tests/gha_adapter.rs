@@ -40,7 +40,14 @@ mod gha_adapter {
         }
 
         fn workflows_dir() -> PathBuf {
-            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gha"))
+            PathBuf::from(
+                (&*format!(
+                    "{}{}",
+                    std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+                    "/tests/fixtures/gha"
+                )
+                .leak()),
+            )
         }
 
         /// AC: imports each committed workflow fixture and asserts semantic
@@ -231,10 +238,14 @@ mod gha_adapter {
         fn cli_emit_and_import_roundtrip() {
             let bin = crate::fastenv_bin::path();
             let tmp = tempfile::tempdir().expect("tempdir");
-            let manifest_path = PathBuf::from(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/gha/supported.manifest.json"
-            ));
+            let manifest_path = PathBuf::from(
+                (&*format!(
+                    "{}{}",
+                    std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+                    "/tests/fixtures/gha/supported.manifest.json"
+                )
+                .leak()),
+            );
             let emitted_yml = tmp.path().join("out.yml");
             let reimported_json = tmp.path().join("out.json");
 

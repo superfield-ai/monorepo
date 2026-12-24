@@ -35,7 +35,7 @@ impl Dirs {
     }
 
     fn deploy(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("deploy")
             .args(args)
             .arg(self.dir.join("deploy.yaml"))
@@ -67,7 +67,7 @@ impl Drop for Dirs {
 }
 
 fn build(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .arg("image")
         .arg("build")
         .args(args)
@@ -294,7 +294,7 @@ fn a_built_image_deploys_by_digest_as_a_non_root_numeric_user_and_serves() {
 #[test]
 fn a_composed_image_runs_its_dynamic_child_on_the_unprivileged_tier() {
     let d = Dirs::new("compose-runtime");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let source = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../melt-runtime/tests/fixtures/hello_service.rs");
     let child = d.dir.join("dynamic-helper");
     assert!(Command::new("rustc")
@@ -518,7 +518,7 @@ fn points_do_not_depend_on_host_directories() {
 
 /// `melt image verify <layout>` with `TARGET_DIGEST` set to `target`, or unset.
 fn verify(layout: &Path, target: Option<&str>) -> (i32, String, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     cmd.args(["image", "verify"])
         .arg(layout)
         .env_remove("TARGET_DIGEST");
@@ -617,7 +617,7 @@ const SNAPSHOT_POINTS: [&str; 4] = [
 
 /// Run `melt image extend`, with `SSL_CERT_FILE` naming `ca` when given.
 fn extend_trusting(args: &[&str], ca: Option<&Path>) -> (i32, String, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     cmd.args(["image", "extend"]).args(args);
     if let Some(ca) = ca {
         cmd.env("SSL_CERT_FILE", ca);
@@ -1442,7 +1442,7 @@ fn a_plan_accepts_a_snapshot_database_that_names_the_extended_layout() {
     serve(&root.join("v1.sock"), std::sync::Arc::new(provider.clone())).unwrap();
     let plan = |layout: &Path, digest: &str| {
         fs::write(&file, spec(layout, digest)).unwrap();
-        let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let o = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["deploy", "plan"])
             .arg(&file)
             .env("XDG_CACHE_HOME", root.join("cache"))

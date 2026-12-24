@@ -96,7 +96,9 @@ fn world(name: &str) -> World {
     std::fs::write(&seed, hex(&SEED)).unwrap();
     std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600)).unwrap();
     let (sink, _) = spawn(
-        env!("CARGO_BIN_EXE_ccsd-audit-sink"),
+        &*std::env::var("CARGO_BIN_EXE_ccsd-audit-sink")
+            .unwrap()
+            .leak(),
         &[
             "--dir",
             sink_dir.to_str().unwrap(),
@@ -105,7 +107,9 @@ fn world(name: &str) -> World {
         ],
     );
     let (ckpt, lines) = spawn(
-        env!("CARGO_BIN_EXE_ccsd-checkpoint-store"),
+        &*std::env::var("CARGO_BIN_EXE_ccsd-checkpoint-store")
+            .unwrap()
+            .leak(),
         &[
             "--sink",
             sink_sock.to_str().unwrap(),

@@ -103,7 +103,7 @@ fn root_path_violations(trace: &str) -> Vec<String> {
 /// A binary built beside `forgectl` in this target directory, built now if
 /// the workspace build did not leave it there.
 fn sibling_binary(name: &str, package: &str) -> PathBuf {
-    let forgectl = PathBuf::from(env!("CARGO_BIN_EXE_forgectl"));
+    let forgectl = PathBuf::from(&*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak());
     let path = forgectl.with_file_name(name);
     if !path.exists() {
         let mut args = vec!["build", "-p", package, "--bin", name];
@@ -143,8 +143,19 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Self {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("unprivileged-strace-{}", std::process::id()));
+        let root = PathBuf::from(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!("unprivileged-strace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("home");
         let traces = root.join("traces");
@@ -270,7 +281,8 @@ fn a_user_mode_loop_opens_nothing_under_a_root_folder() {
     let scratch = Scratch::new();
     let flowd = sibling_binary("flowd", "forge-flowd");
     sibling_binary("workctl", "workctl");
-    let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-flowd.sh");
+    let installer = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("scripts/install-flowd.sh");
 
     // Install: the default, same-user profile.
     let mut install = scratch.command("bash", "install");
@@ -423,8 +435,19 @@ fn the_checker_catches_a_root_tmp_create_and_passes_system_reads() {
         forge_test_skip::skipping!("strace is not installed or cannot trace here");
         return;
     }
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("unprivileged-strace-defeat-{}", std::process::id()));
+    let dir = PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("unprivileged-strace-defeat-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("defeat.trace");
     let target = format!(

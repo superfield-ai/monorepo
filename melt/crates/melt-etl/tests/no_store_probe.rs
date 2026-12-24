@@ -31,13 +31,26 @@ const BANNED: &[&str] = &[
 const NO_IMAP: &[&str] = &["async-imap", "imap-proto", "pin-utils"];
 
 fn probe_manifest() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("no-store-probe/Cargo.toml")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("no-store-probe/Cargo.toml")
 }
 
 fn cargo(args: &[&str]) -> (bool, String) {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     // Its own target dir: the cargo running this test holds the lock on the outer one.
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-store-probe");
+    let target = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("no-store-probe");
     let manifest = probe_manifest();
     let out = Command::new(cargo)
         .args(args)
@@ -93,7 +106,8 @@ fn the_probe_builds_and_its_tests_pass_without_the_store() {
 
 #[test]
 fn the_lockfile_holds_no_imap_client() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Cargo.lock");
+    let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../../Cargo.lock");
     let lock = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let names: Vec<&str> = lock
         .lines()
@@ -119,7 +133,7 @@ fn melt_etl_features_are_default_and_store() {
     let out = Command::new(cargo)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .args(["--offline", "--locked", "--manifest-path"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .arg(Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("Cargo.toml"))
         .output()
         .expect("cargo runs");
     assert!(

@@ -91,8 +91,19 @@ struct Browser {
 impl Browser {
     fn open(url: &str, tag: &str) -> Browser {
         let bin = chrome_bin();
-        let profile = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("melt-ui-chromium-{tag}-{}", std::process::id()));
+        let profile = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!("melt-ui-chromium-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile);
         std::fs::create_dir_all(&profile).unwrap();
         // The page is this test's own server on loopback. Containers without unprivileged user

@@ -81,7 +81,7 @@ mod build_cleanup_scope_tests {
     /// under the same root survives it, as does an unprovable one in ours.
     #[test]
     fn the_armed_hook_sweep_leaves_other_projects_targets_alone() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let root = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .join("target/test-scratch")
             .join(format!(
                 "forgectl-build-cleanup-scope-{}",

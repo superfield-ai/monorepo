@@ -36,7 +36,8 @@ use melt_runtime::testpg::USER;
 use support_ccsd::{me, Dir};
 use support_ccsd_proc::{text, Proc};
 
-const MELT: &str = env!("CARGO_BIN_EXE_melt");
+static MELT: std::sync::LazyLock<&str> =
+    std::sync::LazyLock::new(|| std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
 const SEAL_ALONE: &str = "start: [{role: seal-service}]\n";
 /// The host is busy, so a wait for a process is long. A test that passes never waits this long.
 const LONG: Duration = Duration::from_secs(120);
@@ -102,7 +103,7 @@ impl Site {
     }
 
     fn melt(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MELT);
+        let mut cmd = Command::new(*MELT);
         cmd.args(args)
             .current_dir(&self.0 .0)
             .stdin(Stdio::null())
@@ -219,7 +220,7 @@ fn cred_only_starts_the_roles_of_the_settings() {
     let out = site.init_ok(&["--cred-only"]);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 2, "{out}");
-    let melt = std::fs::canonicalize(MELT).unwrap().display().to_string();
+    let melt = std::fs::canonicalize(*MELT).unwrap().display().to_string();
     for (line, role) in lines.iter().zip(["seal-service", "core"]) {
         let pid = site.live(role);
         assert_eq!(*line, format!("{role} started (pid {pid})"));
@@ -750,12 +751,12 @@ fn keep_broker(site: &Site, upstream: &str, endpoint: &Path, role: &str, db: &st
     );
     let (path, workload) = (format!("/melt/db/{role}"), format!("w-{role}-{db}"));
     let digest = format!("sha256:{}", "07".repeat(32));
-    let mut cmd = Command::new(MELT);
+    let mut cmd = Command::new(*MELT);
     cmd.args(["cred", "--settings"])
         .arg(site.path("f.yaml"))
         .args(["ctl", "session", "keep", "--workload", &workload])
         .args(["--uid", &uid, "--path", &path, "--destination", upstream])
-        .args(["--digest", &digest, "--scope", SCOPE, "--", MELT])
+        .args(["--digest", &digest, "--scope", SCOPE, "--", *MELT])
         .args(["cred", "--no-settings", "pg-broker", "--core-socket"])
         .arg(&socket)
         .args(["--broker-uid", &uid, "--socket-dir"])

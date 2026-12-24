@@ -203,7 +203,7 @@ impl Host {
         std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
         chown(&receipt, admin_uid);
         let socket = run.join("core.sock");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(&socket)
             .args(["--test-software-seal", "--store"])
@@ -260,7 +260,7 @@ impl Host {
 
     /// `ccsd-ctl` as `uid`, with the socket named.
     fn ctl(&self, uid: u32, args: &[&str], stdin: &[u8]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
         cmd.arg("--socket").arg(&self.socket).args(args);
         let mut child = as_user(uid, cmd)
             .stdin(Stdio::piped())
@@ -558,7 +558,7 @@ fn separate_accounts_a_broker_under_its_own_uid_is_kept_past_60_seconds() {
         "--inh-caps=+setuid,+setgid",
         "--ambient-caps=+setuid,+setgid",
         "--",
-        env!("CARGO_BIN_EXE_ccsd-ctl"),
+        (&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak()),
     ])
     .arg("--socket")
     .arg(&host.socket)
@@ -582,7 +582,11 @@ fn separate_accounts_a_broker_under_its_own_uid_is_kept_past_60_seconds() {
         DIGEST,
     ])
     .arg("--")
-    .arg(env!("CARGO_BIN_EXE_ccsd-pg-broker"))
+    .arg(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+            .unwrap()
+            .leak(),
+    )
     .args(["--core-socket", host.socket.to_str().unwrap()])
     .args(["--broker-uid", &broker.to_string()])
     .args([
@@ -636,10 +640,20 @@ fn separate_accounts_a_broker_under_its_own_uid_is_kept_past_60_seconds() {
             .map(|(_, u, _)| *u)
             .collect()
     };
-    assert_eq!(who(env!("CARGO_BIN_EXE_ccsd")), [admin], "{procs:?}");
-    assert_eq!(who(env!("CARGO_BIN_EXE_ccsd-ctl")), [admin], "{procs:?}");
     assert_eq!(
-        who(env!("CARGO_BIN_EXE_ccsd-pg-broker")),
+        who(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak()),
+        [admin],
+        "{procs:?}"
+    );
+    assert_eq!(
+        who(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak()),
+        [admin],
+        "{procs:?}"
+    );
+    assert_eq!(
+        who(&*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+            .unwrap()
+            .leak()),
         [broker],
         "{procs:?}"
     );
@@ -647,7 +661,14 @@ fn separate_accounts_a_broker_under_its_own_uid_is_kept_past_60_seconds() {
     // one (`no_new_privs`). The kernel's own answer, from /proc.
     let broker_pid = procs
         .iter()
-        .find(|(_, _, c)| c.split(' ').next() == Some(env!("CARGO_BIN_EXE_ccsd-pg-broker")))
+        .find(|(_, _, c)| {
+            c.split(' ').next()
+                == Some(
+                    &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                        .unwrap()
+                        .leak(),
+                )
+        })
         .unwrap()
         .0;
     let status = std::fs::read_to_string(format!("/proc/{broker_pid}/status")).unwrap();

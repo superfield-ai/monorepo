@@ -50,12 +50,24 @@ fn launcher() -> Launcher {
     match std::env::var_os("FASTENV_THROWAWAY_NS") {
         Some(p) => Launcher::Named(PathBuf::from(p)),
         None => Launcher::Workspace {
-            workspace: Path::new(env!("CARGO_MANIFEST_DIR"))
+            workspace: Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
                 .ancestors()
                 .nth(3)
                 .unwrap()
                 .to_path_buf(),
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
+            target_dir: Path::new(
+                &*std::env::current_exe()
+                    .unwrap()
+                    .ancestors()
+                    .nth(3)
+                    .unwrap()
+                    .join("tmp")
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+                    .leak(),
+            )
+            .join("fastenv-ns-build"),
         },
     }
 }

@@ -257,28 +257,32 @@ fn engine_index_sha256() -> String {
 /// Answers whether it promoted, what it said, and whether it wrote a record.
 fn engine_promote(dir: &Path, report: &Path) -> (bool, String, bool) {
     let out = dir.join("promotion.json");
-    let run = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .env("PLATFORM_DAVE_PROVIDER", "configured")
-        .env("PLATFORM_DAVE_BASE_URL", "http://127.0.0.1:9/v1")
-        .env("PLATFORM_DAVE_MODEL", "configured-model")
-        .env_remove("PLATFORM_DAVE_PROVIDERS_FILE")
-        .env_remove("PLATFORM_DAVE_PROMOTION_FILE")
-        .arg("engine-promote")
-        .arg("--report")
-        .arg(report)
-        .arg("--manifest")
-        .arg(repo_root().join("blueprint/engine/engine.json"))
-        .args(["--index-sha256", &engine_index_sha256()])
-        .args([
-            "--provider",
-            "blueprint",
-            "--base-url",
-            "http://127.0.0.1:8/v1",
-        ])
-        .args(["--model", "blueprint-agent-v0", "--out"])
-        .arg(&out)
-        .output()
-        .unwrap();
+    let run = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .env("PLATFORM_DAVE_PROVIDER", "configured")
+    .env("PLATFORM_DAVE_BASE_URL", "http://127.0.0.1:9/v1")
+    .env("PLATFORM_DAVE_MODEL", "configured-model")
+    .env_remove("PLATFORM_DAVE_PROVIDERS_FILE")
+    .env_remove("PLATFORM_DAVE_PROMOTION_FILE")
+    .arg("engine-promote")
+    .arg("--report")
+    .arg(report)
+    .arg("--manifest")
+    .arg(repo_root().join("blueprint/engine/engine.json"))
+    .args(["--index-sha256", &engine_index_sha256()])
+    .args([
+        "--provider",
+        "blueprint",
+        "--base-url",
+        "http://127.0.0.1:8/v1",
+    ])
+    .args(["--model", "blueprint-agent-v0", "--out"])
+    .arg(&out)
+    .output()
+    .unwrap();
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&run.stdout),

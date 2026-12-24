@@ -73,11 +73,17 @@ fn run(bin: &str, args: &[&str]) -> Output {
 }
 
 fn ctl(args: &[&str]) -> Output {
-    run(env!("CARGO_BIN_EXE_ccsd-ctl"), args)
+    run(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak(),
+        args,
+    )
 }
 
 fn approver(args: &[&str]) -> Output {
-    run(env!("CARGO_BIN_EXE_ccsd-approver"), args)
+    run(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-approver").unwrap().leak(),
+        args,
+    )
 }
 
 fn out(o: &Output) -> String {
@@ -118,7 +124,7 @@ struct Ccsd {
 impl Ccsd {
     fn start(sock_dir: &Path, store: &Path, admin: bool) -> Ccsd {
         let socket = sock_dir.join("core.sock");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &me().to_string()])

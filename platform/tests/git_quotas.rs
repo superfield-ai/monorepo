@@ -80,7 +80,11 @@ impl Api {
     }
 
     fn command(&self, pg: &TestPg, settings: &[(&str, &str)]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        );
         cmd.env("PLATFORM_TOKEN", TOKEN)
             .env("PLATFORM_DATA_DIR", &self.dir.0)
             .env_remove("PLATFORM_PUBLIC_ORIGIN")
@@ -209,7 +213,7 @@ struct Agent {
 fn enroll(api: &Api, ccsd: &Ccsd, home: &Dir, tag: &str) -> Agent {
     let state = home.0.join(tag).join("session.json");
     let sf = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_sf"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
             .args(args)
             .env("SF_CCSD_SOCKET", &ccsd.socket)
             .env("SF_STATE", &state)

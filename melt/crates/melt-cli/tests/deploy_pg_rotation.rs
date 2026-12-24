@@ -80,9 +80,21 @@ fn fields(out: &str) -> BTreeMap<String, String> {
 fn probe_binary() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/db_probe.rs");
-        let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("pg-rot-probe-{}", std::process::id()));
+        let src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("tests/fixtures/db_probe.rs");
+        let out_dir = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!("pg-rot-probe-{}", std::process::id()));
         fs::create_dir_all(&out_dir).unwrap();
         let out = out_dir.join("probe");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -125,13 +137,25 @@ fn running(pid: i32) -> bool {
 }
 
 fn runs_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("melt-deploy-pgrot")
+    PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("melt-deploy-pgrot")
 }
 
 fn stop_run(dir: &Path) {
     let file = dir.join("src/deploy.yaml");
     if file.exists() {
-        let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let _ = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["deploy", "stop"])
             .arg(&file)
             .env("XDG_CACHE_HOME", dir.join("cache"))
@@ -389,7 +413,7 @@ impl Host {
 
     /// `melt deploy status` for the last deployed spec.
     fn status(&self) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["deploy", "status"])
             .arg(self.dir.join("src/deploy.yaml"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
@@ -492,7 +516,7 @@ impl Host {
 
     /// `melt deploy <sub>` for the last deployed spec, not yet run.
     fn melt(&self, sub: &str) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         cmd.args(["deploy", sub])
             .arg(self.dir.join("src/deploy.yaml"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
@@ -773,7 +797,7 @@ impl Host {
     fn deploy(&self, spec: &str) -> Run {
         let file = self.dir.join("src/deploy.yaml");
         fs::write(&file, spec).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("deploy")
             .arg(&file)
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
@@ -1039,7 +1063,7 @@ fn the_default_broker_is_the_melt_program() {
     // replace the recorded pid.
     h.status_until("the broker serving", 60, |l| l.contains("broker serving"));
     let words = h.broker_words();
-    let melt = fs::canonicalize(env!("CARGO_BIN_EXE_melt")).unwrap();
+    let melt = fs::canonicalize(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak()).unwrap();
     assert_eq!(
         words[..5],
         [
@@ -1619,10 +1643,14 @@ fn a_denied_session_is_not_rebound_by_the_supervisor_or_by_resume() {
 
 // ---- the runbook's own steps -------------------------------------------------------------------------------------
 
-const RUNBOOK: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../platform/docs/operator-runbook.md"
-);
+static RUNBOOK: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+    &*format!(
+        "{}{}",
+        std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+        "/../../../platform/docs/operator-runbook.md"
+    )
+    .leak()
+});
 
 /// The host tools the two procedures give in running text rather than in a `sh` block.
 const HOST_TOOLS: [&str; 3] = ["kill ", "lslocks ", "ps "];
@@ -1712,7 +1740,7 @@ impl Shell {
 /// open for writing while another starts it.
 fn install(bin: &Path) {
     fs::create_dir_all(bin).unwrap();
-    let melt = PathBuf::from(env!("CARGO_BIN_EXE_melt"));
+    let melt = PathBuf::from(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     let mut programs = vec![melt];
     programs.extend(["ccsd", "ccsd-ctl", "ccsd-pg-broker"].map(ccsd_bin));
     for program in programs {
@@ -1866,7 +1894,7 @@ fn hang(sh: &Shell, first_step: &str, lock: &str, command: &str, slow: i32) -> H
 /// operator's own process supervisor.
 #[test]
 fn the_runbook_upgrade_and_hung_lock_steps_run_as_written() {
-    let runbook = fs::read_to_string(RUNBOOK).unwrap();
+    let runbook = fs::read_to_string(*RUNBOOK).unwrap();
     let upgrade = runbook_steps(&runbook, "Redeploy after an upgrade");
     let recover = runbook_steps(&runbook, "Recover after a host restart or a power loss");
     let hung = runbook_steps(&runbook, "Clear a hung deploy lock holder");

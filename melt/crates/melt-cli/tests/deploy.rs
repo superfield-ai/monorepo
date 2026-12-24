@@ -140,7 +140,7 @@ impl Host {
     fn run(&self, args: &[&str], spec: &str) -> Run {
         let file = self.dir.join("src/deploy.yaml");
         fs::write(&file, spec).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("deploy")
             .args(args)
             .arg(&file)
@@ -247,14 +247,26 @@ impl Drop for Host {
 /// Where each test keeps its run, `<pid>-<tag>`: under this build's target directory, so a sweep never reaches
 /// another checkout's runs.
 fn runs_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("melt-deploy")
+    PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("melt-deploy")
 }
 
 /// `melt deploy stop` on the last spec of the run in `dir`.
 fn stop_run(dir: &Path) {
     let file = dir.join("src/deploy.yaml");
     if file.exists() {
-        let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let _ = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["deploy", "stop"])
             .arg(&file)
             .env("XDG_CACHE_HOME", dir.join("cache"))
@@ -778,7 +790,7 @@ fn deploy_creates_no_schedule() {
 #[test]
 fn deploy_help_lists_resume() {
     let melt = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_melt"))
+        Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(args)
             .output()
             .unwrap()

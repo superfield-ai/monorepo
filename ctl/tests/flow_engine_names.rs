@@ -16,7 +16,7 @@ const STEP_RUNNER_HOME: &str = "crates/core/src/flow_run.rs";
 const STEP_EXECUTOR_HOME: &str = "crates/core/src/step.rs";
 
 fn ctl_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
 }
 
 /// A source file: its path relative to `ctl/` with `/` separators, and its text.

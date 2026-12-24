@@ -117,7 +117,11 @@ fn options(pg: &TestPg) -> ConnectOptions {
 }
 
 fn platform(data: &Path, pg: &TestPg) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", data)
         .env("PLATFORM_GIT_PUSH_BURST", "100000")

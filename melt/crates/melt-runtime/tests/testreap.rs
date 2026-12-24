@@ -24,9 +24,20 @@ const RUNS: &str = "TESTREAP_RUNS";
 const BOUND: Duration = Duration::from_secs(15);
 
 fn runs(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("testreap")
-        .join(name)
+    PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("testreap")
+    .join(name)
 }
 
 /// In the child: a run directory, a stand-in service that names it and has a member that does not, then wait to

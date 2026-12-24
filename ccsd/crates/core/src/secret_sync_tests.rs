@@ -546,7 +546,7 @@ fn a_sync_commit_owes_its_per_path_records_across_a_restart() {
 /// Every test the ADR's finding table names exists under that name.
 #[test]
 fn the_adr_finding_table_names_existing_tests() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let adr = std::fs::read_to_string(
         root.join("../../docs/adr/0041-operator-run-secret-sync-between-stores.md"),
     )

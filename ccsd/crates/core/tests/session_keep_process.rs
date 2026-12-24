@@ -191,7 +191,7 @@ impl Drop for Proc {
 }
 
 fn ctl(args: &[&str], stdin: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::piped())
@@ -301,7 +301,7 @@ impl Host {
     /// Starts `ccsd` on the store. This UID is the administrator, the broker and the responder.
     fn start_ccsd(&mut self, extra: &[&str]) {
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(self.socket())
             .args(["--test-software-seal", "--store"])
@@ -396,13 +396,17 @@ impl Host {
 
     /// [`Host::keep_command`] with the command's own calls on `socket`. The broker still asks core.
     fn keep_command_on(&self, socket: &Path) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
         cmd.arg("--socket")
             .arg(socket)
             .args(["session", "keep"])
             .args(self.session_flags())
             .arg("--")
-            .arg(env!("CARGO_BIN_EXE_ccsd-pg-broker"))
+            .arg(
+                &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                    .unwrap()
+                    .leak(),
+            )
             .args(self.broker_args());
         cmd
     }
@@ -665,7 +669,11 @@ fn defeat_run_a_session_nothing_renews_refuses_the_job_that_connects_90_seconds_
     let host = Host::new();
     let bound_at = Instant::now();
     let (session, incarnation) = host.bind(&[]);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-pg-broker"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+            .unwrap()
+            .leak(),
+    );
     cmd.args(host.broker_args())
         .args(["--session-id", &hex(&session)])
         .args(["--incarnation-id", &hex(&incarnation)]);
@@ -1030,7 +1038,7 @@ fn a_broker_that_keeps_ending_is_started_less_and_less_often() {
     // The first run lasts long enough for the command to go on. Every later run ends at once.
     let script = r#"if [ -e "$0" ]; then exit 1; fi; /bin/sleep 6; : > "$0""#;
     let socket = host.socket();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
     cmd.arg("--socket")
         .arg(&socket)
         .args(["session", "keep"])
@@ -1069,10 +1077,12 @@ fn a_broker_that_cannot_be_started_does_not_delay_the_renewals() {
         &script,
         &format!(
             "#!/bin/sh\nexec '{}' \"$@\"\n",
-            env!("CARGO_BIN_EXE_ccsd-pg-broker")
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                .unwrap()
+                .leak())
         ),
     );
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
     cmd.arg("--socket")
         .arg(host.socket())
         .args(["session", "keep"])
@@ -1129,7 +1139,7 @@ fn session_keep_refuses_what_it_cannot_keep() {
     };
     let socket = host.socket();
     let keep = |flags: Vec<String>, program: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
         cmd.arg("--socket")
             .arg(&socket)
             .args(["session", "keep"])
@@ -1306,8 +1316,12 @@ sed -n 's/^ccsd-seal-service: public key //p' "$state/seal-service.log" > "$stat
 "#,
         ctl = ctl.display(),
         socket = socket.display(),
-        broker = env!("CARGO_BIN_EXE_ccsd-pg-broker"),
-        seal = env!("CARGO_BIN_EXE_ccsd-seal-service"),
+        broker = &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+            .unwrap()
+            .leak(),
+        seal = &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+            .unwrap()
+            .leak(),
     )
 }
 
@@ -1501,7 +1515,7 @@ shift
 ids=$("$real" --socket "$socket" session bind "${{flags[@]}}")
 exec "$@" $ids
 "#,
-        env!("CARGO_BIN_EXE_ccsd-ctl")
+        (&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
     )
 }
 
@@ -1566,7 +1580,7 @@ fn audit_bins() -> &'static Path {
         let out = cmd
             .args(["--message-format=json", "--target-dir"])
             .arg(target.join("session-keep-audit"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .stderr(Stdio::inherit())
             .output()
             .expect("run cargo build for the audit programs");
@@ -1685,14 +1699,16 @@ impl GuideHost {
             &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", pg().password),
         );
         let ctl = if run.renewal {
-            PathBuf::from(env!("CARGO_BIN_EXE_ccsd-ctl"))
+            PathBuf::from(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         } else {
             program(&bin.join("ccsd-ctl"), &ctl_without_renewal());
             bin.join("ccsd-ctl")
         };
         let socket = dir.path().join("core.sock");
         program(&bin.join("melt"), &melt_stand_in(&socket, &ctl));
-        let shipped = Path::new(env!("CARGO_BIN_EXE_ccsd")).parent().unwrap();
+        let shipped = Path::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
+            .parent()
+            .unwrap();
         let path = format!(
             "{}:{}:{}:/usr/bin:/bin",
             bin.display(),
@@ -2358,7 +2374,9 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
     let cd = control_dir.path();
     let bin = cd.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let shipped = Path::new(env!("CARGO_BIN_EXE_ccsd")).parent().unwrap();
+    let shipped = Path::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
+        .parent()
+        .unwrap();
     let path = format!("{}:{}:/usr/bin:/bin", bin.display(), shipped.display());
     let (socket, store_s, root) = (
         host.socket().display().to_string(),
@@ -2367,7 +2385,10 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
     );
     program(
         &bin.join("melt"),
-        &melt_stand_in(&host.socket(), Path::new(env!("CARGO_BIN_EXE_ccsd-ctl"))),
+        &melt_stand_in(
+            &host.socket(),
+            Path::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak()),
+        ),
     );
     let fill = |text: String| {
         text.replace("__HOST_DIR__/ccsd/core.sock", &socket)

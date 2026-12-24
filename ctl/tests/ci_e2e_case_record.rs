@@ -15,7 +15,7 @@ use std::path::Path;
 const CODING_RECORD_ENV: &str = "CONTEXTCTL_CODING_EVAL_RECORD";
 
 fn repo_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
 }
 
 /// The coding evaluation's record must be written by the fixture that

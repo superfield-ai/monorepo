@@ -133,7 +133,7 @@ fn is_only_a_hello(got: &[u8]) -> bool {
 }
 
 fn ctl(socket: &std::path::Path, extra: &[&str], defeat: bool) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+    let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
     c.arg("seal-service").arg(socket).arg("status").args(extra);
     if defeat {
         c.env("CCSD_CTL_DEFEAT_SEAL_PEER_CHECK", "1");

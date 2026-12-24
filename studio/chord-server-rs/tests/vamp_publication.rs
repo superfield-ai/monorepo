@@ -23,7 +23,7 @@ const ALL_CHECKS: [&str; 6] = [
 ];
 
 fn studio_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .expect("chord-server-rs lives directly under the studio root")
         .to_path_buf()
@@ -49,7 +49,7 @@ fn example(name: &str) -> Value {
 
 fn failing(name: &str) -> Value {
     read_json(
-        &Path::new(env!("CARGO_MANIFEST_DIR"))
+        &Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .join("tests")
             .join("fixtures")
             .join("vamp")
@@ -260,7 +260,7 @@ fn temp_project() -> tempfile::TempDir {
 }
 
 fn run_bin(project: &Path, surface: &Path, role: &str) -> (i32, Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_vamp-publish"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_vamp-publish").unwrap().leak())
         .args(["--project".as_ref(), project.as_os_str()])
         .args(["--surface".as_ref(), surface.as_os_str()])
         .args(["--name", "checkpoint-1", "--role", role])
@@ -292,7 +292,7 @@ fn vamp_publish_binary_publishes_a_passing_surface() {
 #[test]
 fn vamp_publish_binary_blocks_a_failing_surface() {
     let project = temp_project();
-    let surface = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let surface = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("tests")
         .join("fixtures")
         .join("vamp")

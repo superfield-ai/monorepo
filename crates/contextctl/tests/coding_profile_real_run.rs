@@ -658,7 +658,7 @@ fn detail_of(captures: &CaptureSet, a: &Arm, t: &Task, key: &str) -> u64 {
 // --- the committed record and the published report -------------------------
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).to_path_buf()
 }
 
 /// The whole working checkout, which the real run writes nothing into.
@@ -703,7 +703,19 @@ fn replay() -> (CodingPreregistration, CodingResults, String) {
     // The runner is the thing that executed the real run and is the thing
     // that replays it: every planned run has to be in the captures.
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+    let scratch = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!(
         "coding-real-run-{}-{}/results.jsonl",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
@@ -731,7 +743,19 @@ fn the_committed_real_run_replays_byte_for_byte_to_the_published_report() {
     if published != text {
         // The report the captures actually render, where the operator can
         // read it and copy it over. Never written into the checkout.
-        let rendered = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rendered-report.md");
+        let rendered = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join("rendered-report.md");
         std::fs::write(&rendered, &text).unwrap();
         panic!(
             "{} and the committed captures disagree. What the captures render is in {}; \

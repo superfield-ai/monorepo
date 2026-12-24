@@ -6,8 +6,10 @@ use std::path::Path;
 use std::process::Command;
 
 fn manifest() -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .expect("read Cargo.toml")
+    std::fs::read_to_string(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("Cargo.toml"),
+    )
+    .expect("read Cargo.toml")
 }
 
 /// The manifest lines that are not comments.
@@ -45,7 +47,7 @@ fn the_dependency_graph_holds_no_sqlx() {
             "--prefix",
             "none",
         ])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .output()
         .expect("run cargo tree");
     assert!(
