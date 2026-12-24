@@ -123,6 +123,51 @@ pub struct SymbolSelection {
     pub items_visited: usize,
     /// Wall time of the selection.
     pub elapsed_ms: u64,
+    /// What each starting point reached, for `crate::ci_trace`. The shadow verb leaves it empty, and an empty list
+    /// is left out of the JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reach: Vec<Reach>,
+    /// Changed Rust files whose two texts are equal by meaning, so they are no change (`crate::ci_trace` only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equal_by_meaning: Vec<String>,
+}
+
+/// The tests one starting point of the walk reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reach {
+    /// The starting point: `<file>::<item>` for a changed item, or the label of a boundary's entry point.
+    pub from: String,
+    /// The ids of the tests it reached, sorted.
+    pub tests: Vec<String>,
+}
+
+// Plan: forge prototype plan section 4.6 and owner decision 24 (docs/prototypes/forge-prototype-plan.md).
+// Intent: `crate::ci_trace` asks the same walk for a pushed commit, with the caller's own files placed, entry
+//         points a boundary map names, and a record of what each starting point reached.
+// Approach: one optional member of `SelectOptions`. With `None` the shadow verb is what it was, byte for byte.
+// Status: implemented, compile only. Ran on the forge demo, no test.
+/// What [`crate::ci_trace`] asks of the walk beyond the shadow verb.
+#[derive(Debug, Clone, Default)]
+pub struct ForgeSelect {
+    /// The directory that holds the head's files. The shadow verb reads the repository's working tree.
+    pub work: PathBuf,
+    /// Changed paths the caller placed by a rule of its own. They are not judged here.
+    pub placed: BTreeSet<String>,
+    /// Items to walk from beside the changed ones.
+    pub entry_points: Vec<EntryPoint>,
+    /// The walk gives up, with a fallback, at this instant.
+    pub deadline: Option<Instant>,
+}
+
+/// One item a boundary map names as a place to walk from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryPoint {
+    /// What the trace calls it.
+    pub label: String,
+    /// The file, relative to the repository root.
+    pub file: String,
+    /// The item's path inside the file, as [`FlatItem::key`] names it.
+    pub item: String,
 }
 
 /// One item whose text changed between the base and the head.
@@ -171,6 +216,8 @@ pub struct SelectOptions {
     pub rust_analyzer_path: Option<PathBuf>,
     /// Timeout for each rust-analyzer request.
     pub timeout_ms: u64,
+    /// `None` for the shadow verb. `Some` for [`crate::ci_trace`].
+    pub forge: Option<ForgeSelect>,
 }
 
 // ── Symbols ──────────────────────────────────────────────────────────────────
@@ -997,6 +1044,8 @@ fn changed_files(
     head: &str,
     root: &Path,
     work: &Path,
+    forge: Option<&ForgeSelect>,
+    equal_by_meaning: &mut Vec<String>,
 ) -> Result<Vec<(String, String, String)>, String> {
     let git = |e: SharpError| format!("git error: {e}");
     let bt = gitlib::resolve_tree(repo, base).map_err(git)?;
@@ -1004,6 +1053,9 @@ fn changed_files(
     let mut out = Vec::new();
     for c in gitlib::diff_trees(repo, bt, ht).map_err(git)? {
         let path = c.path.clone();
+        if forge.is_some_and(|f| f.placed.contains(&path)) {
+            continue;
+        }
         let abs = work.join(&path);
         let rel_ws = abs
             .strip_prefix(root)
@@ -1056,6 +1108,12 @@ fn changed_files(
             return Err(format!(
                 "the working tree differs from {head} at {path}, and rust-analyzer reads the working tree"
             ));
+        }
+        // Taxonomy A7 (owner decision, 14 October 2026): a file whose two texts compile to one program is no
+        // change. Any doubt of `meaning::same_rust` leaves the file to the item rules below.
+        if forge.is_some() && old != new && crate::meaning::same_rust(&old, &new) == Ok(true) {
+            equal_by_meaning.push(path);
+            continue;
         }
         out.push((rel_ws, old, new));
     }
@@ -1114,7 +1172,7 @@ fn word_sites(root: &Path, word: &str) -> Vec<(PathBuf, Pos)> {
 }
 
 /// The Rust files under `root`, skipping build output and dependencies.
-fn rust_files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn rust_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1139,7 +1197,7 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
 
 /// The first Rust file under `root` whose `include_str!`, `include_bytes!` or
 /// `include!` names `file_name`.
-fn embedded_by(root: &Path, file_name: &str) -> Option<String> {
+pub(crate) fn embedded_by(root: &Path, file_name: &str) -> Option<String> {
     rust_files(root).into_iter().find_map(|p| {
         let t = std::fs::read_to_string(&p).ok()?;
         t.lines()
@@ -1158,7 +1216,11 @@ fn embedded_by(root: &Path, file_name: &str) -> Option<String> {
 pub fn select(repo: &Repo, opts: &SelectOptions) -> SymbolSelection {
     let started = Instant::now();
     let mut sel = SymbolSelection {
-        mode: "shadow".into(),
+        mode: if opts.forge.is_some() {
+            "forge".into()
+        } else {
+            "shadow".into()
+        },
         trait_impl_edges: opts.include_trait_impls,
         ..Default::default()
     };
@@ -1180,6 +1242,7 @@ pub fn select(repo: &Repo, opts: &SelectOptions) -> SymbolSelection {
         sel.tests.clear();
         sel.selected_packages.clear();
         sel.cargo_test_args.clear();
+        sel.reach.clear();
     }
     sel.elapsed_ms = started.elapsed().as_millis() as u64;
     sel
@@ -1191,10 +1254,23 @@ async fn select_inner(
     sel: &mut SymbolSelection,
 ) -> Result<(), String> {
     let layout = Layout::from_metadata(&opts.metadata)?;
-    let work = gitlib::work_dir(repo).ok_or("the repository has no working tree")?;
+    let work = match &opts.forge {
+        Some(forge) => forge.work.clone(),
+        None => gitlib::work_dir(repo).ok_or("the repository has no working tree")?,
+    };
     let work = std::fs::canonicalize(&work).unwrap_or(work);
     let root = std::fs::canonicalize(&layout.root).unwrap_or(layout.root.clone());
-    let files = changed_files(repo, &opts.base, &opts.head, &root, &work)?;
+    let mut equal = Vec::new();
+    let files = changed_files(
+        repo,
+        &opts.base,
+        &opts.head,
+        &root,
+        &work,
+        opts.forge.as_ref(),
+        &mut equal,
+    )?;
+    sel.equal_by_meaning = equal;
     for (rel, _, _) in &files {
         let abs = root.join(rel);
         let Some(pkg) = layout.package_of(&abs) else {
@@ -1206,7 +1282,12 @@ async fn select_inner(
             }
         }
     }
-    if files.is_empty() {
+    if files.is_empty()
+        && opts
+            .forge
+            .as_ref()
+            .is_none_or(|f| f.entry_points.is_empty())
+    {
         return Ok(());
     }
 
@@ -1238,7 +1319,7 @@ async fn select_inner(
             "rust-analyzer error: the workspace loaded with health `{health}`, so uses inside macros can be missed: {message}"
         ));
     }
-    let result = walk(&mut client, &layout, &root, &files, opts, sel).await;
+    let result = walk(&mut client, &layout, &root, &work, &files, opts, sel).await;
     let _ = client.stop().await;
     result
 }
@@ -1247,10 +1328,15 @@ async fn walk(
     client: &mut RustAnalyzerClient,
     layout: &Layout,
     root: &Path,
+    work: &Path,
     files: &[(String, String, String)],
     opts: &SelectOptions,
     sel: &mut SymbolSelection,
 ) -> Result<(), String> {
+    // Where each walk started, and who uses what, so the trace can say what each starting point reached.
+    let mut starts: Vec<(Node, String)> = Vec::new();
+    let mut edges: HashMap<Node, Vec<Node>> = HashMap::new();
+    let mut test_at: HashMap<Node, String> = HashMap::new();
     let mut w = Walker {
         client,
         files: HashMap::new(),
@@ -1278,13 +1364,40 @@ async fn walk(
         let new_items = flatten(&new_syms);
         for key in found.seeds {
             if let Some(it) = new_items.iter().find(|i| i.key == key) {
-                queue.push_back(Node {
+                let node = Node {
                     file: abs.clone(),
                     pos: it.selection.start,
-                });
+                };
+                starts.push((node.clone(), format!("{rel}::{key}")));
+                queue.push_back(node);
             }
         }
     }
+    // The entry points a boundary map names. One that is not an item of the head is a refusal, never a shorter
+    // walk.
+    for entry in opts.forge.iter().flat_map(|f| &f.entry_points) {
+        let abs = work.join(&entry.file);
+        if !abs.is_file() {
+            return Err(format!(
+                "{}: the entry point's file {} is not in the commit",
+                entry.label, entry.file
+            ));
+        }
+        let idx = w.index(&abs).await?;
+        let Some(it) = idx.items.iter().find(|i| i.key == entry.item) else {
+            return Err(format!(
+                "{}: `{}` is not an item of {}",
+                entry.label, entry.item, entry.file
+            ));
+        };
+        let node = Node {
+            file: abs.clone(),
+            pos: it.selection.start,
+        };
+        starts.push((node.clone(), entry.label.clone()));
+        queue.push_back(node);
+    }
+    let deadline = opts.forge.as_ref().and_then(|f| f.deadline);
 
     // The walk: from each item to the items that use it, to the tests.
     let follow_impls = w.include_trait_impls;
@@ -1294,6 +1407,9 @@ async fn walk(
     while let Some(node) = queue.pop_front() {
         if !seen.insert(node.clone()) {
             continue;
+        }
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            return Err("the selection ran past its time limit, so everything runs".to_string());
         }
         if seen.len() > opts.max_nodes {
             return Err(format!(
@@ -1317,6 +1433,7 @@ async fn walk(
         let text = slice(&idx.text, item.range).to_string();
         if is_fn(item.kind) && is_test(&text) {
             let t = test_of(layout, &node.file, &item)?;
+            test_at.insert(node.clone(), t.id.clone());
             tests.insert(t.id.clone(), t);
             continue;
         }
@@ -1369,10 +1486,12 @@ async fn walk(
                     if (is_impl_site || trait_edge) && !follow_impls {
                         continue;
                     }
-                    queue.push_back(Node {
+                    let user = Node {
                         file: f.clone(),
                         pos: holder.selection.start,
-                    });
+                    };
+                    edges.entry(node.clone()).or_default().push(user.clone());
+                    queue.push_back(user);
                 }
                 _ if in_use => {
                     // A plain import or re-export: uses through it name the
@@ -1415,6 +1534,26 @@ async fn walk(
         }
     }
     sel.items_visited = seen.len();
+    if opts.forge.is_some() {
+        for (start, label) in &starts {
+            let mut reached: BTreeSet<String> = BTreeSet::new();
+            let mut visited: HashSet<&Node> = HashSet::new();
+            let mut stack = vec![start];
+            while let Some(at) = stack.pop() {
+                if !visited.insert(at) {
+                    continue;
+                }
+                if let Some(id) = test_at.get(at) {
+                    reached.insert(id.clone());
+                }
+                stack.extend(edges.get(at).into_iter().flatten());
+            }
+            sel.reach.push(Reach {
+                from: label.clone(),
+                tests: reached.into_iter().collect(),
+            });
+        }
+    }
     let mut by_target: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
     for t in tests.values() {
         by_target
@@ -1555,6 +1694,7 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         max_nodes: *matches.get_one::<usize>("max-nodes").expect("default"),
         rust_analyzer_path: None,
         timeout_ms: *matches.get_one::<u64>("timeout-ms").expect("default"),
+        forge: None,
     };
     serde_json::to_value(select(repo, &opts)).map_err(|e| SharpError::Protocol(e.to_string()))
 }

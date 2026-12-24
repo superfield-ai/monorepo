@@ -699,7 +699,9 @@ fn request_schema(name: &str) -> Value {
                     "workflow_digest": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$",
                         "description": "the manifest digest flowd resolves; give this or workflow_version" })),
                     "workflow_version": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$",
-                        "description": "a registered workflow; give this or workflow_digest" })) }),
+                        "description": "a registered workflow; give this or workflow_digest" })),
+                    "force_full_run": { "type": "boolean",
+                        "description": "run every check, whatever Sharp's trace would select. It changes a run only in a project with check selection on (ci.set_selection)" } }),
             &["repository", "commit_sha", "operation"],
         ),
         "forge.queue.land" => object(
@@ -723,6 +725,10 @@ fn request_schema(name: &str) -> Value {
                     "split_budget": { "type": ["integer", "null"], "minimum": 0 },
                     "lock_out_older_forgectl": { "type": "boolean" } }),
             &["policy"],
+        ),
+        "forge.ci.selection" => object(
+            json!({ "prototype_select_checks": { "type": "boolean" } }),
+            &["prototype_select_checks"],
         ),
         "forge.queue.landing_workflow" => object(
             json!({ "workflow_version": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$" })) }),

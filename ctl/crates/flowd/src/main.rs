@@ -377,7 +377,27 @@ fn main() -> ExitCode {
             read_records,
             build_store,
             profile,
+            sharp_selection,
         } => {
+            if let Some(selection) = sharp_selection {
+                let toolchain_ok = selection
+                    .toolchain
+                    .as_ref()
+                    .is_none_or(|t| t.join("bin").is_dir());
+                if !selection.program.is_file() || !toolchain_ok {
+                    eprintln!(
+                        "flowd: refusing to start: step_runtime.sharp_selection needs the program {} and, when it \
+                         names one, a toolchain folder with a bin folder",
+                        selection.program.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                eprintln!(
+                    "flowd: PROTOTYPE ONLY: a run that names a trunk commit runs `{} ci-trace` before its first \
+                     step, and a step with `select: rust-tests` runs the selected tests or is left out",
+                    selection.program.display()
+                );
+            }
             if let Some(store) = build_store {
                 if !store.wrapper.is_file() || !store.root.is_dir() {
                     eprintln!(
@@ -1237,6 +1257,12 @@ fn main() -> ExitCode {
                     forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec { build_store, .. } => {
                         build_store.clone()
                     }
+                    forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
+                })
+                .with_sharp_selection(match &config.step_runtime {
+                    forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec {
+                        sharp_selection, ..
+                    } => sharp_selection.clone(),
                     forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
                 })
                 .with_build_context_grants(config.build_contexts.clone())

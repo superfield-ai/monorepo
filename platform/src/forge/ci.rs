@@ -127,9 +127,38 @@ pub struct RunRow {
     /// What flowd reported really ran the run's steps and what each used (`ci_runs::facts_of`). `None` when
     /// nothing was reported.
     pub ran: Option<Value>,
+    /// The summary of Sharp's trace of the run (owner decision 24): the mode, the causes, each check, the counts and
+    /// the trace's digest. `None` for a run that asked for no selection, or has not ended.
+    pub selection: Option<Value>,
 }
 
 impl RunRow {
+    /// A few words on what the run selected, or an empty text for a run that asked for no selection.
+    pub fn selection_line(&self) -> String {
+        let Some(s) = &self.selection else {
+            return String::new();
+        };
+        let checks = s["checks"].as_array().cloned().unwrap_or_default();
+        let count = |run: &str| checks.iter().filter(|c| c["run"] == run).count();
+        match s["mode"].as_str() {
+            Some("selected") => format!(
+                "SELECTED by trace: {} of about {} tests, {} check(s) not reached. ",
+                s["tests_selected"].as_u64().unwrap_or(0),
+                s["tests_in_tree_by_text_scan"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".to_string()),
+                count("not_reached"),
+            ),
+            Some("everything") => format!(
+                "everything ran ({}). ",
+                s["everything_because"]
+                    .as_array()
+                    .and_then(|c| c.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("no cause named")
+            ),
+            _ => "selection asked, no trace reported. ".to_string(),
+        }
+    }
+
     /// One line for a page: the runtime, then the sums of what the steps used.
     pub fn ran_line(&self) -> String {
         let Some(ran) = &self.ran else {
@@ -149,6 +178,7 @@ impl RunRow {
             Some(limit) => format!("stopped: {limit}. "),
             None => String::new(),
         };
+        line.push_str(&self.selection_line());
         line.push_str(ran["runtime"].as_str().unwrap_or("unknown"));
         if let Some(profile) = steps.iter().find_map(|s| s["profile"].as_str()) {
             line.push_str(&format!(" {profile}"));

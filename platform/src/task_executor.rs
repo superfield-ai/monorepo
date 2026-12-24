@@ -785,6 +785,7 @@ impl TaskExecutor {
         let report = Report {
             operation_id: r.operation_id.clone(),
             run: None,
+            selection: None,
             status: status.into(),
             tool_version: Some(r.tool_version.clone()),
             policy_version: Some(r.policy_version.clone()),
@@ -1213,6 +1214,7 @@ impl TaskExecutor {
         Report {
             operation_id: r.operation_id.clone(),
             run: None,
+            selection: None,
             status: status.into(),
             tool_version: Some(r.tool_version.clone()),
             policy_version: Some(r.policy_version.clone()),

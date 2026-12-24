@@ -563,15 +563,24 @@ pub struct LandedRow {
     /// The receipt is not from a protected flowd: a landing the prototype setting let through (forge prototype plan,
     /// owner decisions 12 and 14).
     pub unprotected: bool,
+    /// What the landing's run selected, when it asked Sharp's trace (owner decision 24): `selected` with the
+    /// trace's digest, or `everything`. Empty for a run that asked for no selection.
+    pub selection: String,
 }
 
 impl LandedRow {
     /// What the page prints for the receipt. An unprotected one is never printed as a plain profile name.
     pub fn receipt_label(&self) -> String {
-        if self.unprotected {
+        let receipt = if self.unprotected {
             format!("UNPROTECTED ({}, prototype only)", self.install_profile)
         } else {
             self.install_profile.clone()
+        };
+        // A landing on a run that left checks out says so beside its receipt.
+        if self.selection.is_empty() {
+            receipt
+        } else {
+            format!("{receipt}. Checks: {}", self.selection)
         }
     }
 }

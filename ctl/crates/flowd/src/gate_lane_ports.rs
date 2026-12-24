@@ -393,14 +393,61 @@ impl<'a> GateRunPort<'a> {
             return self.errored(e);
         }
 
-        let run = engine.step_runner.run(
-            &command,
-            Path::new(&self.record.workspace),
-            &sandbox,
-            &env,
-            &label,
-            output_budget,
-        );
+        // Sharp's trace of the run's change, once, before the attempt's first step runs. Then this step's part of
+        // it: run as written, run with the selected tests, or not run at all (`crate::sharp_selection`).
+        if self
+            .record
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.trace_json.is_empty())
+        {
+            let (trace_json, millis) = engine.selection_trace(project, self.record, &label, output_budget);
+            if let Some(state) = self.record.selection.as_mut() {
+                state.trace_json = trace_json;
+                state.millis = millis;
+            }
+            if let Err(e) = engine.save(self.record) {
+                let _ = engine.watchdog_manager.disarm(&wd.watchdog_id);
+                self.record.active_watchdog_id = None;
+                return self.errored(e);
+            }
+        }
+        let decision = match &self.record.selection {
+            Some(state) => serde_json::from_str::<serde_json::Value>(&state.trace_json)
+                .map(|trace| crate::sharp_selection::decision(&trace, &step_id))
+                // A trace nobody can read selects nothing: the step runs as written.
+                .unwrap_or(crate::sharp_selection::StepDecision::Plain),
+            None => crate::sharp_selection::StepDecision::Plain,
+        };
+        let not_reached = matches!(decision, crate::sharp_selection::StepDecision::NotReached(_));
+        let run = match decision {
+            crate::sharp_selection::StepDecision::NotReached(reason) => Ok(StepRun {
+                exit_code: Some(0),
+                stdout: format!(
+                    "flowd: step {step_id} did not run: Sharp's trace says no check of it is reached by this \
+                     change ({reason}). Send the run again with force_full_run to run it.\n"
+                ),
+                stderr: String::new(),
+                failed_command: None,
+                output_exhausted: false,
+            }),
+            crate::sharp_selection::StepDecision::With(settings) => engine.step_runner.run(
+                &format!("{settings}{command}"),
+                Path::new(&self.record.workspace),
+                &sandbox,
+                &env,
+                &label,
+                output_budget,
+            ),
+            crate::sharp_selection::StepDecision::Plain => engine.step_runner.run(
+                &command,
+                Path::new(&self.record.workspace),
+                &sandbox,
+                &env,
+                &label,
+                output_budget,
+            ),
+        };
 
         let _ = engine.watchdog_manager.disarm(&wd.watchdog_id);
         self.record.active_watchdog_id = None;
@@ -462,8 +509,17 @@ impl<'a> GateRunPort<'a> {
         self.record.step_runs.retain(|f| f.step_id != step_id);
         self.record.step_runs.push(forge_flowd_protocol::StepRunFacts {
             step_id: step_id.clone(),
-            runtime: engine.step_runner.kind().to_string(),
-            account_json: engine.step_runner.take_account(&label).unwrap_or_default(),
+            // A step a selection left out names no runtime: nothing ran it.
+            runtime: if not_reached {
+                crate::sharp_selection::NOT_REACHED.to_string()
+            } else {
+                engine.step_runner.kind().to_string()
+            },
+            account_json: if not_reached {
+                String::new()
+            } else {
+                engine.step_runner.take_account(&label).unwrap_or_default()
+            },
             output_tail: forge_flowd_protocol::StepRunFacts::tail_of(&run.stdout),
             // The size of the text the tail is cut from. `step_bytes` above counts `stderr` a second time.
             output_bytes: run.stdout.len() as u64,

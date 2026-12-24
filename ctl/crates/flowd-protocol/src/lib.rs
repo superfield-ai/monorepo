@@ -105,6 +105,15 @@ pub struct ExecutionSpec {
     /// the digest of every earlier request stays the same.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workflow_version: String,
+    /// The trunk commit Sharp's trace measures this run's change from (forge prototype plan, owner decision 24).
+    /// Empty asks for no selection, and every step runs as before. It is left out of the JSON when empty, so the
+    /// digest of every earlier request stays the same. flowd reads it only for a run of a registered workflow
+    /// version on a step runtime with `sharp_selection`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub selection_base_oid: String,
+    /// The caller's words for why this run runs everything. Empty selects. Read only with `selection_base_oid`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub selection_force_full: String,
     /// Source object ID (full git object ID).
     pub source_oid: String,
     /// Execution profile name (e.g., "ci-unprivileged").
@@ -469,6 +478,9 @@ pub struct ExecutionState {
     /// Empty when the record holds none. An account for a reader, never evidence.
     #[serde(default)]
     pub step_runs_json: String,
+    /// The attempt record's `selection` ([`SelectionState`]), as JSON text. Empty when the run asked for none.
+    #[serde(default)]
+    pub selection_json: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1147,6 +1159,33 @@ pub struct AttemptRecord {
     /// nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_runs: Vec<StepRunFacts>,
+    /// What the run asked of Sharp's trace, and the trace once it ran ([`SelectionState`]). `None` for a run that
+    /// asked for no selection, and on a record written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionState>,
+}
+
+// Plan: forge prototype plan section 4.6 and owner decision 24 (docs/prototypes/forge-prototype-plan.md).
+// Intent: an attempt's record says which checks Sharp's trace selected, and why, for whoever may read the attempt.
+// Approach: the trace is kept as the JSON text the `sharp ci-trace` program printed, so this crate knows no Sharp
+//           type. flowd runs the program once, before the attempt's first step, in the step runtime.
+//           `GetExecution` carries the state as one JSON text (`selection_json`).
+// Status: prototype, off unless a run asks and the step runtime names the program. Ran on the forge demo, no test.
+/// What one attempt asked of Sharp's trace, and what came back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionState {
+    /// The trunk commit the change is measured from.
+    pub base_oid: String,
+    /// The caller's words for a forced full run. Empty selects.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub force_full: String,
+    /// The trace, as the JSON text of `sharp.ci-trace.v1`. Empty until it ran. When Sharp gave none, flowd writes
+    /// one that runs everything and names why.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trace_json: String,
+    /// The wall time of the trace's own run in the step runtime, in milliseconds.
+    #[serde(default)]
+    pub millis: u64,
 }
 
 // Plan: flowd-fastenv-sandbox-parity (docs/prototypes/forge-prototype-plan.md §5 ctl and §12; checklist "Next, in

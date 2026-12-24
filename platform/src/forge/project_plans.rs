@@ -209,6 +209,8 @@ impl PlanFlowd {
 
 /// The file in a project's folder that holds the workflow its agent chose for landing.
 const LANDING_FILE: &str = "landing-workflow";
+/// PROTOTYPE ONLY: the file whose presence turns check selection on for a project (owner decision 24).
+const SELECTION_FILE: &str = "prototype-check-selection";
 
 impl PlanPrograms {
     pub fn check(&self) -> Result<(), String> {
@@ -418,6 +420,45 @@ impl ProjectPlans {
         let new = dir.join(format!("{LANDING_FILE}.new"));
         fs::write(&new, format!("{version}\n")).map_err(said)?;
         fs::rename(&new, dir.join(LANDING_FILE)).map_err(said)
+    }
+
+    // Plan: forge prototype plan section 4.6 and owner decision 24 (docs/prototypes/forge-prototype-plan.md).
+    // Intent: one setting of a project turns on runs that select their checks by Sharp's trace.
+    // Approach: a file in the project's own folder, as the landing workflow is. Absent is off.
+    // Status: PROTOTYPE ONLY, off by default. Canon turns symbol selection on only after the owner approves a shadow
+    //         report (`docs/engineering-strategy.md`, "Symbol-level merge runs"). This setting has no such report
+    //         behind it. That is a deduction from owner decision 24, for the owner to overrule. Compile only.
+    /// PROTOTYPE ONLY: whether `project`'s runs select their checks by Sharp's trace.
+    pub fn prototype_selects_checks(&self, project: Uuid) -> bool {
+        self.settings.flowd.is_some()
+            && self.read_record(project).is_some()
+            && self.dir(project).join(SELECTION_FILE).is_file()
+    }
+
+    /// PROTOTYPE ONLY: turn check selection on or off for `project`.
+    pub fn set_prototype_check_selection(&self, project: Uuid, on: bool) -> Result<(), ForgeError> {
+        if self.settings.flowd.is_none() {
+            return Err(needs(
+                "forge_plan_call_unsupported",
+                "this server connects no flowd to the projects it starts, so no run selects anything",
+            ));
+        }
+        if self.read_record(project).is_none() {
+            return Err(needs(
+                "forge_project_plan_not_started",
+                "the project has no plan yet. Read its tickets once",
+            ));
+        }
+        let said = |e: std::io::Error| failed("forge_project_plan_failed", e);
+        let file = self.dir(project).join(SELECTION_FILE);
+        if on {
+            fs::write(&file, "on\n").map_err(said)
+        } else {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(said(e)),
+                _ => Ok(()),
+            }
+        }
     }
 
     /// The projects with a folder here that chose a landing workflow: the ones whose line the worker runs.

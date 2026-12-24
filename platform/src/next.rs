@@ -165,8 +165,9 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "projects.list", when: "back to the work" },
         ],
         "ci.submit" | "requests.get" => &[
-            Hint { op: "requests.get", when: "the run's status, until it is succeeded or failed" },
+            Hint { op: "requests.get", when: "the run's status, until it is succeeded or failed. With check selection on, ci.selection.trace says which checks ran and why" },
             Hint { op: "requests.logs", when: "its logs" },
+            Hint { op: "ci.submit", when: "when the run left a check out and you want every check: file it again with force_full_run true" },
             Hint { op: "queue.candidate", when: "when the commit is a queue candidate: whether this run lands it" },
         ],
         "projects.list" | "projects.get" => &[
@@ -248,8 +249,15 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "workflows.read", when: "one version" },
             Hint { op: "ci.submit", when: "run a version on a commit: workflow_version is its digest" },
         ],
+        "ci.set_selection" => &[
+            Hint { op: "workflows.register", when: "register a flow file whose test step says select: rust-tests: only such a step runs selected tests" },
+            Hint { op: "git.push", when: "optional: put .forgectl/boundaries.yaml on main for files outside the Rust code" },
+            Hint { op: "ci.submit", when: "run the workflow on a commit. force_full_run true runs every check" },
+            Hint { op: "requests.get", when: "read the run's trace under ci.selection" },
+        ],
         "workflows.register" | "workflows.read" => &[
             Hint { op: "ci.submit", when: "run it on a commit: workflow_version is the digest" },
+            Hint { op: "ci.set_selection", when: "PROTOTYPE, optional: let runs select their checks by Sharp's trace. The guide's section ci_selection says how" },
             Hint { op: "workflows.list", when: "every registered version" },
         ],
         "ci.memory_log" => &[
@@ -258,6 +266,7 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "ci.runs", when: "the runs themselves" },
         ],
         "ci.runs" => &[
+            Hint { op: "ci.set_selection", when: "PROTOTYPE: turn check selection on or off. A run's selection says what it ran" },
             Hint { op: "ci.memory_log", when: "what CI memory predicted for each step of these runs, and whether it was right" },
             Hint { op: "requests.get", when: "one run, by its request_id" },
             Hint { op: "requests.logs", when: "its logs" },
@@ -443,6 +452,14 @@ pub const ADVICE: &[Advice] = &[
     a("remote_unreadable", "The plan service could not read the repository just now.", &[h("wait.retry", "send the call again")], None),
     a("forge_no_protected_green", "The run you named did not make this candidate green: it failed, it is of another commit or workflow, or its receipt is not one this project takes. The reply's reason says which.",
       &[h("queue.candidate", "read the candidate's runs: only a run with lands true can land it"), h("ci.submit", "run the landing workflow on the candidate's commit"), h("queue.leave", "or leave the line, push a fix and enter again")], None),
+    a("forge_selection_measured_from_another_trunk", "The run you named selected its checks against another main than the one the candidate sits on, so it does not prove this candidate.",
+      &[h("ci.submit", "run the landing workflow on the candidate's commit again"), h("queue.candidate", "then read the candidate's runs")], None),
+    a("forge_check_selection_is_off", "The run you named left checks out, and the project has turned check selection off since.",
+      &[h("ci.submit", "run the landing workflow on the candidate's commit again: it now runs every check"), h("ci.set_selection", "or turn selection on again")], None),
+    a("forge_selection_trace_missing", "The run you named asked for a selection, and no trace of it is stored. Nothing says which checks it left out.",
+      &[h("ci.submit", "run the landing workflow on the candidate's commit again"), h("ci.set_selection", "or turn selection off, and run it again")], None),
+    a("forge_check_selection_is_the_operators", "This project is named in the server's own file, and no call turns check selection on for it.", &[], Some(HOST)),
+    a("invalid_force_full_run", "force_full_run must be true or false.", &[h("ci.submit", "send it again with true or false, or leave it out")], None),
     a("forge_landing_refused", "The plan service refused the landing. The detail is its own reason.",
       &[h("queue.candidate", "read the candidate and its runs again")], None),
     a("admission_refused", "The plan service did not admit the candidate: flowd showed it no passing run of the landing workflow.",

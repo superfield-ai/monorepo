@@ -405,6 +405,7 @@ fn record_in(state: AttemptState, status: AttemptStatus) -> AttemptRecord {
         lifecycle_history: Vec::new(),
         runtime_name: None,
         step_runs: Vec::new(),
+        selection: None,
     }
 }
 

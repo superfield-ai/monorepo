@@ -112,6 +112,12 @@ pub struct StepYaml {
     /// declares its inputs.
     #[serde(default)]
     pub(crate) inputs: StringOrMany,
+    /// `select:` — what this `run:` step checks, when Sharp's trace of a change may narrow it. `rust-tests` is the only
+    /// word: the step runs the Rust tests of the project and takes the selected ones from its environment. No engine
+    /// reads it. flowd reads it through [`crate::gate::selectable_steps_from_flow_text`], and only for a run that asks
+    /// for a selection (forge prototype plan, owner decision 24).
+    #[serde(default)]
+    pub(crate) select: Option<String>,
     /// `max_visits:` — see [`crate::types::FlowStep::max_visits`].
     #[serde(default)]
     max_visits: Option<u32>,

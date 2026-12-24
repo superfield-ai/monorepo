@@ -258,6 +258,7 @@ fn build(
     doc["coming_back"] = coming_back();
     doc["ci"] = ci_how_to(facts, origin);
     doc["ci_memory"] = ci_memory_how_to(facts);
+    doc["ci_selection"] = ci_selection_how_to(facts);
     doc["services"] = services(facts, origin).into();
     doc["faq"] = faq(facts).into();
     doc["not_available"] = not_available(facts).into();
@@ -535,8 +536,8 @@ const SERVICES: &[Service] = &[
     },
     Service {
         name: "Workflows and CI",
-        purpose: "Register a flow file as a version of a workflow, then run a version on a commit. A run is a service request: read it, its logs and its results by its request_id.",
-        operations: &["workflows.list", "workflows.register", "workflows.read", "ci.submit", "ci.runs", "requests.get", "requests.logs", "requests.results", "requests.cancel"],
+        purpose: "Register a flow file as a version of a workflow, then run a version on a commit. A run is a service request: read it, its logs and its results by its request_id. PROTOTYPE: a project can turn check selection on with ci.set_selection. A run then runs only the checks that Sharp's trace of its change reaches, and requests.get shows the trace under ci.selection. force_full_run true on ci.submit runs every check. The guide's section ci_selection says how to write the flow file and the boundary map and how to read the trace.",
+        operations: &["workflows.list", "workflows.register", "workflows.read", "ci.submit", "ci.set_selection", "ci.runs", "requests.get", "requests.logs", "requests.results", "requests.cancel"],
         example: "curl -sS -H \"Authorization: Bearer $TOKEN\" \"{origin}/v1/ci/runs?project_id=$PROJECT\"",
         page: Some("{origin}/projects/<project_id>/ci"),
     },
@@ -791,6 +792,75 @@ fn ci_memory_how_to(facts: &Facts) -> Value {
         "a_miss": "A step that fails where a reuse was predicted is a miss. The log names what the server can say about its cause, such as files that changed outside the declared inputs. A miss stops predictions for that step. Only whoever runs this server clears it. Fix the declaration, register the new version, and the new version starts clean.",
         "what_is_not_recorded": "The read record holds the files a step opened and the folders it listed, in its checkout. It does not hold a stat, an existence test or a failed lookup, files of the image, the clock or random numbers. A step run on a runner that writes no record is never a source for a prediction.",
         "when_a_check_may_be_skipped": "Never today. The rule of this product: at least 14 days of predictions with no miss, then the owner's written approval, on a protected runner. ci.memory_log shows each of those under approval, with what is missing. Nothing you call changes it.",
+        "calls": calls,
+    })
+}
+
+// ---- Check selection: Sharp's trace on a run ----
+
+/// A flow file with one selectable step. It ran on the development host's demo (`evidence/ci-trace`).
+pub const SELECT_FLOW_FILE: &str = "name: check\nsteps:\n  - id: test\n    select: rust-tests\n    run: \"if [ \\\"$SUPERFIELD_SELECTION\\\" = selected ]; then printf '%s\\\\n' \\\"$SUPERFIELD_CARGO_TEST_ARGS\\\" | while read -r args; do cargo test --offline $args < /dev/null || exit 1; done; else cargo test --offline --workspace; fi\"\n  - id: data\n    run: \"test -s data/rates.json\"\n";
+
+/// A boundary map. It ran on the development host's demo (`evidence/ci-trace`).
+pub const BOUNDARY_MAP_FILE: &str = "version: 1\nboundaries:\n  - name: rates-table\n    when:\n      - data/*.json\n    walk_from:\n      - pricing/src/lib.rs::load_rate\n  - name: rates-generator\n    when:\n      - tools/**/*.py\n      - tools/*.py\n    walk_from:\n      - pricing/src/lib.rs::generator_version\n";
+
+// Plan: forge prototype plan section 4.6 and owner decision 24; checklist "Next, in order" item 2.
+// Intent: an agent learns how a run selects its checks, how to write the boundary map, how to read the trace, and
+//         how to force a full run.
+// Approach: fixed text. The rules are Sharp's (`crates/sharp/src/ci_trace.rs`), flowd's
+//           (`ctl/crates/flowd/src/sharp_selection.rs`) and this server's (`ci_runs::trace_of`), in the agent's terms.
+// Status: implemented, compile only, untested. The two example files ran on the development host's demo.
+fn ci_selection_how_to(facts: &Facts) -> Value {
+    let known = Known::default();
+    let call = |op: &'static str, when: &'static str| next::step(&h(op, when), &known, facts.forge);
+    let calls: Vec<Value> = [
+        call("git.push", "1. Put the boundary map on main, at .forgectl/boundaries.yaml, if a file outside the Rust code changes what the Rust code does. It is optional."),
+        call("workflows.register", "2. Register a flow file whose test step says select: rust-tests and reads the two variables."),
+        call("ci.set_selection", "3. Turn selection on for the project: prototype_select_checks true. Off is the default."),
+        call("ci.submit", "4. Run the workflow on a commit. Add force_full_run true to run every check."),
+        call("requests.get", "5. Read the run. ci.selection.trace says what changed, what it reached, which checks ran and why."),
+        call("ci.runs", "The project's runs, each with the trace in short under selection."),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    json!({
+        "what_it_is": "PROTOTYPE ONLY, off by default. With it on, a run does not run every check. Before the first step, Sharp compares the run's commit with main as it is when you file the run, by meaning and not by text. It follows the Rust code's call graph from each changed item to the tests that reach it. Those tests run. A check that nothing reaches does not run, and the run says not_reached for it with the reason. Nothing is remembered from an earlier run and no earlier result is reused: every answer comes from this commit and main alone. Whenever Sharp cannot be sure, every check runs and the trace names the cause.",
+        "turn_it_on": "ci.set_selection with prototype_select_checks true, once per project. It applies to runs of a registered workflow filed after that, the queue's own runs included. false turns it off again.",
+        "the_flow_file": {
+            "rule": "A step with select: rust-tests is the step that runs the project's Rust tests. The runner sets two variables for it. SUPERFIELD_SELECTION is all or selected. When it is selected, SUPERFIELD_CARGO_TEST_ARGS holds one line for each cargo test call, each line the arguments of that call. A step with an empty selection is not started: the run records exit 0 for it, its runtime as not_reached, and one line of output that says so. A step without select: always runs. rust-tests is the only word. A step cannot hold both select: and inputs:.",
+            "example": SELECT_FLOW_FILE,
+        },
+        "the_boundary_map": {
+            "path": ".forgectl/boundaries.yaml",
+            "rule": "Optional. It says which files outside the Rust code change what the Rust code does. version is 1. boundaries is a list of at most 64 entries. Each has a name, when and walk_from. when is a list of at most 16 path patterns: * and ? match inside one path part, ** matches across parts. walk_from is a list of at most 16 entry points, each <file>.rs::<item path>, such as pricing/src/lib.rs::load_rate or src/lib.rs::Table::load. When a changed file matches a pattern, Sharp walks the call graph from the entry points and selects every test that reaches them.",
+            "read_from_main": "The map is read from main, never from the commit under test. A commit that changes the map runs everything. So a branch cannot drop an entry to skip the checks of a file it changes.",
+            "an_entry_only_adds": "An entry adds checks. It never removes one.",
+            "example": BOUNDARY_MAP_FILE,
+        },
+        "everything_runs_when": [
+            "force_full_run is true on the request (forced_full_run)",
+            "the commit is main itself (head_is_on_base)",
+            "the commit changes the boundary map (boundary_map_changed), or main's map cannot be read (boundary_map_unreadable)",
+            "a changed file is not Rust, not a document, and no map entry matches it (unmapped_file_changed)",
+            "a Rust file is added, removed or renamed (rust_file_added_removed_renamed)",
+            "Cargo.toml, Cargo.lock, build.rs, a toolchain file or anything under .cargo/ changes (build_input_changed)",
+            "a file that Rust code embeds with include_str! or include_bytes! changes and the place cannot be found (embedded_document_changed)",
+            "a map entry's entry point is not an item of the commit (boundary_entry_unresolved)",
+            "the repository has no Cargo workspace at its root, cargo metadata fails, the analyzer fails, or the walk passes its time or size limit",
+            "the runner has no Sharp, or Sharp printed no trace (selection_not_configured, sharp_did_not_run, sharp_gave_no_trace)",
+        ],
+        "read_the_trace": "requests.get of a run answers ci.selection. asked is what this server pinned when you filed the run: base_oid is main at that moment. trace.mode is selected or everything. trace.everything_because lists each cause with a detail. trace.changed lists every changed file with placed_by: rust-items (the items that changed), equal-by-meaning (only whitespace or comments differ, so nothing changed), boundary (a map entry matched), document or not-placed. trace.boundaries_fired names the entries that matched and their entry points. trace.reach says, for each starting item, the tests that reach it. trace.tests.selected is the tests that ran, and trace.tests.cargo_test_args is the calls. trace.checks lists every step with run: selected, everything, always (a step with no select:) or not_reached, and the reason. trace.trace_millis is what the trace itself cost. trace_digest names the stored trace. A run that has not ended has trace null.",
+        "force_a_full_run": "Send ci.submit with force_full_run true. Every check runs and the trace says forced_full_run. For a ticket in the queue: file that run yourself on the candidate's commit with the landing workflow's version, then send queue.land with its request_id.",
+        "landing": "A landing on a selective run says so. queue.land answers selection with selective true, the trunk commit it was measured from and the trace's digest, and queue.landings and the QUEUE page show it. A selective run lands a candidate only when its trace was measured from the very main the candidate sits on, and only while selection is still on. Otherwise queue.land answers forge_selection_measured_from_another_trunk or forge_check_selection_is_off, and a new run settles it.",
+        "limits": [
+            "Green on a selective run means: the selected checks passed on this commit, and main was taken as good. Main's own checks are not run again.",
+            "The map is your statement. A file that changes behaviour and has no entry and is not Rust runs everything, which is safe. A wrong entry point selects too little, and nothing checks that for you.",
+            "A change of comments or whitespace only is no change, though it can move a line number that a panic message prints.",
+            "A changed public item selects every doc test, not only the ones that reach it.",
+            "The trace is the runner's account. It is not in the receipt, which still says only that the attempt passed. The trace runs in the same sandbox as the commit's own build scripts.",
+            "It costs time on every run: Sharp starts rust-analyzer, which loads the workspace before any test starts. trace.trace_millis says how long. On a small project a full run can be faster than the trace.",
+        ],
         "calls": calls,
     })
 }

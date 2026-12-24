@@ -300,6 +300,10 @@ pub struct Submission {
     /// host with the forge on takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_version: Option<String>,
+    /// A CI request's ask that every check runs, whatever Sharp's trace would select (`ci_runs::trace_of`, forge
+    /// prototype plan, owner decision 24). It changes a run only in a project that turned check selection on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_full_run: bool,
     #[serde(default)]
     pub origin: String,
     #[serde(default)]
@@ -327,6 +331,9 @@ impl Submission {
         }
         if !self.kind.param_holds(&self.param) {
             return Err(format!("invalid_{}", self.kind.param()));
+        }
+        if self.force_full_run && self.kind != Kind::Ci {
+            return Err("unknown_field".into());
         }
         if let Some(version) = &self.workflow_version {
             // One of the two names the workflow, never both.
@@ -362,6 +369,10 @@ impl Submission {
             hasher.update(format!("\nversion:{version}"));
         } else if let Some(w) = &self.workflow_digest {
             hasher.update(format!("\n{w}"));
+        }
+        // A forced full run is another request than the selective one. A request without it hashes as before.
+        if self.force_full_run {
+            hasher.update("\nforce_full_run");
         }
         hex::encode(hasher.finalize())
     }
@@ -579,6 +590,7 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
             || name == kind.param()
             || (kind == Kind::Ci && name == crate::ci_runs::WORKFLOW_FIELD)
             || (kind == Kind::Ci && api.forge && name == crate::ci_runs::WORKFLOW_VERSION_FIELD)
+            || (kind == Kind::Ci && api.forge && name == "force_full_run")
             || (trust_body_tenant && matches!(name, "tenant" | "tenant_id"))
     };
     if fields.keys().any(|k| !known(k)) {
@@ -604,6 +616,11 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
     if kind == Kind::Ci && workflow_digest.is_none() && workflow_version.is_none() {
         return refuse(StatusCode::BAD_REQUEST, "missing_field");
     }
+    let force_full_run = match fields.get("force_full_run") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_force_full_run"),
+    };
     let submission = Submission {
         agent,
         kind,
@@ -613,6 +630,7 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         param,
         workflow_digest,
         workflow_version,
+        force_full_run,
         origin,
         caller_scopes,
         tenant_override,
@@ -1476,6 +1494,25 @@ pub(crate) fn admit(
             })
         {
             params.insert(crate::ci_runs::REUSE_FIELD.into(), true.into());
+        }
+        // PROTOTYPE ONLY (forge prototype plan, owner decision 24): a project that turned check selection on has
+        // every run of a registered workflow measured from its trunk by Sharp's trace. The trunk commit is read
+        // here, from the Superfield remote, and never from the caller. The queue's own run is measured the same
+        // way. A repository whose trunk cannot be read asks for nothing, and every check runs.
+        if sub.kind == Kind::Ci && sub.workflow_version.is_some() {
+            let selects = forge.as_ref().is_some_and(|forge| {
+                project_id.as_deref().is_some_and(|id| forge.prototype_selects_checks(id))
+            });
+            let trunk = selects
+                .then(|| superfield_platform::forge::code::trunk_of(&repo).ok())
+                .flatten();
+            if let Some(trunk) = trunk {
+                let mut asked = json!({ "base_oid": trunk.oid });
+                if sub.force_full_run {
+                    asked["force_full"] = "the request said force_full_run".into();
+                }
+                params.insert(crate::ci_runs::SELECTION_FIELD.into(), asked);
+            }
         }
         let params = Value::Object(params).to_string();
 
@@ -3101,6 +3138,7 @@ mod tests {
             param: param.into(),
             workflow_digest: (kind == Kind::Ci).then(|| format!("sha256:{}", "a".repeat(64))),
             workflow_version: None,
+            force_full_run: false,
             tenant_override: None,
             origin: "http://localhost".into(),
             caller_scopes: vec!["agent:self".into()],

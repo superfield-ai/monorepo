@@ -125,6 +125,7 @@ fn step(
             param: OPERATION.to_string(),
             workflow_digest: None,
             workflow_version: Some(workflow.as_str().to_string()),
+            force_full_run: false,
             origin: String::new(),
             caller_scopes: Vec::new(),
             tenant_override: None,

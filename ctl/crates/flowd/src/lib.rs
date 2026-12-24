@@ -74,6 +74,7 @@ pub mod selfcheck;
 pub mod server;
 pub mod spawn;
 pub mod startup_timing;
+pub mod sharp_selection;
 pub mod step_fastenv;
 pub mod step_custody;
 #[cfg(test)]

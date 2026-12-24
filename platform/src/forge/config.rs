@@ -774,6 +774,30 @@ impl ForgeConfig {
         }
     }
 
+    /// PROTOTYPE ONLY (owner decision 24): whether the runs of the project `project`, a UUID in text, select their
+    /// checks by Sharp's trace. Only a project with a plan service of its own can turn it on.
+    pub fn prototype_selects_checks(&self, project: &str) -> bool {
+        match (Uuid::parse_str(project), &self.project_plans) {
+            (Ok(id), Some(plans)) if !self.projects.contains_key(&id) => plans.prototype_selects_checks(id),
+            _ => false,
+        }
+    }
+
+    /// PROTOTYPE ONLY (owner decision 24): turn check selection on or off for a project.
+    pub fn set_prototype_check_selection(&self, project: &ProjectRef, on: bool) -> Result<(), ForgeError> {
+        match &self.project_plans {
+            Some(plans) if !self.names(project) => {
+                plans.set_prototype_check_selection(project.project, on)
+            }
+            _ => Err(ForgeError::Refused {
+                status: 409,
+                code: "forge_check_selection_is_the_operators".to_string(),
+                detail: "this project is named in the server's own file, and no call turns check selection on for it".to_string(),
+                retryable: false,
+            }),
+        }
+    }
+
     /// Whether a failed run takes its ticket out of this project's line.
     pub fn parks_failed_runs(&self, project: &ProjectRef) -> bool {
         self.projects

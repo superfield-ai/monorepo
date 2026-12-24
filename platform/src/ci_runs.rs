@@ -123,6 +123,16 @@ pub const DDL: &[&str] = &["create table if not exists ci_receipts (
         tenant_id uuid not null references tenants (tenant_id),
         facts jsonb not null,
         recorded_at timestamptz not null default now()
+    )",
+    // Sharp's trace of a CI request that asked for a selection (`trace_of`). One row per request. `summary` is the
+    // part a list shows. `digest` is the SHA-256 of the stored trace's text, the name a landing record points to.
+    "create table if not exists ci_run_traces (
+        request_id uuid primary key references service_requests (request_id),
+        tenant_id uuid not null references tenants (tenant_id),
+        trace jsonb not null,
+        summary jsonb not null,
+        digest text not null,
+        recorded_at timestamptz not null default now()
     )"];
 
 // Plan: forge prototype plan §12 and owner decision 4 (docs/prototypes/forge-prototype-plan.md); checklist "Next, in
@@ -134,8 +144,8 @@ pub const DDL: &[&str] = &["create table if not exists ci_receipts (
 //           the result transaction. `doc` shows it, and shows the admission pin apart as `sandbox_asked`.
 //           Nothing here is billed: `billing.md` has one CI meter, the run.
 // Status: prototype. Ran on the forge demo, no test.
-/// The step runtimes a report may name.
-const RUNTIMES: [&str; 2] = ["docker", "fastenv_exec"];
+/// The step runtimes a report may name. `not_reached` is a step that Sharp's trace left out: nothing ran it.
+const RUNTIMES: [&str; 3] = ["docker", "fastenv_exec", "not_reached"];
 /// The most steps one run's facts hold.
 const MAX_FACT_STEPS: usize = 64;
 
@@ -220,6 +230,159 @@ pub fn record_facts(c: &mut Connection, tenant: &str, request_id: &str, facts: &
         "insert into ci_run_facts (request_id, tenant_id, facts) values ($1::uuid, $2::uuid, $3::jsonb)
          on conflict do nothing",
         &[Some(request_id), Some(tenant), Some(&facts.to_string())],
+    )
+    .map_err(dave::pg)?;
+    Ok(())
+}
+
+// Plan: forge prototype plan section 4.6 and owner decision 24 (docs/prototypes/forge-prototype-plan.md); checklist
+//       "Next, in order" item 2 (docs/prototypes/forge-build-checklist.md).
+// Intent: a CI run's record says which checks ran, which were not reached, and why, by Sharp's trace of the change.
+//         Nothing of an earlier run is in it.
+// Approach: admission pins `params.selection` with the project's trunk, when the project turned selection on
+//           (`requests.rs`). The executor's terminal report then carries `selection`: what was asked, and Sharp's
+//           trace as flowd kept it. `trace_of` keeps a trace only when it names the pinned trunk commit and the
+//           request's own commit. It keeps the members it knows, scrubs every text, and bounds every list. A run
+//           that asked and reported no such trace gets a record that says so. The dispatcher stores it in the
+//           result transaction. `doc` shows the whole trace, and a list shows `summary`.
+// Status: prototype, off unless the project turns it on. Ran on the forge demo, no test. The receipt does not hold
+//         the trace. The trace is an account by flowd and Sharp: Platform checks its two commits and nothing else.
+/// The field of `params` that asks for a selection: `{ "base_oid", "force_full" }`.
+pub const SELECTION_FIELD: &str = "selection";
+/// The most bytes of one stored trace.
+const MAX_TRACE_BYTES: usize = 512 * 1024;
+/// The most items of one list of a trace.
+const MAX_TRACE_ITEMS: usize = 2000;
+/// The members of a trace Platform keeps.
+const TRACE_MEMBERS: [&str; 16] = [
+    "schema", "written_by", "mode", "everything_because", "map", "changed", "changed_left_out",
+    "boundaries_fired", "reach", "tests", "checks", "graph_walked", "items_visited", "elapsed_ms",
+    "base_oid", "head_oid",
+];
+
+/// `v` with every text scrubbed and cut, and every list cut. `cut` is set when anything was cut.
+fn bounded(v: &Value, depth: usize, cut: &mut bool) -> Value {
+    match v {
+        Value::String(s) => {
+            let clean = crate::requests::scrub_secrets_and_paths(s);
+            if clean.chars().count() > 600 {
+                *cut = true;
+                clean.chars().take(600).collect::<String>().into()
+            } else {
+                clean.into()
+            }
+        }
+        Value::Array(items) if depth > 0 => {
+            if items.len() > MAX_TRACE_ITEMS {
+                *cut = true;
+            }
+            items.iter().take(MAX_TRACE_ITEMS).map(|i| bounded(i, depth - 1, cut)).collect::<Vec<_>>().into()
+        }
+        Value::Object(members) if depth > 0 => Value::Object(
+            members
+                .iter()
+                .filter(|(k, _)| k.len() <= 64)
+                .map(|(k, v)| (k.clone(), bounded(v, depth - 1, cut)))
+                .collect(),
+        ),
+        Value::Array(_) | Value::Object(_) => {
+            *cut = true;
+            Value::Null
+        }
+        other => other.clone(),
+    }
+}
+
+/// What a list shows of a trace: the mode, the causes, each check, and the counts.
+fn trace_summary(trace: &Value, digest: &str) -> Value {
+    let count = |v: &Value| v.as_array().map(Vec::len);
+    json!({
+        "mode": trace["mode"],
+        "everything_because": trace["everything_because"].as_array().map(|causes| {
+            causes.iter().map(|c| c["cause"].clone()).collect::<Vec<_>>()
+        }),
+        "checks": trace["checks"].as_array().map(|checks| {
+            checks.iter().take(MAX_FACT_STEPS).map(|c| json!({ "id": c["id"], "run": c["run"] })).collect::<Vec<_>>()
+        }),
+        "tests_selected": count(&trace["tests"]["selected"]),
+        "tests_in_tree_by_text_scan": trace["tests"]["in_tree_by_text_scan"],
+        "boundaries_fired": trace["boundaries_fired"].as_array().map(|fired| {
+            fired.iter().map(|b| b["name"].clone()).collect::<Vec<_>>()
+        }),
+        "trace_millis": trace["trace_millis"],
+        "trace_digest": digest,
+    })
+}
+
+/// The trace to keep for a CI request whose `params` asked for a selection, with its summary and digest. `None`
+/// when the request asked for none. `selection` is the executor's report of it, if it reported one.
+pub fn trace_of(params: &Value, commit_sha: &str, selection: Option<&Value>) -> Option<(Value, Value, String)> {
+    let asked = params.get(SELECTION_FIELD).filter(|a| a.is_object())?;
+    let base = asked["base_oid"].as_str().unwrap_or_default();
+    let not_reported = |why: &str| {
+        json!({
+            "schema": "platform.ci-trace-missing.v1",
+            "written_by": "platform",
+            "mode": "not_reported",
+            "base_oid": base,
+            "head_oid": commit_sha,
+            "not_reported_because": why,
+        })
+    };
+    let reported = selection.map(|s| &s["trace"]).filter(|t| t.is_object());
+    let mut trace = match reported {
+        None => not_reported("the runner reported no trace for this run, so nothing says which checks it left out"),
+        Some(t) if t["base_oid"] != base || t["head_oid"] != commit_sha => not_reported(
+            "the runner's trace names another trunk commit or another commit than this run's, so it is not kept",
+        ),
+        Some(t) if !matches!(t["mode"].as_str(), Some("selected" | "everything")) => {
+            not_reported("the runner's trace has a mode this server does not know, so it is not kept")
+        }
+        Some(t) => {
+            let mut cut = false;
+            let mut kept = serde_json::Map::new();
+            for name in TRACE_MEMBERS {
+                if let Some(member) = t.get(name) {
+                    kept.insert(name.to_string(), bounded(member, 8, &mut cut));
+                }
+            }
+            let mut kept = Value::Object(kept);
+            kept["cut"] = cut.into();
+            kept["trace_millis"] = selection.and_then(|s| s["millis"].as_u64()).into();
+            kept
+        }
+    };
+    trace["force_full_run"] = asked["force_full"].as_str().is_some_and(|w| !w.is_empty()).into();
+    if trace.to_string().len() > MAX_TRACE_BYTES {
+        // Too long to keep whole. What ran is kept, and what it reached is not.
+        for name in ["changed", "reach", "tests", "changed_left_out"] {
+            trace[name] = Value::Null;
+        }
+        trace["cut"] = true.into();
+        trace["too_long"] = true.into();
+    }
+    let digest = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(trace.to_string().as_bytes())));
+    let summary = trace_summary(&trace, &digest);
+    Some((trace, summary, digest))
+}
+
+/// Keep the trace of `request_id`. Runs inside the dispatcher's result transaction. The first record stands.
+pub fn record_trace(
+    c: &mut Connection,
+    tenant: &str,
+    request_id: &str,
+    trace: &(Value, Value, String),
+) -> Result<(), Answer> {
+    c.query(
+        "insert into ci_run_traces (request_id, tenant_id, trace, summary, digest)
+         values ($1::uuid, $2::uuid, $3::jsonb, $4::jsonb, $5) on conflict do nothing",
+        &[
+            Some(request_id),
+            Some(tenant),
+            Some(&trace.0.to_string()),
+            Some(&trace.1.to_string()),
+            Some(trace.2.as_str()),
+        ],
     )
     .map_err(dave::pg)?;
     Ok(())
@@ -400,6 +563,24 @@ pub fn doc(
     // Only a run filed for a registered workflow has one.
     if let Some(version) = params.get(WORKFLOW_VERSION_FIELD) {
         doc[WORKFLOW_VERSION_FIELD] = version.clone();
+    }
+    // Only a run of a project that turned check selection on has one (`trace_of`). `asked` is what admission
+    // pinned. `trace` is Sharp's account of what changed, what it reached and which checks ran. It is null until
+    // the run ends.
+    if let Some(asked) = params.get(SELECTION_FIELD) {
+        let r = c
+            .query(
+                "select trace::text, digest from ci_run_traces where request_id = $1::uuid",
+                &[Some(request_id)],
+            )
+            .map_err(dave::pg)?;
+        let row = r.rows.first();
+        doc["selection"] = json!({
+            "asked": asked,
+            "trace": row.and_then(|row| row[0].as_deref()).and_then(|t| serde_json::from_str::<Value>(t).ok()),
+            "trace_digest": row.and_then(|row| row[1].clone()),
+            "nothing_reused": "no result of an earlier run is in this run. A check listed as not_reached did not run, because the trace found nothing of this change that it reaches",
+        });
     }
     Ok(doc)
 }

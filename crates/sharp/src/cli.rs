@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::error::SharpError;
 use crate::gitlib::Repo;
 use crate::{
-    admit, blameverb, changeset, composeverb, diffverb, dilemma, land, logverb, mono, ops,
+    admit, blameverb, changeset, ci_trace, composeverb, diffverb, dilemma, land, logverb, mono, ops,
     projection_git, readverbs, show, symbol_graph, task, transport, watch,
 };
 
@@ -138,6 +138,11 @@ const VERBS: &[Verb] = &[
         name: "symbol-selection",
         command: symbol_graph::command,
         run: symbol_graph::run,
+    },
+    Verb {
+        name: "ci-trace",
+        command: ci_trace::command,
+        run: ci_trace::run,
     },
 ];
 

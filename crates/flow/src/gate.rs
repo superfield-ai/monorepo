@@ -109,6 +109,45 @@ pub fn declared_inputs_from_flow_text(
     Ok(out)
 }
 
+// Plan: forge prototype plan section 4.6 and owner decision 24 (docs/prototypes/forge-prototype-plan.md).
+// Intent: a step says that it runs the project's Rust tests, so a run that asks for Sharp's trace can hand it the
+//         selected tests, or leave it out when no test reaches the change.
+// Approach: one optional word on a `run:` step. A step without it is a command with no graph, and it always runs.
+//           It is not a declaration of what the step reads: `inputs:` is that, and nothing here reads `inputs:`.
+// Status: implemented, compile only. Ran on the forge demo, no test.
+/// The one word `select:` takes.
+pub const SELECT_RUST_TESTS: &str = "rust-tests";
+
+/// The `select:` word of each step of a flow file, by step id. A step that has none is not in the answer. Refused,
+/// naming `path` and the step: any word but [`SELECT_RUST_TESTS`].
+pub fn selectable_steps_from_flow_text(
+    text: &str,
+    path: &str,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let flow: crate::parse::FlowYaml =
+        serde_saphyr::from_str(text).map_err(|e| format!("{path}: YAML parse error: {e}"))?;
+    let mut out = std::collections::BTreeMap::new();
+    for step in flow.steps {
+        let Some(word) = step.select else { continue };
+        // The shadow log of `inputs:` writes a step's result down as a run on those inputs. A step that a selection
+        // leaves out did not run, so the two are kept apart.
+        if !step.inputs.into_values().is_empty() {
+            return Err(format!(
+                "{path}: step '{}': select: and inputs: are on one step. Keep one of them",
+                step.id
+            ));
+        }
+        if word != SELECT_RUST_TESTS {
+            return Err(format!(
+                "{path}: step '{}': select: `{word}` is not a known word. The only one is `{SELECT_RUST_TESTS}`",
+                step.id
+            ));
+        }
+        out.insert(step.id, word);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

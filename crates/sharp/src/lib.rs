@@ -62,6 +62,7 @@ pub mod forge;
 pub mod admit;
 pub mod blameverb;
 pub mod changeset;
+pub mod ci_trace;
 pub mod composeverb;
 pub mod cli;
 pub mod diffverb;

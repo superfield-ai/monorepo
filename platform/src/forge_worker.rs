@@ -380,6 +380,12 @@ struct AnswerBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CheckSelectionBody {
+    prototype_select_checks: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LandingWorkflowBody {
     workflow_version: String,
 }
@@ -526,6 +532,10 @@ fn run_json(run: &RunRow) -> Value {
         // use. Null when nothing was reported. It is an account. It is not billed.
         "sandbox": run.ran.as_ref().map(|f| f["runtime"].clone()),
         "steps": run.ran.as_ref().map(|f| f["steps"].clone()),
+        // Sharp's trace of the run, in short (owner decision 24): mode is selected or everything, each check says
+        // whether it ran, and trace_digest names the whole trace, which requests.get answers. Null for a run that
+        // asked for no selection, or has not ended.
+        "selection": run.selection,
     });
     match &run.view {
         RunView::Failed { summary } => doc["summary"] = summary.as_str().into(),
@@ -1083,6 +1093,8 @@ impl Forge {
                         json!({
                             "ticket": l.ticket, "trunk": short(&l.trunk_oid), "run": l.run,
                             "receipt_install_profile": l.install_profile, "unprotected": l.unprotected,
+                            // Empty when the landing's run asked for no selection (owner decision 24).
+                            "checks": l.selection,
                         })
                     })
                     .collect();
@@ -1370,8 +1382,9 @@ impl Forge {
             .query(
                 "select r.request_id::text, r.repository, r.commit_sha, r.params->>'workflow_digest', r.status,
                         c.receipt_digest, s.summary, r.params->>'workflow_version', c.reused_execution_id,
-                        r.agent_id::text, r.params->>'operation', f.facts::text
+                        r.agent_id::text, r.params->>'operation', f.facts::text, t.summary::text
                  from service_requests r
+                 left join ci_run_traces t on t.request_id = r.request_id and t.tenant_id = r.tenant_id
                  left join ci_receipts c on c.request_id = r.request_id and c.tenant_id = r.tenant_id
                      and c.source_oid = r.commit_sha and c.manifest_digest = r.params->>'workflow_digest'
                  left join service_request_results s on s.request_id = r.request_id and s.tenant_id = r.tenant_id
@@ -1451,6 +1464,7 @@ impl Forge {
                 requested_by: row[9].clone(),
                 operation: row[10].clone(),
                 ran: row[11].as_deref().and_then(|text| serde_json::from_str(text).ok()),
+                selection: row[12].as_deref().and_then(|text| serde_json::from_str(text).ok()),
             });
         }
         let next = out
@@ -1616,6 +1630,33 @@ impl Forge {
             .ok_or_else(|| dave::fail(409, "forge_candidate_replaced"))?;
         let oid = candidate.candidate_oid.clone();
         let green = self.protected_green(project, &repo, &b.request_id, &oid)?;
+        // A run that left checks out is green only against the trunk its trace was measured from, and only while
+        // the project still selects (owner decision 24). Any doubt about the trace refuses.
+        if let Some(selection) = self.selection_of(project, &b.request_id)? {
+            let refuse = |code: &'static str, detail: &'static str| Err(refusal(ForgeError::failed(code, detail)));
+            match selection.mode.as_str() {
+                "everything" => {}
+                "selected" if selection.base_oid != candidate.trunk_oid => {
+                    return refuse(
+                        "forge_selection_measured_from_another_trunk",
+                        "this run selected its checks against another trunk commit than the candidate's. Run the landing workflow on the candidate again",
+                    );
+                }
+                "selected" if !self.config.prototype_selects_checks(&project.project.to_string()) => {
+                    return refuse(
+                        "forge_check_selection_is_off",
+                        "this run left checks out, and the project has turned check selection off since. Run the landing workflow on the candidate again",
+                    );
+                }
+                "selected" => {}
+                _ => {
+                    return refuse(
+                        "forge_selection_trace_missing",
+                        "this run asked for a selection and no trace of it is stored, so nothing says which checks it left out. Run the landing workflow on the candidate again with force_full_run",
+                    );
+                }
+            }
+        }
         self.engine.prepare(&repo).map_err(refusal)?;
         let trunk = self.code.trunk(&repo).map_err(refusal)?;
         self.engine
@@ -1631,9 +1672,39 @@ impl Forge {
         let admitted = plan
             .admit(by, project, ticket, &oid, &green)
             .map_err(refusal)?;
-        let done = self.move_remote(&repo, &candidate.trunk_oid, &oid, admitted, &green)?;
-        self.record_landed(by, project, ticket, &oid, &green)?;
+        let mut done = self.move_remote(&repo, &candidate.trunk_oid, &oid, admitted, &green)?;
+        done.1["selection"] = self.record_landed(by, project, ticket, &oid, &green)?;
         Ok(done)
+    }
+
+    // Plan: forge prototype plan section 4.6 and owner decision 24 (docs/prototypes/forge-prototype-plan.md)
+    // Intent: a landing says whether the run behind it left checks out, and names the trace that says why.
+    // Approach: the stored request holds what admission asked (`params.selection`), and `ci_run_traces` holds the
+    //           trace's mode and digest. Both are read for this project and tenant only.
+    // Status: prototype, compile only. Ran on the forge demo, no test.
+    /// What the run `request_id` of this project asked of Sharp's trace, and what the stored trace says. `None` for a
+    /// run that asked for no selection.
+    fn selection_of(&self, project: &ProjectRef, request_id: &str) -> Result<Option<RunSelection>, Answer> {
+        let r = self
+            .connection()?
+            .query(
+                "select r.params->'selection'->>'base_oid', t.summary->>'mode', t.digest
+                 from service_requests r
+                 left join ci_run_traces t on t.request_id = r.request_id and t.tenant_id = r.tenant_id
+                 where r.request_id = $1::uuid and r.tenant_id = $2::uuid and r.project_id = $3::uuid
+                   and r.kind = 'ci' and r.params ? 'selection'",
+                &[
+                    Some(request_id),
+                    Some(&project.tenant.to_string()),
+                    Some(&project.project.to_string()),
+                ],
+            )
+            .map_err(dave::pg)?;
+        Ok(r.rows.first().map(|row| RunSelection {
+            base_oid: row[0].clone().unwrap_or_default(),
+            mode: row[1].clone().unwrap_or_else(|| "missing".to_string()),
+            trace_digest: row[2].clone().unwrap_or_default(),
+        }))
     }
 
     // Plan: platform-forge-serial-queue (forge plan §4.9 step 8; PRD P5)
@@ -1682,8 +1753,8 @@ impl Forge {
         let admitted = plan
             .confirm_landing(by, project, ticket, &oid, &green)
             .map_err(refusal)?;
-        let done = self.move_remote(&repo, &begun.base_oid, &oid, admitted, &green)?;
-        self.record_landed(by, project, ticket, &oid, &green)?;
+        let mut done = self.move_remote(&repo, &begun.base_oid, &oid, admitted, &green)?;
+        done.1["selection"] = self.record_landed(by, project, ticket, &oid, &green)?;
         Ok(done)
     }
 
@@ -1768,7 +1839,7 @@ impl Forge {
     // Approach: one audit row after both trunks moved. `queue.landings` and the QUEUE page read these rows.
     // Status: implemented, compile only, untested. A landing whose row cannot be written has still landed, and the
     //         command answers the storage error.
-    /// Record that `ticket`'s candidate `oid` is on both trunks.
+    /// Record that `ticket`'s candidate `oid` is on both trunks. Answers what the record says of the run's selection.
     fn record_landed(
         &self,
         by: &Command,
@@ -1776,7 +1847,20 @@ impl Forge {
         ticket: &str,
         oid: &str,
         green: &ProtectedGreen,
-    ) -> Result<(), Answer> {
+    ) -> Result<Value, Answer> {
+        let run_id = green.run().request_id.to_string();
+        // Null for a run that asked for no selection. Otherwise `selective` is true when the run left the choice
+        // of checks to Sharp's trace, and `trace_digest` names the stored trace, which `requests.get` answers.
+        let selection = match self.selection_of(project, &run_id)? {
+            None => Value::Null,
+            Some(s) => json!({
+                "selective": s.mode == "selected",
+                "mode": s.mode,
+                "measured_from": s.base_oid,
+                "trace_digest": s.trace_digest,
+                "trace_at": format!("/v1/requests/{run_id}"),
+            }),
+        };
         let row = AuditRow {
             action: "forge.queue.landed".to_string(),
             actor_id: format!("agent:{}", by.agent_id()),
@@ -1791,11 +1875,13 @@ impl Forge {
                 "receipt_digest": green.receipt_digest(),
                 "receipt_install_profile": green.install_profile(),
                 "unprotected": green.unprotected(),
+                "selection": selection,
             })),
         };
         self.connection()?
             .transaction::<_, PgError>(|tx| row.write(tx))
-            .map_err(dave::pg)
+            .map_err(dave::pg)?;
+        Ok(selection)
     }
 
     /// The landings Platform finished in `project`, newest first, at most `MAX_ROWS`.
@@ -1824,6 +1910,11 @@ impl Forge {
                 install_profile: text(&d, "receipt_install_profile").to_string(),
                 // A row that does not say is shown as unprotected: the page never claims more than the record.
                 unprotected: d["unprotected"].as_bool().unwrap_or(true),
+                selection: match (d["selection"]["mode"].as_str(), d["selection"]["trace_digest"].as_str()) {
+                    (Some("selected"), Some(digest)) => format!("SELECTED by trace {}", clip(digest, 19)),
+                    (Some(mode), _) => mode.to_string(),
+                    (None, _) => String::new(),
+                },
             })
             .collect())
     }
@@ -2022,6 +2113,23 @@ impl Forge {
                 (
                     200,
                     json!({ "landing_workflow": workflow_json(&held), "trunk": "only a landing moves main from now on" }),
+                )
+            }
+            // PROTOTYPE ONLY (owner decision 24): the project's agent turns check selection on or off. Off is the
+            // default. Canon asks for an approved shadow report first, and this setting has none behind it.
+            "ci.set_selection" => {
+                let b: CheckSelectionBody = body(input)?;
+                self.record(op, &by, project, input)?;
+                self.config
+                    .set_prototype_check_selection(project, b.prototype_select_checks)
+                    .map_err(refusal)?;
+                (
+                    200,
+                    json!({
+                        "prototype_select_checks": b.prototype_select_checks,
+                        "prototype_only": "this setting has no approved shadow report behind it. Each run's trace says what it left out and why",
+                        "applies_to": "runs of a registered workflow filed from now on, the queue's own included. A step runs selected tests only when its flow file says select: rust-tests",
+                    }),
                 )
             }
             _ => return Err(dave::fail(404, "unknown_operation")),
@@ -2511,6 +2619,15 @@ struct PublishBody {
 }
 
 /// The stored half of a green run (`StoredGreen`).
+/// What one run asked of Sharp's trace, and what its stored trace says (`Forge::selection_of`).
+struct RunSelection {
+    /// The trunk commit admission pinned.
+    base_oid: String,
+    /// `selected`, `everything`, `not_reported`, or `missing` when no trace is stored.
+    mode: String,
+    trace_digest: String,
+}
+
 struct GreenRow {
     commit_oid: String,
     manifest: String,

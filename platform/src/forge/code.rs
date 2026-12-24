@@ -321,7 +321,7 @@ impl CodeReader for GitCodeReader {
 }
 
 /// The default branch of the repository at `dir`.
-fn trunk_of(dir: &Path) -> Result<Trunk, ForgeError> {
+pub fn trunk_of(dir: &Path) -> Result<Trunk, ForgeError> {
     let mut cmd = git(dir);
     cmd.args(["symbolic-ref", "-q", "HEAD"]);
     let ref_name = read(cmd, "forge_no_default_branch")?.trim().to_string();

@@ -61,6 +61,8 @@ impl From<ExecutionSpec> for pb::ExecutionSpec {
             project_id: s.project_id,
             workflow_digest: s.workflow_digest,
             workflow_version: s.workflow_version,
+            selection_base_oid: s.selection_base_oid,
+            selection_force_full: s.selection_force_full,
             source_oid: s.source_oid,
             execution_profile: s.execution_profile,
             commands: s.commands,
@@ -80,6 +82,8 @@ impl From<pb::ExecutionSpec> for ExecutionSpec {
             project_id: s.project_id,
             workflow_digest: s.workflow_digest,
             workflow_version: s.workflow_version,
+            selection_base_oid: s.selection_base_oid,
+            selection_force_full: s.selection_force_full,
             source_oid: s.source_oid,
             execution_profile: s.execution_profile,
             commands: s.commands,
@@ -546,6 +550,7 @@ impl From<ExecutionState> for pb::ExecutionState {
             workflow_digest: s.workflow_digest,
             receipt_json: s.receipt_json,
             step_runs_json: s.step_runs_json,
+            selection_json: s.selection_json,
         }
     }
 }
@@ -572,6 +577,7 @@ impl From<pb::ExecutionState> for ExecutionState {
             workflow_digest: s.workflow_digest,
             receipt_json: s.receipt_json,
             step_runs_json: s.step_runs_json,
+            selection_json: s.selection_json,
         }
     }
 }
@@ -749,5 +755,10 @@ pub(crate) fn execution_state_from_record(record: AttemptRecord) -> pb::Executio
         } else {
             serde_json::to_string(&record.step_runs).unwrap_or_default()
         },
+        selection_json: record
+            .selection
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok())
+            .unwrap_or_default(),
     }
 }

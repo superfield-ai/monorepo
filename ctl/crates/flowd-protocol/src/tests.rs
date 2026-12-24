@@ -33,6 +33,8 @@ fn execution_spec_serializes() {
         cache: vec![],
         max_runtime_seconds: 900,
         resources: ResourceLimits::default(),
+        selection_base_oid: String::new(),
+        selection_force_full: String::new(),
     };
     let json = serde_json::to_string(&spec).unwrap();
     let parsed: ExecutionSpec = serde_json::from_str(&json).unwrap();
@@ -329,6 +331,7 @@ fn attempt_record_names_only_the_next_step() {
         lifecycle_history: Vec::new(),
         runtime_name: None,
         step_runs: Vec::new(),
+        selection: None,
     };
     assert_eq!(record.next_step_id(), Some("test"));
     assert_eq!(record.next_step_index(), Some(1));

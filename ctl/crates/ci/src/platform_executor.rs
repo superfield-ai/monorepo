@@ -82,6 +82,14 @@ pub struct Pin {
     /// flowd refuses to issue one today, so the operation runs.
     #[serde(default)]
     pub accept_reuse_receipt: bool,
+    /// The trunk commit Sharp's trace measures the change from (`params.selection.base_oid`). Empty asks flowd for
+    /// no selection. Platform pins it at admission, from its own record of the project's trunk (forge prototype
+    /// plan, owner decision 24).
+    #[serde(default)]
+    pub selection_base_oid: String,
+    /// The words for a forced full run (`params.selection.force_full`). Empty selects.
+    #[serde(default)]
+    pub selection_force_full: String,
     pub tool_version: String,
     pub policy_version: String,
     pub manifest_digest: String,
@@ -153,7 +161,14 @@ fn run_of(step_runs_json: &str) -> (Option<Value>, String, Option<String>, Optio
         let account: Value = serde_json::from_str(&f.account_json).unwrap_or(Value::Null);
         steps.push(json!({ "step": f.step_id, "runtime": f.runtime, "output_bytes": f.output_bytes, "account": account }));
     }
-    let runtime = facts[0].runtime.clone();
+    // The runtime of the run is that of the first step something ran. A step that Sharp's trace left out names
+    // `not_reached`, and a run of only such steps says that.
+    let runtime = facts
+        .iter()
+        .map(|f| f.runtime.as_str())
+        .find(|r| *r != "not_reached")
+        .unwrap_or(facts[0].runtime.as_str())
+        .to_string();
     (Some(json!({ "runtime": runtime, "steps": steps })), output, stop, reached)
 }
 
@@ -170,6 +185,10 @@ struct Entry {
     /// What really ran the steps ([`run_of`]), once flowd's record says.
     #[serde(default)]
     run: Option<Value>,
+    /// flowd's `selection_json` as a value: what the run asked of Sharp's trace, and the trace. `None` when the run
+    /// asked for none. Compile only: ran on the forge demo, no test.
+    #[serde(default)]
+    selection: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Entry>>;
@@ -329,6 +348,7 @@ impl Adapter {
                 done: None,
                 waiting: None,
                 run: None,
+                selection: None,
             };
             // The record is on disk before the answer: a restart after a `202` still holds the operation.
             self.persist(&entry);
@@ -397,6 +417,8 @@ impl Adapter {
             project_id: pin.project_id.clone(),
             source_oid: pin.commit_sha.clone(),
             workflow_version: pin.workflow_version.clone(),
+            selection_base_oid: pin.selection_base_oid.clone(),
+            selection_force_full: pin.selection_force_full.clone(),
             // The expected digest is checked here against the manifest flowd resolved, not sent: the
             // authority refuses any `spec.workflow_digest` until it registers a resolved digest for the project.
             ..ExecutionSpec::default()
@@ -689,14 +711,32 @@ impl Adapter {
             (Some(failure), Some(reached)) => Some(format!("{failure}; {reached}")),
             (failure, _) => failure,
         });
+        // Sharp's trace, when the run asked for one. The trace is JSON text inside flowd's JSON text.
+        let selection = serde_json::from_str::<Value>(&state.selection_json)
+            .ok()
+            .filter(Value::is_object)
+            .map(|mut s| {
+                let trace = s["trace_json"]
+                    .as_str()
+                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                    .unwrap_or(Value::Null);
+                if let Some(o) = s.as_object_mut() {
+                    o.remove("trace_json");
+                }
+                s["trace"] = trace;
+                s
+            });
         self.update(shared, |e| {
             e.logs.push_str(&output);
             e.run = run;
+            e.selection = selection;
         });
         // The output is in `logs` once. The artifact keeps the numbers and not a second copy of the text.
         let mut attempt = serde_json::to_value(&state).ok();
         if let Some(a) = attempt.as_mut().and_then(Value::as_object_mut) {
             a.remove("step_runs_json");
+            // The trace is in the report's `selection` once.
+            a.remove("selection_json");
         }
         let terminal = is_terminal(&state.status);
         if state.status == "succeeded" && !state.receipt_json.is_empty() {
@@ -818,6 +858,23 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
         Value::Bool(b) => *b,
         _ => return Err("invalid_accept_reuse_receipt"),
     };
+    // `params.selection` is Platform's own: `{base_oid, force_full}`. Anything else in its place is refused.
+    let (selection_base_oid, selection_force_full) = match &params["selection"] {
+        Value::Null => (String::new(), String::new()),
+        Value::Object(o) => {
+            let base = o.get("base_oid").and_then(Value::as_str).unwrap_or_default();
+            if base.len() != 40 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid_selection");
+            }
+            let force = match o.get("force_full") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(why)) if why.len() <= 200 => why.clone(),
+                _ => return Err("invalid_selection"),
+            };
+            (base.to_string(), force)
+        }
+        _ => return Err("invalid_selection"),
+    };
     if params["sandbox"].as_str() != Some("docker") {
         return Err("unsupported_sandbox");
     }
@@ -828,6 +885,8 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
         workflow_digest,
         workflow_version,
         accept_reuse_receipt,
+        selection_base_oid,
+        selection_force_full,
         tool_version: text("tool_version").ok_or("missing_tool_version")?,
         policy_version: text("policy_version").ok_or("missing_policy_version")?,
         manifest_digest: text("manifest_digest").ok_or("missing_manifest_digest")?,
@@ -916,6 +975,9 @@ fn report_of(e: &Entry) -> Value {
     r["artifacts"] = artifacts.into();
     if let Some(run) = &e.run {
         r["run"] = run.clone();
+    }
+    if let Some(selection) = &e.selection {
+        r["selection"] = selection.clone();
     }
     // Empty lists only when flowd reports the attempt ended. Otherwise the lists are left out, which Platform
     // never reads as "nothing survives".

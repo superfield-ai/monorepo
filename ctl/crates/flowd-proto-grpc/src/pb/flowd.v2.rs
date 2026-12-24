@@ -64,6 +64,13 @@ pub struct ExecutionSpec {
     /// manifest digest with the one it expects.
     #[prost(string, tag = "12")]
     pub workflow_version: ::prost::alloc::string::String,
+    /// The trunk commit Sharp's trace measures this run's change from. Empty
+    /// asks for no selection. A flowd that predates the field runs every step.
+    #[prost(string, tag = "13")]
+    pub selection_base_oid: ::prost::alloc::string::String,
+    /// The caller's words for why this run runs everything. Empty selects.
+    #[prost(string, tag = "14")]
+    pub selection_force_full: ::prost::alloc::string::String,
 }
 /// Session context carried for request correlation only.
 /// Authority, scope, constraints, and expiration live entirely within flowd's
@@ -272,6 +279,9 @@ pub struct ExecutionState {
     /// The attempt record's step_runs as JSON text. Empty when it holds none.
     #[prost(string, tag = "16")]
     pub step_runs_json: ::prost::alloc::string::String,
+    /// The attempt record's selection as JSON text. Empty when the run asked for none.
+    #[prost(string, tag = "17")]
+    pub selection_json: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StepState {

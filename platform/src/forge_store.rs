@@ -512,6 +512,7 @@ fn flowd_step(
         param: TRUNK_OPERATION.to_string(),
         workflow_digest: None,
         workflow_version: Some(build.workflow_version.clone()),
+        force_full_run: false,
         origin: String::new(),
         caller_scopes: Vec::new(),
         tenant_override: None,

@@ -250,6 +250,8 @@ struct Outcome {
     ci_receipt: Option<ci_runs::Verified>,
     /// What the executor says ran the steps and what each used, cut down to the known fields (`ci_runs::facts_of`).
     ci_run: Option<Value>,
+    /// Sharp's trace of a CI request that asked for a selection, with its summary and digest (`ci_runs::trace_of`).
+    ci_trace: Option<(Value, Value, String)>,
 }
 
 impl Outcome {
@@ -261,6 +263,7 @@ impl Outcome {
             artifacts: Vec::new(),
             ci_receipt: None,
             ci_run: None,
+            ci_trace: None,
         }
     }
 }
@@ -710,8 +713,13 @@ impl Dispatcher {
                     .as_ref()
                     .filter(|_| d.kind == "ci")
                     .and_then(ci_runs::facts_of);
+                // Sharp's trace, for a request whose admission asked for a selection. Kept whatever the outcome.
+                let trace = (d.kind == "ci")
+                    .then(|| ci_runs::trace_of(&d.params, &d.commit_sha, report.selection.as_ref()))
+                    .flatten();
                 let mut outcome = verify(d, report);
                 outcome.ci_run = ran;
+                outcome.ci_trace = trace;
                 if d.kind == "ci" && outcome.status == "succeeded" {
                     outcome = self.check_ci_receipt(d, receipt.as_ref(), outcome);
                 }
@@ -822,6 +830,9 @@ impl Dispatcher {
                 .map(|why| Outcome::failed(&format!("ci_receipt_refused: {why}"), String::new()));
             if let Some(facts) = &outcome.ci_run {
                 ci_runs::record_facts(c, &d.tenant, &d.request_id, facts)?;
+            }
+            if let Some(trace) = &outcome.ci_trace {
+                ci_runs::record_trace(c, &d.tenant, &d.request_id, trace)?;
             }
             let outcome = refused.as_ref().unwrap_or(outcome);
             let reused = outcome
@@ -964,6 +975,7 @@ fn verify(d: &Row, report: Report) -> Outcome {
             artifacts,
             ci_receipt: None,
             ci_run: None,
+            ci_trace: None,
         }
     } else {
         Outcome {
@@ -973,6 +985,7 @@ fn verify(d: &Row, report: Report) -> Outcome {
             artifacts,
             ci_receipt: None,
             ci_run: None,
+            ci_trace: None,
         }
     }
 }

@@ -64,6 +64,10 @@ pub enum StepRuntimeConfig {
         /// process and CPU limits of flowd's execution profile and no bound on disk or CPU time, as before.
         #[serde(default)]
         profile: Option<StepProfileConfig>,
+        /// Sharp's trace of a run's change ([`crate::sharp_selection`], forge prototype plan, owner decision 24).
+        /// Absent, a run that asks for a selection runs everything and its trace says that this flowd has none.
+        #[serde(default)]
+        sharp_selection: Option<crate::sharp_selection::SharpSelection>,
     },
 }
 

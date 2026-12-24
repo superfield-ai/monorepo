@@ -452,6 +452,9 @@ impl AttemptEngine {
         // A declaration CI memory cannot read is refused here, where its author still looks at the file.
         forge_flow::gate::declared_inputs_from_flow_text(text, &registration.flow.path)
             .map_err(|why| ProtocolError::InvalidRequest(format!("flow file refused: {why}")))?;
+        // A `select:` word nobody knows is refused here too (`crate::sharp_selection`).
+        forge_flow::gate::selectable_steps_from_flow_text(text, &registration.flow.path)
+            .map_err(|why| ProtocolError::InvalidRequest(format!("flow file refused: {why}")))?;
         let (held, created) = self.versions.insert(StoredVersion {
             format: FORMAT,
             project_id: registration.project_id.clone(),
@@ -507,6 +510,20 @@ impl AttemptEngine {
     ) -> Option<BTreeMap<String, Vec<String>>> {
         let held = self.versions.load(project_id, version).ok()??;
         forge_flow::gate::declared_inputs_from_flow_text(&held.text, &held.flow.path).ok()
+    }
+
+    /// The `select:` word of each step of one registered version, by step id
+    /// (`forge_flow::gate::selectable_steps_from_flow_text`). A version that is gone or unreadable has none, so
+    /// every step of it runs whole.
+    pub(crate) fn selectable_steps(&self, project_id: &str, version: &str) -> BTreeMap<String, String> {
+        self.versions
+            .load(project_id, version)
+            .ok()
+            .flatten()
+            .and_then(|held| {
+                forge_flow::gate::selectable_steps_from_flow_text(&held.text, &held.flow.path).ok()
+            })
+            .unwrap_or_default()
     }
 
     /// Refuse, before anything is reserved, a run by version that no manifest digest could name ahead of time.

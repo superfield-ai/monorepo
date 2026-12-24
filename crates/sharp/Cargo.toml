@@ -51,6 +51,8 @@ tree-sitter-rust = "0.24"
 tempfile = { workspace = true }
 # The gate runs in its own process group so a timeout kills what it spawned.
 libc = { workspace = true }
+# The boundary map of `ci-trace` is YAML, as the flow files are, read with the parser the flow crate reads them with.
+serde-saphyr = "1.3.0"
 # Two gix sub-crates are named directly because the umbrella does not enable
 # what gitlib.rs's send-pack needs: "generate" is gix-pack's pack writer, and
 # gix-zlib names the compression level that writer takes. The versions are the
@@ -61,5 +63,4 @@ gix-zlib = "0.4"
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile = { workspace = true }
-serde-saphyr = "1.3.0"
 walkdir = "2"

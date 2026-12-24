@@ -281,6 +281,8 @@ pub struct AttemptEngine {
     /// Where manifest cache mounts live; `None` mounts no cache.
     cache_root: Option<PathBuf>,
     pub(crate) build_store: Option<crate::build_store_mounts::BuildStoreMounts>,
+    /// `step_runtime.sharp_selection` ([`crate::sharp_selection`]). `None` runs every step of every run.
+    pub(crate) sharp_selection: Option<crate::sharp_selection::SharpSelection>,
     /// `forgectl-ci-image-named-build-contexts`: the node's grant of named
     /// build contexts (flowd config `build_contexts`), name to host directory.
     build_context_grants: std::collections::BTreeMap<String, String>,
@@ -357,12 +359,22 @@ impl AttemptEngine {
             profiles: ExecutionProfiles::default(),
             cache_root: None,
             build_store: None,
+            sharp_selection: None,
             build_context_grants: Default::default(),
             #[cfg(test)]
             gate_port_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             gate_hooks: Mutex::new(GateHooks::default()),
         }
+    }
+
+    /// Run Sharp's trace for a run that names a trunk commit ([`crate::sharp_selection`]).
+    pub fn with_sharp_selection(
+        mut self,
+        selection: Option<crate::sharp_selection::SharpSelection>,
+    ) -> Self {
+        self.sharp_selection = selection;
+        self
     }
 
     /// Bind each owner's store of compiled crates into every step ([`crate::build_store_mounts`]).
@@ -911,7 +923,7 @@ impl AttemptEngine {
             .unwrap_or_else(|| project.image.clone())
     }
 
-    fn step_sandbox(
+    pub(crate) fn step_sandbox(
         &self,
         project: &RegisteredProject,
         manifest: &ExecutionManifest,
@@ -2121,6 +2133,14 @@ impl AttemptEngine {
             // is created (`runtime-name-reconcile`).
             runtime_name: Some(crate::runtime_identity::runtime_name_here(execution_id)),
             step_runs: Vec::new(),
+            // Sharp's trace is asked for by a run of a registered version only. The operator's pinned gate runs
+            // whole, as before (`crate::sharp_selection`).
+            selection: (!spec.selection_base_oid.is_empty() && !spec.workflow_version.is_empty())
+                .then(|| forge_flowd_protocol::SelectionState {
+                    base_oid: spec.selection_base_oid.clone(),
+                    force_full: spec.selection_force_full.clone(),
+                    ..Default::default()
+                }),
         };
         if let Some(guard) = &self.protection {
             let own_workspace = intent.workspace.is_none();

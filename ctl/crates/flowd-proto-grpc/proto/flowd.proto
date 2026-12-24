@@ -41,6 +41,11 @@ message ExecutionSpec {
   // predates the field runs the pin too, so a caller compares the resolved
   // manifest digest with the one it expects.
   string workflow_version = 12;
+  // The trunk commit Sharp's trace measures this run's change from. Empty
+  // asks for no selection. A flowd that predates the field runs every step.
+  string selection_base_oid = 13;
+  // The caller's words for why this run runs everything. Empty selects.
+  string selection_force_full = 14;
 }
 
 // Session context carried for request correlation only.
@@ -225,6 +230,8 @@ message ExecutionState {
   string receipt_json = 15;
   // The attempt record's step_runs as JSON text. Empty when it holds none.
   string step_runs_json = 16;
+  // The attempt record's selection as JSON text. Empty when the run asked for none.
+  string selection_json = 17;
 }
 
 message StepState {

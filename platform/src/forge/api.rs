@@ -181,6 +181,15 @@ pub const OPERATIONS: &[ForgeOp] = &[
         GIT_READ,
         "CI memory in shadow, for every step of the project's newest runs: what was predicted, what the step read, what running it said, the hits and misses, the time a reuse would have saved, and the state of the approval rule. Every check still runs.",
     ),
+    command(
+        "ci.set_selection",
+        "ci",
+        "/v1/projects/:id/ci/selection",
+        "config::ForgeConfig::set_prototype_check_selection",
+        GIT_WRITE,
+        Some("forge.ci.selection"),
+        "PROTOTYPE ONLY. Turn check selection on or off for the project. On, each run of a registered workflow runs the checks that Sharp's trace of its change reaches, and says why. Off is the default. Needs an Idempotency-Key header.",
+    ),
     exists(read(
         "ci.run",
         "ci",

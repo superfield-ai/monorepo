@@ -212,6 +212,7 @@ impl ExecutionBackend for StubBackend {
             lifecycle_history: Vec::new(),
             runtime_name: None,
             step_runs: Vec::new(),
+            selection: None,
         })
     }
     fn cancel_attempt(&self, _: OperationId) -> Result<AttemptStatus, ProtocolError> {
