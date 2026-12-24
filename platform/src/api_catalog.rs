@@ -60,6 +60,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use superfield_platform::forge::api::{self, Standing};
 use superfield_platform::forge::pages;
+use superfield_platform::forge::views;
 use superfield_platform::forge::tickets::DEFAULT_TEMPLATE_FIELDS;
 
 use crate::dave::{self, Answer};
@@ -731,6 +732,35 @@ fn request_schema(name: &str) -> Value {
             json!({ "bytes": { "type": "integer", "minimum": 1 } }),
             &["bytes"],
         ),
+        // Owner decision 22. `pages.read` answers the whole vocabulary of `style` and `board`.
+        "forge.pages.document" => object(
+            json!({
+                "format": { "type": "integer", "enum": [1] },
+                "style": object(json!({
+                    "scheme": { "type": "string", "enum": views::SCHEMES },
+                    "accent": { "type": "string", "enum": views::ACCENTS },
+                    "density": { "type": "string", "enum": views::DENSITIES },
+                }), &[]),
+                "board": { "type": "object", "description": "A Chord runtimeVersion 1 domain spec with no action, made of stack, heading, text, badge, key-value, list, timeline and data-table. pages.read answers its whole vocabulary." },
+            }),
+            &["format"],
+        ),
+        "forge.pages.publish" => object(
+            json!({
+                "digest": { "type": ["string", "null"], "description": "sha256: and 64 hex digits of a stored version, or null for the fixed pages alone" },
+                "expect_live": { "type": ["string", "null"], "description": "the digest that is live now, as pages.read answers it, or null when none is" },
+            }),
+            &["digest", "expect_live"],
+        ),
+        "forge.pages.entry" => object(
+            json!({
+                "topic": text(json!({ "pattern": "^[a-z0-9-]{1,40}$" })),
+                "title": text(json!({ "minLength": 1, "maxLength": views::MAX_ENTRY_TITLE })),
+                "detail": text(json!({ "maxLength": views::MAX_ENTRY_DETAIL })),
+                "state": { "type": "string", "enum": views::STATES },
+            }),
+            &["topic", "title"],
+        ),
         _ => json!({}),
     }
 }
@@ -825,7 +855,19 @@ fn forge_operations() -> &'static [OpDef] {
 
 /// The entities the forge's pages read, with their fields.
 fn forge_entities() -> impl Iterator<Item = &'static melt_ui::read_only_page::EntityModel> {
-    pages::PAGES.into_iter().flat_map(|p| p.entities)
+    // The entries an agent posts for a board are an entity too (owner decision 22). Its read is a `pages` row, so no
+    // catalog names it while the `pages` block is off.
+    pages::PAGES
+        .into_iter()
+        .flat_map(|p| p.entities)
+        .chain([&melt_ui::read_only_page::BOARD_ENTRY])
+}
+
+/// Whether a forge row is listed now. A `pages` row needs the `pages` block of the forge's file: the catalog lists an
+/// operation only when its route would reach its own work.
+fn forge_row_listed(d: &OpDef) -> bool {
+    crate::next::pages_on()
+        || api::operation(d.id).is_none_or(|o| o.area != api::PAGES_AREA)
 }
 
 /// Whether `policy` lets its audience use `def`. Mirrors the gate each real route applies.
@@ -917,7 +959,7 @@ fn op_json(d: &OpDef, forge: bool) -> Value {
 pub(crate) fn describe(id: &str, forge: bool) -> Option<Value> {
     let rows = OPERATIONS
         .iter()
-        .chain(forge_operations().iter().filter(|_| forge));
+        .chain(forge_operations().iter().filter(|d| forge && forge_row_listed(d)));
     let mut found: Option<&OpDef> = None;
     for d in rows.filter(|d| d.id == id) {
         match d.audience {
@@ -1010,6 +1052,8 @@ pub fn derive(policy: &Policy) -> Result<Value, &'static str> {
         .iter()
         .chain(forge)
         .filter(|d| permitted(d, policy))
+        // A forge row that needs a block this server's file does not have is left out (`forge_row_listed`).
+        .filter(|d| api::operation(d.id).is_none() || forge_row_listed(d))
         .collect();
 
     let operations: Vec<Value> = ops.iter().map(|d| op_json(d, policy.forge)).collect();

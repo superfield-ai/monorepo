@@ -243,35 +243,8 @@ fn refuse_with(status: u16, code: &str, detail: impl Into<String>) -> Answer {
     (status, json!({ "error": code, "detail": detail.into() }))
 }
 
-/// The JSON path of the first string that could carry executable or injected content, if any. Platform escapes
-/// every string it renders, so this is the second layer: such a spec is refused before it is stored.
-fn executable_content(v: &Value, path: &str) -> Option<String> {
-    match v {
-        Value::String(s) => {
-            let lower = s.to_ascii_lowercase();
-            let bad = s.contains('<')
-                || s.contains('>')
-                || s.contains("{{")
-                || s.contains("${")
-                || s.contains('`')
-                || s.chars().any(|c| c.is_control())
-                || ["javascript:", "vbscript:", "data:", "file:"]
-                    .iter()
-                    .any(|scheme| lower.contains(scheme));
-            bad.then(|| path.to_string())
-        }
-        Value::Array(a) => a
-            .iter()
-            .enumerate()
-            .find_map(|(i, x)| executable_content(x, &format!("{path}/{i}"))),
-        Value::Object(m) => m.iter().find_map(|(k, x)| {
-            // A key is a name in the contract. It carries no markup either.
-            executable_content(&Value::String(k.clone()), &format!("{path}/{k}"))
-                .or_else(|| executable_content(x, &format!("{path}/{k}")))
-        }),
-        _ => None,
-    }
-}
+// The rule is the library's, so that the forge's page documents keep the same one (`surface_text.rs`).
+use superfield_platform::surface_text::executable_content;
 
 fn walk_nodes<'a>(node: &'a Value, depth: usize, out: &mut Vec<(&'a Value, usize)>) {
     out.push((node, depth));

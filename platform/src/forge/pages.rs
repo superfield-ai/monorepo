@@ -11,6 +11,7 @@ use super::ci_memory::{Predictions, StepRow};
 use super::code::{BranchRow, CommitRow, SHORT_ID_LEN};
 use super::queue::{Question, QueueEntry};
 use super::tickets::{Ticket, TicketDetail, DEFAULT_TEMPLATE_FIELDS};
+use super::views::{Dress, BOARD_PAGE, BOARD_TITLE, STYLE_SHEET};
 use super::workflows::RegisteredWorkflow;
 use super::{Component, ForgeError, Unsupported};
 
@@ -22,7 +23,9 @@ use super::{Component, ForgeError, Unsupported};
 //           fixed page from rows a caller supplies. `domain_spec` hands the same model to Melt as a Chord spec.
 // Status: `text`, `html` and `domain_spec` are implemented, compile only, untested. `src/forge_worker.rs` fills the
 //         rows and `src/forge_routes.rs` serves the page at `/projects/<id>/<page>` when the forge is on. `generated`
-//         refuses: no generated surface has drawn one of these pages.
+//         refuses: no generated surface has drawn one of these pages. Owner decision 22 (23 December 2026) lets an
+//         agent set a project's look and add one board (`views.rs`). These pages keep every column, label and row:
+//         with the `pages` block on they gain three class names, one style sheet and the BOARD tab, and nothing else.
 const fn field(name: &'static str, label: &'static str) -> FieldModel {
     FieldModel { name, label }
 }
@@ -287,7 +290,8 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
 
 // Plan: forge prototype plan, owner decision 20 (23 December 2026): one ticket is a fixed read-only page too.
 // Intent: a person reads what a ticket says (problem, criteria, test plan, handoff, risk, touchpoints) without a
-//         generated surface. `studio.publish` and `studio.steer` stay unsupported (owner decision 1).
+//         generated surface. `studio.publish` and `studio.steer` stay unsupported (owner decision 1, and decision 22,
+//         which adds a board through the forge's own `pages` operations and offers neither).
 // Approach: a fifth model, reached from a TICKETS row and not from the tabs. A long field is wrapped by Platform
 //           into rows of one cell, because the model draws tables of single-line cells. Nothing of a ticket is markup.
 // Status: implemented, compile only, untested. Opened once by hand on the development host's demo.
@@ -502,12 +506,15 @@ pub fn ticket_text(data: &TicketRows) -> Result<String, ForgeError> {
 
 /// The ticket page as an HTML document: [`ticket_text`] in one `pre`, with the tabs and a link back. It holds no
 /// form, no button and no script, and every character of the ticket is escaped: a ticket's markup is shown as text.
-pub fn ticket_html(project: Uuid, data: &TicketRows) -> Result<String, ForgeError> {
+pub fn ticket_html(project: Uuid, data: &TicketRows, dress: Option<&Dress>) -> Result<String, ForgeError> {
     let base = format!("/projects/{project}");
-    let tabs: Vec<String> = PAGES
+    let mut tabs: Vec<String> = PAGES
         .iter()
         .map(|p| link(&format!("{base}/{}", p.id), p.title))
         .collect();
+    if dress.is_some() {
+        tabs.push(link(&format!("{base}/{BOARD_PAGE}"), BOARD_TITLE));
+    }
     let mut out = format!("{}\n\n", tabs.join("  "));
     for line in ticket_text(data)?.lines() {
         out.push_str(&escape(line));
@@ -517,10 +524,25 @@ pub fn ticket_html(project: Uuid, data: &TicketRows) -> Result<String, ForgeErro
         "\n{}\n\nThis page is read-only. An agent changes a ticket with tickets.edit and ticks a criterion with tickets.complete_criterion.\n",
         link(&format!("{base}/tickets"), "all tickets")
     ));
-    Ok(document(TICKET.title, &out))
+    if let Some(line) = dress.and_then(Dress::line) {
+        out.push_str(&format!("{}\n", escape(&line)));
+    }
+    Ok(document(TICKET.title, &out, dress))
 }
 
-fn document(title: &str, pre: &str) -> String {
+/// A fixed page's document. With no dress it is the page as it was before owner decision 22, byte for byte. With one
+/// it carries the look's three class names and Platform's one style sheet, which the page's policy names by hash.
+fn document(title: &str, pre: &str, dress: Option<&Dress>) -> String {
+    if let Some(dress) = dress {
+        return format!(
+            "<!doctype html>\n<html lang=\"en\" class=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+             <meta name=\"robots\" content=\"noindex\">\n<title>{}</title>\n\
+             <style>{STYLE_SHEET}</style>\n</head>\n<body>\n<pre>{pre}</pre>\n</body>\n</html>\n",
+            dress.look.classes(),
+            escape(title)
+        );
+    }
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -596,6 +618,14 @@ fn short(oid: &str) -> String {
 }
 
 impl PageRows {
+    /// The rows of `entity` as the first view of it shows them: the view's id, the field of each cell, and the rows.
+    /// `None` when no page shows the entity or its read was not made. A board's table is drawn from this, so it shows
+    /// what a fixed page shows and nothing more (`views.rs`).
+    pub fn entity_rows(&self, entity: &str) -> Option<(&'static str, &'static [&'static str], ViewContent)> {
+        let view = PAGES.into_iter().flat_map(|p| p.views).find(|v| v.entity == entity)?;
+        Some((view.id, view.columns, self.content(view.id)?))
+    }
+
     /// The content of one view, with its cells in the order of the model's columns.
     fn content(&self, view: &str) -> Option<ViewContent> {
         match view {
@@ -747,6 +777,9 @@ pub struct Nav {
     pub branch: Option<String>,
     /// Links to the next part of a list: what to call it, and the query that reads it.
     pub more: Vec<(&'static str, String)>,
+    /// The project's look and the BOARD tab, while the forge's `pages` block is on (owner decision 22). `None` draws
+    /// the page as it was before.
+    pub dress: Option<Dress>,
 }
 
 /// The page with this id.
@@ -798,16 +831,21 @@ pub fn html(page: &ReadOnlyPageModel, data: &PageRows, nav: &Nav) -> Result<Stri
     let body = text(page, data)?;
     let base = format!("/projects/{}", nav.project);
     let mut out = String::new();
-    let tabs: Vec<String> = PAGES
+    let mut tabs: Vec<String> = PAGES
         .iter()
         .map(|p| {
-            if p.id == page.id {
-                escape(p.title)
-            } else {
+            if p.id != page.id {
                 link(&format!("{base}/{}", p.id), p.title)
+            } else if nav.dress.is_some() {
+                format!("<b class=\"tab\">{}</b>", escape(p.title))
+            } else {
+                escape(p.title)
             }
         })
         .collect();
+    if nav.dress.is_some() {
+        tabs.push(link(&format!("{base}/{BOARD_PAGE}"), BOARD_TITLE));
+    }
     out.push_str(&tabs.join("  "));
     out.push_str("\n\n");
     if page.id == CODE.id {
@@ -875,7 +913,10 @@ pub fn html(page: &ReadOnlyPageModel, data: &PageRows, nav: &Nav) -> Result<Stri
             link(&format!("{base}/{}?{query}", page.id), label)
         ));
     }
-    Ok(document(page.title, &out))
+    if let Some(line) = nav.dress.as_ref().and_then(Dress::line) {
+        out.push_str(&format!("\n{}\n", escape(&line)));
+    }
+    Ok(document(page.title, &out, nav.dress.as_ref()))
 }
 
 /// Everything wrong with the page models as data: a broken reference inside a model, an entity whose read is not

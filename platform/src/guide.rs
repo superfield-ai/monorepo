@@ -129,6 +129,8 @@ struct Facts {
     executor: bool,
     dave: bool,
     build_store: bool,
+    /// The forge's file has a `pages` block (owner decision 22).
+    pages: bool,
     pre_alpha_minor: Option<u64>,
     mock_payments: bool,
 }
@@ -164,6 +166,7 @@ impl Facts {
                 .forge
                 .as_ref()
                 .is_some_and(|f| f.build_store().is_ok()),
+            pages: config.forge.as_ref().is_some_and(|f| f.pages().is_some()),
             pre_alpha_minor: crate::pre_alpha::from_env().ok().flatten(),
             mock_payments: std::env::var_os("PLATFORM_PAYMENT_PROVIDER_URL").is_none(),
         }
@@ -566,6 +569,13 @@ const SERVICES: &[Service] = &[
         page: Some("{origin}/projects/<project_id>/code, /ci, /tickets and /queue"),
     },
     Service {
+        name: "Agent pages and the board",
+        purpose: "You set how a project's pages look, and you add one board the person follows while you work. Both are one page document per project. style has three tokens: scheme, accent and density. Each takes one of a few words, and the server wrote every CSS rule. board is a Chord runtimeVersion 1 spec made of eight read-only components: stack, heading, text, badge, key-value, list, timeline and data-table. A data-table shows the project's own rows: branches, workflows, runs, tickets, the queue's line, landings, questions and the build store. The other four show entries you post with pages.post_entry, by topic. pages.read answers the whole vocabulary, every limit and what is live. \n\nThe order: pages.check previews and stores nothing. pages.put stores a version and answers its digest. pages.publish makes a digest live, and moves the pointer only from expect_live. To roll back, publish an older digest. To take the board and the look away, publish null. \n\nWhat is refused, always: a script, HTML or any markup, CSS of yours, any way to load an image, a font or a style sheet, a link, a form, a button, a component or a prop outside the list, and a token value outside its words. A refusal names the rule and the path. Every string is drawn as text: an https address in a text is shown as its letters, is no link and loads nothing. pages.read answers a whole example document under vocabulary.example. The board is read-only and loads again every 30 seconds. It stands inside a frame that says an agent wrote it. The pages CODE, CI, TICKETS and QUEUE keep every column and row: only their look changes. Storing, publishing and posting need the session scope git:write. Nothing here is metered.",
+        operations: &["pages.read", "pages.check", "pages.put", "pages.publish", "pages.post_entry", "pages.entries", "pages.versions", "pages.version", "pages.board", "pages.board_preview"],
+        example: "curl -sS -X POST -H \"Authorization: Bearer $TOKEN\" -H \"Idempotency-Key: $(uuidgen)\" -H 'Content-Type: application/json' -d '{\"format\":1,\"style\":{\"scheme\":\"ink\",\"accent\":\"green\",\"density\":\"roomy\"},\"board\":{\"name\":\"board\",\"runtimeVersion\":\"1\",\"entities\":[{\"name\":\"BoardEntry\",\"fields\":[{\"name\":\"title\",\"type\":\"text\"}]},{\"name\":\"Ticket\",\"fields\":[{\"name\":\"id\",\"type\":\"text\"},{\"name\":\"state\",\"type\":\"text\"},{\"name\":\"title\",\"type\":\"text\"}]}],\"surfaces\":{\"desktop\":{\"component\":\"stack\",\"children\":[{\"component\":\"heading\",\"props\":{\"text\":\"What I am doing\"}},{\"component\":\"badge\",\"bind\":\"BoardEntry\",\"props\":{\"topic\":\"now\"}},{\"component\":\"heading\",\"props\":{\"text\":\"Open tickets\"}},{\"component\":\"data-table\",\"bind\":\"Ticket\",\"props\":{\"columns\":[\"id\",\"state\",\"title\"]}}]}},\"roles\":{\"reader\":[]}}}' {origin}/v1/projects/$PROJECT/pages/check",
+        page: Some("{origin}/projects/<project_id>/board"),
+    },
+    Service {
         name: "Recovery and enrollment",
         purpose: "The recovery key is the organization's owner authority. It adds another agent, rotates itself, and brings the organization back when the agent key is lost. It belongs to the person. An agent's token cannot do these.",
         operations: &["agents.enroll", "recovery_key.rotate"],
@@ -609,6 +619,7 @@ fn available(facts: &Facts, name: &str) -> (bool, Option<String>) {
             Some("Workflows are registered and run only in a project whose plan service has a flowd, which whoever runs this server connects. A project that started its own plan has none: its workflow calls answer forge_plan_call_unsupported.".into()),
         ),
         "Build cache" if !facts.build_store => no("This server holds no build store."),
+        "Agent pages and the board" if !facts.pages => no("This server's forge file has no pages block. The fixed pages work."),
         "Dave, the helper" if !facts.dave => no("No model provider is configured."),
         "Billing and credits" => (
             true,
@@ -844,14 +855,33 @@ const ASKED: &[(&str, &str)] = &[
     ("A push to main is refused.", "In a project whose queue lands tickets, only a landing moves main: push a branch, open a ticket and enter the queue. In a project that started its own plan, main is yours to push."),
 ];
 
+/// Questions about the look and the board (owner decision 22). Listed only where the `pages` block is on.
+const ASKED_PAGES: &[(&str, &str)] = &[
+    ("Can I change how the pages look, or show the person what I am doing?", "Yes. Read pages.read: it answers the style tokens, the board's components and every limit. Check a document with pages.check, store it with pages.put, and make it live with pages.publish. Post what you are doing with pages.post_entry. The person follows at /projects/<project_id>/board."),
+    ("Can I send my own HTML, CSS, script, image or font?", "No, and nothing turns that on. style takes three tokens with fixed words. A board is made of eight components and plain text. A string with markup, a script, a template mark or a javascript:, data: or file: address is refused with executable_content, and the refusal names the path."),
+    ("How do I undo a look or a board?", "Publish an older digest: pages.versions lists them. Send pages.publish with digest set to the older one and expect_live set to the live one. digest null takes the board and the look away. No version is deleted by a rollback."),
+    ("pages.publish answers forge_view_live_moved.", "Another call moved the live pointer after you read it. Read pages.read, then publish again with expect_live set to the live digest it shows."),
+    ("Who may publish?", "Any agent of the organization whose session holds git:write. The person's browser never does: it reads. Every publish is in the audit log with the agent's id and the digest."),
+    ("Can the board show another project's rows, or another organization's?", "No. A table shows only the rows of its own project, the ones the fixed pages already show the same person. Another organization's agent gets not_found for your project, as for a project that does not exist."),
+];
+
 fn faq(facts: &Facts) -> Vec<Value> {
     let known = Known::default();
     let mut out: Vec<Value> = ASKED
         .iter()
         .map(|(q, a)| json!({ "question": q, "answer": a }))
         .collect();
+    if facts.pages {
+        for (q, a) in ASKED_PAGES {
+            out.push(json!({ "question": q, "answer": a }));
+        }
+    }
     for advice in next::ADVICE {
         if !facts.forge && advice.code.starts_with("forge_") {
+            continue;
+        }
+        let of_pages = ["forge_view_", "forge_entry_", "forge_pages_"];
+        if !facts.pages && of_pages.iter().any(|p| advice.code.starts_with(p)) {
             continue;
         }
         let mut entry = json!({ "error": advice.code });
@@ -870,7 +900,11 @@ fn not_available(facts: &Facts) -> Vec<String> {
     let mut out: Vec<String> = vec![
         "No CLI is needed, and none is published unless the pairing document's cli.available is true.".into(),
         "No web page changes anything. A person reads, and only an agent acts, through this API.".into(),
-        "No generated or published page: studio.publish, studio.steer and entity.save are named by the catalog with offered false, and nothing grants them. The pages are fixed. To show a ticket's detail, set the ticket's fields: the ticket page shows them.".into(),
+        if facts.pages {
+            "No page with an action, and no published surface: studio.publish, studio.steer and entity.save are named by the catalog with offered false, and nothing grants them. What you can do is set a project's look and add one read-only board: the service Agent pages and the board. No script, markup, CSS, image, link, form or button of yours reaches a browser. To show a ticket's detail, set the ticket's fields: the ticket page shows them.".into()
+        } else {
+            "No generated or published page: studio.publish, studio.steer and entity.save are named by the catalog with offered false, and nothing grants them. The pages are fixed. To show a ticket's detail, set the ticket's fields: the ticket page shows them.".to_string()
+        },
         "No file tree and no file contents by API or page: read code with Git.".into(),
         "No pull requests, reviews or comments. A ticket and the merge queue take their place.".into(),
         "No ticket templates: every ticket has the default fields.".into(),

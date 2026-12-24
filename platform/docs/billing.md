@@ -101,7 +101,7 @@ Prototype, 22 December 2026, on an unmerged branch. The code compiles and is unt
 - **A build of trunk that flowd runs, prototype only.** With `build_store.flowd_builds` the build of trunk is an ordinary `ci` request under the agent whose work the commit is. It is billed as a CI run, and no `trunk-build` unit is billed. Stored bytes are metered as above.
 - **When the balance runs out, what canon settles. Deduced 22 December 2026.** No new build of trunk starts, so the store takes no new bytes. The source is rule 3 of [Collecting the advance](#collecting-the-advance): every later billable request is refused until the amount owed is paid. A build that already holds its price finishes and is billed, as the request that crosses zero does.
 - **When the balance runs out, what stays open for the owner.** Whether Platform may delete the bytes that are already there, and after how long. The `402` gate asks before a request starts, and stored bytes accrue with no request, so the debt for them has no bound. Canon has no rule for a debt that is never repaid. The safe default is what the code does: it deletes nothing for a missing balance, it goes on metering, and it goes on freeing the entries that no live commit uses. A tenant's bytes stay under the store's budget.
-- **Not metered.** A build's own temporary store and the build records.
+- **Not metered.** A build's own temporary store and the build records. The page documents and board entries of the forge's agent pages are not metered either (forge prototype plan, decision 22): no price exists for them, and every price is the owner's to set. Deduced 24 December 2026.
 
 ## Collecting the advance
 

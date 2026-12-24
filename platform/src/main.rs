@@ -401,6 +401,8 @@ async fn run_worker() -> BoxResult<()> {
         // A bad file stops the worker, so the API refuses to start.
         forge: ForgeConfig::from_env()?.map(Arc::new),
     };
+    // The catalog rows of the `pages` operations exist only with the `pages` block (owner decision 22).
+    next::set_pages(config.forge.as_ref().is_some_and(|f| f.pages().is_some()));
     // Dave's expired messages are deleted on a schedule, audited (`conversation_retention.rs`).
     if let (Some(d), Some(_)) = (&config.dave, &config.billing) {
         conversation_retention::spawn_sweep(
@@ -466,8 +468,11 @@ async fn run_api() -> BoxResult<()> {
     let open_rate = quota::OpenRouteRate::from_env()?;
     let push_rate = quota::PushRate::from_env()?;
     // The forge is off unless its file is named. The file is checked whole here, so a bad one stops the API at startup.
-    let forge = ForgeConfig::from_env()?.is_some();
+    let forge_file = ForgeConfig::from_env()?;
+    let forge = forge_file.is_some();
     next::set_forge(forge);
+    // The board's path and the `pages` rows of the catalog exist only with the `pages` block (owner decision 22).
+    next::set_pages(forge_file.as_ref().is_some_and(|f| f.pages().is_some()));
     // A bad pre-alpha setting stops the API at startup, as it stops the worker.
     pre_alpha::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.

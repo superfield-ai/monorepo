@@ -875,6 +875,10 @@ Deduced from the canon, and not decided by the owner:
 - A queue run is filed by the system actor `system:forge-queue`. It is billed to the tenant, and its usage row names the agent that entered the ticket. `platform/docs/billing.md` has one balance per tenant and an agent on every usage row.
 - Stored bytes are priced only by a price version an operator loads. `platform/docs/billing.md` leaves every price to the owner.
 
+Owner decision 23 December 2026: "include the ability for the agent to style the pages and extend components for the human to view and follow along." Deduced: an agent sets a project's look from fixed tokens and adds one read-only board from a closed set of components, through the API, behind a setting that is off by default. A person still only reads. The design and its limits are decision 22 of `docs/prototypes/forge-prototype-plan.md`. It ran on the development host's demo with no test.
+
+Open conflict, recorded 24 December 2026. `platform/docs/ui-scheme.md` says "Only the owner publishes or revokes", by the recovery key's proof. The decision above has the agent do the styling. Default taken: an agent session of the project's organization with the scope `git:write` publishes, with an audit row and no owner proof. The owner settles it by saying whether a publish needs the recovery key's proof.
+
 **What exists.** A prototype on an unmerged branch. It compiles, it has never run, and it is untested. It is off unless `PLATFORM_FORGE_CONFIG` names a configuration. No receipt from a protected flowd install exists, so nothing in it can turn green or land. `docs/prototypes/forge-hero-pass/coverage.md` says what each seam does. The features of the plan's section 6 are not filed in the plan store.
 
 ### Stage 4: CI and tasks as products, M3, M5, M6

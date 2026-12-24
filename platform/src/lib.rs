@@ -14,4 +14,5 @@ pub mod executors;
 // The forge (docs/prototypes/forge-prototype-plan.md). The executable reaches it through this crate and never declares it
 // as a module, so there is one copy, and a proof type with a private constructor is one the executable cannot forge.
 pub mod forge;
+pub mod surface_text;
 pub mod telemetry_catalog;

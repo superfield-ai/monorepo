@@ -46,6 +46,7 @@ use superfield_platform::forge::queue::{
 use superfield_platform::forge::tickets::{
     overlaps, CriterionAt, OpenTicket, PlanStore, Template, Ticket, TicketAt, WriteSet,
 };
+use superfield_platform::forge::views::{self, BoardView, Dress, PagesStore, ViewRefusal};
 use superfield_platform::forge::workflows::{
     HeldWorkflow, RegisteredWorkflow, WorkflowDigest, WorkflowRegistry,
 };
@@ -808,6 +809,12 @@ impl Forge {
                 };
                 let by = Command::new(&member, text(input, "key")).map_err(refusal)?;
                 self.set_cache_budget(&by, input)
+            }
+            // The look of a project's pages and its board (owner decision 22). The project is the caller's tenant's, as
+            // for every other operation: another tenant's project is `not_found`, the answer an unknown one gets.
+            op if op.starts_with("pages.") => {
+                let (project, member) = self.project(&who, project)?;
+                self.pages_op(op, &project, &member, input)
             }
             _ => {
                 let (project, member) = self.project(&who, project)?;
@@ -2075,8 +2082,9 @@ impl Forge {
             place: place.map_err(printable),
             overlaps: overlaps.map_err(printable),
         };
-        let html = pages::ticket_html(project.project, &rows).map_err(refusal)?;
-        Ok((200, json!({ "html": html })))
+        let dress = self.dress(&project);
+        let html = pages::ticket_html(project.project, &rows, dress.as_ref()).map_err(refusal)?;
+        Ok((200, json!({ "html": html, "sheet": dress.is_some() })))
     }
 
     fn page(&self, who: &Who, input: &Value) -> Result<Answer, Answer> {
@@ -2084,6 +2092,9 @@ impl Forge {
         who.address.as_ref().ok_or_else(dave::not_found)?;
         if text(input, "page") == pages::TICKET.id {
             return self.ticket_page(who, input);
+        }
+        if text(input, "page") == views::BOARD_PAGE {
+            return self.board_page(who, input);
         }
         let model = pages::page(text(input, "page")).ok_or_else(dave::not_found)?;
         let (project, _) = self.project(who, text(input, "project"))?;
@@ -2191,9 +2202,312 @@ impl Forge {
                 rows.store = Some(stats.map_err(printable));
             }
         }
+        nav.dress = self.dress(&project);
+        let sheet = nav.dress.is_some();
         let html = pages::html(model, &rows, &nav).map_err(refusal)?;
-        Ok((200, json!({ "html": html })))
+        Ok((200, json!({ "html": html, "sheet": sheet })))
     }
+
+    // ---- Agent pages: the look and the board (owner decision 22) ----
+
+    /// The store of page documents, or the refusal of a server whose forge file has no `pages` block.
+    fn pages_store(&self) -> Result<&PagesStore, Answer> {
+        self.config.pages().ok_or_else(|| {
+            (
+                501,
+                json!({ "error": "forge_pages_off", "owner": "platform",
+                    "detail": "this server's forge file has no pages block, so no project's look or board can be set" }),
+            )
+        })
+    }
+
+    /// How a project's fixed pages are dressed. `None` while the `pages` block is off: the pages are then the ones
+    /// they were. A live document that no longer passes the rules, or that cannot be read, gives the default look:
+    /// a fixed page never fails because of what an agent stored.
+    fn dress(&self, project: &ProjectRef) -> Option<Dress> {
+        let store = self.config.pages()?;
+        let live = store.live(project).ok().unwrap_or_default();
+        let checked = live
+            .live
+            .as_deref()
+            .and_then(|digest| store.version(project, digest).ok().flatten())
+            .and_then(|v| views::check(&v.document).ok());
+        Some(match checked {
+            Some(checked) => Dress {
+                look: checked.look,
+                set_by: live.last().map(|m| m.by.clone()),
+            },
+            None => Dress::default(),
+        })
+    }
+
+    /// One audit row of a `pages` command, written before the store changes. It names the agent, the project, the
+    /// digest and the idempotency key, and never the text of a document or an entry.
+    fn record_pages(
+        &self,
+        op: &str,
+        by: &Command,
+        project: &ProjectRef,
+        mut detail: Value,
+    ) -> Result<(), Answer> {
+        detail["tenant_id"] = json!(project.tenant.to_string());
+        detail["idempotency_key"] = json!(by.key());
+        detail["recorded"] = json!("before the page store was changed");
+        let row = AuditRow {
+            action: format!("forge.{op}"),
+            actor_id: format!("agent:{}", by.agent_id()),
+            actor_kind: ActorKind::Agent,
+            resource_type: "project".to_string(),
+            resource_id: project.project.to_string(),
+            detail: Some(detail),
+        };
+        self.connection()?
+            .transaction::<_, PgError>(|tx| row.write(tx))
+            .map_err(dave::pg)
+    }
+
+    /// Every `pages` operation of one project the caller may read. A command is an agent's (`Command::new` refuses a
+    /// browser), and the edge already required `git:write` for the three that store.
+    fn pages_op(
+        &self,
+        op: &str,
+        project: &ProjectRef,
+        member: &Member,
+        input: &Value,
+    ) -> Result<Answer, Answer> {
+        let store = self.pages_store()?;
+        let no = |r: ViewRefusal| (r.status, r.to_json());
+        let base = format!("/projects/{}", project.project);
+        let version_json = |v: &views::StoredVersion, live: &Option<String>| {
+            json!({ "digest": v.digest, "created_by": v.created_by, "created_at": v.created_at,
+                "live": live.as_deref() == Some(v.digest.as_str()) })
+        };
+        if input.get("key").is_none() {
+            let (after, limit) = paging(input);
+            let doc = match op {
+                "pages.read" => {
+                    let live = store.live(project).map_err(no)?;
+                    let stored = match live.live.as_deref() {
+                        Some(digest) => store.version(project, digest).map_err(no)?,
+                        None => None,
+                    };
+                    // What a page would do with the live document now.
+                    let state = match (&live.live, &stored) {
+                        (None, _) => json!({ "shown": false, "why": "no document is live: the fixed pages have the default look and the board page says there is no board" }),
+                        (Some(_), None) => json!({ "shown": false, "why": "the live version cannot be read from the store" }),
+                        (Some(_), Some(v)) => match views::check(&v.document) {
+                            Ok(checked) => json!({ "shown": true, "outline": checked.outline() }),
+                            Err(r) => json!({ "shown": false, "why": "the live document breaks a rule of today", "refusal": r.to_json() }),
+                        },
+                    };
+                    json!({
+                        "live": live.live,
+                        "set_by": live.last().map(|m| json!({ "by": m.by, "at": m.at, "from": m.from })),
+                        "document": stored.as_ref().map(|v| v.document.clone()),
+                        "state": state,
+                        "moves": live.moves.iter().take(10).map(|m| json!({ "at": m.at, "by": m.by, "from": m.from, "to": m.to })).collect::<Vec<_>>(),
+                        "pages": {
+                            "board": format!("{base}/{}", views::BOARD_PAGE),
+                            "preview": format!("{base}/{}?version=<digest>", views::BOARD_PAGE),
+                            "styled": pages::PAGES.iter().map(|p| format!("{base}/{}", p.id)).collect::<Vec<_>>(),
+                            "opened_by": "a person, in the paired browser. An agent's session does not open a page.",
+                        },
+                        "vocabulary": views::vocabulary(),
+                    })
+                }
+                "pages.versions" => {
+                    let live = store.live(project).map_err(no)?.live;
+                    let all = store.versions(project).map_err(no)?;
+                    let list = page_of(all, after, limit, |v| v.digest.as_str()).map_err(refusal)?;
+                    json!({ "versions": list.rows.iter().map(|v| version_json(v, &live)).collect::<Vec<_>>(),
+                        "live": live, "next": list.next })
+                }
+                "pages.version" => {
+                    let digest = text(input, "digest");
+                    let live = store.live(project).map_err(no)?.live;
+                    let v = store
+                        .version(project, digest)
+                        .map_err(no)?
+                        .ok_or_else(|| no(views::version_not_found(digest)))?;
+                    let mut doc = version_json(&v, &live);
+                    doc["document"] = v.document.clone();
+                    doc["preview"] = json!(format!("{base}/{}?version={}", views::BOARD_PAGE, v.digest));
+                    json!({ "version": doc })
+                }
+                "pages.entries" => {
+                    let mut all = store.entries(project).map_err(no)?;
+                    if let Some(topic) = input["topic"].as_str() {
+                        all.retain(|e| e.topic == topic);
+                    }
+                    let list = page_of(all, after, limit, |e| e.id.as_str()).map_err(refusal)?;
+                    json!({ "entries": list.rows.iter().map(views::StoredEntry::to_json).collect::<Vec<_>>(),
+                        "next": list.next })
+                }
+                _ => return Err(dave::not_found()),
+            };
+            return Ok((200, doc));
+        }
+        let by = Command::new(member, text(input, "key")).map_err(refusal)?;
+        let actor = format!("agent:{}", by.agent_id());
+        match op {
+            // A preview: every rule runs and nothing is stored, so nothing is recorded.
+            "pages.check" => {
+                let checked = views::check(&input["body"]).map_err(no)?;
+                Ok((200, json!({ "ok": true, "stored": false, "digest": checked.digest,
+                    "bytes": checked.canonical.len(), "would_draw": checked.outline() })))
+            }
+            "pages.put" => {
+                let checked = views::check(&input["body"]).map_err(no)?;
+                self.record_pages(op, &by, project, json!({ "digest": checked.digest }))?;
+                let (stored, created) = store.put(project, &checked, &actor).map_err(no)?;
+                Ok((if created { 201 } else { 200 }, json!({
+                    "digest": stored.digest, "created": created, "live": false,
+                    "created_by": stored.created_by, "created_at": stored.created_at,
+                    "would_draw": checked.outline(),
+                    "preview": format!("{base}/{}?version={}", views::BOARD_PAGE, stored.digest),
+                })))
+            }
+            "pages.publish" => {
+                // Both fields are named, so that a body that forgot one never takes the board down.
+                for field in ["digest", "expect_live"] {
+                    if input["body"].get(field).is_none() {
+                        return Err((422, json!({ "error": "forge_view_invalid", "detail": {
+                            "rule": "field_required", "path": format!("/{field}"), "got": "none",
+                            "allowed": "sha256: and 64 hex digits, or null" } })));
+                    }
+                }
+                let PublishBody { digest, expect_live } = body(input)?;
+                // A digest this project does not store is refused before anything is recorded.
+                if let Some(digest) = digest.as_deref() {
+                    if store.version(project, digest).map_err(no)?.is_none() {
+                        return Err(no(views::version_not_found(digest)));
+                    }
+                }
+                // A publish that would move nothing, or that names the wrong live digest, is answered from what
+                // is live now, and leaves no audit row: the row says a pointer was about to move. The store checks
+                // the same two things again under its lock.
+                let now = store.live(project).map_err(no)?.live;
+                if now == digest {
+                    return Ok((200, json!({
+                        "live": now, "previous": now, "changed": false,
+                        "board": format!("{base}/{}", views::BOARD_PAGE),
+                    })));
+                }
+                if now != expect_live {
+                    return Err((409, json!({ "error": "forge_view_live_moved",
+                        "detail": { "live": now, "expect_live": expect_live } })));
+                }
+                self.record_pages(op, &by, project, json!({ "digest": digest, "expect_live": expect_live }))?;
+                let done = store
+                    .publish(project, digest.as_deref(), expect_live.as_deref(), &actor)
+                    .map_err(no)?;
+                Ok((200, json!({
+                    "live": done.live, "previous": done.previous, "changed": done.changed,
+                    "board": format!("{base}/{}", views::BOARD_PAGE),
+                    "rollback": "pages.publish with digest set to previous and expect_live set to live",
+                })))
+            }
+            "pages.post_entry" => {
+                let fields = views::check_entry(&input["body"]).map_err(no)?;
+                self.record_pages(op, &by, project, json!({ "topic": fields.0 }))?;
+                let (entry, repeat) = store.post_entry(project, fields, &actor, by.key()).map_err(no)?;
+                Ok((if repeat { 200 } else { 201 }, json!({ "entry": entry.to_json(), "repeat": repeat,
+                    "shown": "at the next load of a live board that binds the topic" })))
+            }
+            _ => Err(dave::not_found()),
+        }
+    }
+
+    /// `/projects/<id>/board`: the live board, or with `version` a stored one that is not live. The rows of a table
+    /// are the reads the fixed pages make, for the same reader.
+    fn board_page(&self, who: &Who, input: &Value) -> Result<Answer, Answer> {
+        let store = self.config.pages().ok_or_else(dave::not_found)?;
+        let (project, _) = self.project(who, text(input, "project"))?;
+        let dress = self.dress(&project).unwrap_or_default();
+        let done = |view: &BoardView<'_>| {
+            let html = views::board_html(project.project, &dress, view);
+            Ok((200, json!({ "html": html, "sheet": true })))
+        };
+        let not_shown = |r: ViewRefusal| BoardView::NotShown(r.line());
+        let live = match store.live(&project) {
+            Ok(live) => live.live,
+            Err(r) => return done(&not_shown(r)),
+        };
+        let asked = input["query"]["version"].as_str().filter(|v| !v.is_empty());
+        let Some(digest) = asked.map(str::to_string).or(live.clone()) else {
+            return done(&BoardView::None);
+        };
+        let stored = match store.version(&project, &digest) {
+            Ok(Some(stored)) => stored,
+            // A version the reader asked for and this project does not store is no page.
+            Ok(None) if asked.is_some() => return Err(dave::not_found()),
+            Ok(None) => return done(&BoardView::NotShown("the live version cannot be read".into())),
+            Err(r) => return done(&not_shown(r)),
+        };
+        let checked = match views::check(&stored.document) {
+            Ok(checked) => checked,
+            Err(r) => return done(&not_shown(r)),
+        };
+        let Some(board) = checked.board.as_ref() else {
+            return done(&BoardView::None);
+        };
+        let mut rows = PageRows::default();
+        for entity in board.bound_entities() {
+            match entity.as_ref() {
+                "Branch" => {
+                    // The project's first repository, as the CODE page opens.
+                    let listed = match self.repositories(&project)?.into_iter().next() {
+                        Some(name) => self
+                            .code
+                            .branches(&RepoRef { tenant: project.tenant, name }, None, DEFAULT_ROWS)
+                            .map(|l| l.rows)
+                            .map_err(printable),
+                        None => Ok(Vec::new()),
+                    };
+                    rows.branches = Some(listed);
+                }
+                "Workflow" => {
+                    rows.workflows = Some(
+                        self.workflows(&project, None, DEFAULT_ROWS)
+                            .map(|(list, _)| list.rows.into_iter().map(|w| w.workflow).collect())
+                            .map_err(printable),
+                    );
+                }
+                "Run" => rows.runs = Some(Ok(self.runs(&project, None, DEFAULT_ROWS)?.rows)),
+                "Ticket" => {
+                    rows.tickets = Some(self.tickets(&project, None, DEFAULT_ROWS).map(|l| l.rows).map_err(printable));
+                }
+                "QueueEntry" => {
+                    rows.line = Some(self.plan(&project).and_then(|plan| plan.line(&project)).map_err(printable));
+                }
+                "Landing" => rows.landed = Some(Ok(self.landings(&project)?)),
+                "Question" => {
+                    rows.questions = Some(self.questions(&project, None).map(|l| l.rows).map_err(printable));
+                }
+                "CacheStats" => {
+                    let stats = self.config.build_store().and_then(|s| s.stats(project.tenant));
+                    rows.store = Some(stats.map_err(printable));
+                }
+                _ => {}
+            }
+        }
+        let entries = store.entries(&project).map_err(|r| r.line());
+        done(&BoardView::Board {
+            checked: &checked,
+            stored: &stored,
+            preview: live.as_deref() != Some(digest.as_str()),
+            entries,
+            rows: &rows,
+        })
+    }
+}
+
+/// The body of `pages.publish`. Both fields must be named, and each may be null.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishBody {
+    digest: Option<String>,
+    expect_live: Option<String>,
 }
 
 /// The stored half of a green run (`StoredGreen`).

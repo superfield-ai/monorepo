@@ -42,6 +42,7 @@
 //!     "root": "/data/forge-plans",
 //!     "ports": { "first": 27100, "count": 32 }
 //!   },
+//!   "pages": { "root": "/data/forge-pages" },
 //!   "projects": [
 //!     {
 //!       "project": "3f0c2b1e-8a43-4f6e-9f57-0c6b7f1f2a10",
@@ -96,6 +97,13 @@
 //! gate without one. `gate_by_queue_run` says instead that flowd's run of the candidate is the gate: Sharp runs none,
 //! and it needs `project_plans.flowd`. The two exclude each other.
 //!
+//! `pages` is optional (forge prototype plan, owner decision 22). With it an agent sets a project's look and one board
+//! through the `pages` operations, the fixed pages carry the look and a BOARD tab, and `/projects/<id>/board` exists
+//! (`views.rs`). `root` is an absolute directory that exists, inside the data volume, outside `repos`, `snapshots` and
+//! `artifacts`. Each project gets `<root>/<tenant id>/<project id>/`. Without the field the eight `pages` operations
+//! answer `forge_pages_off`, the catalog lists none of them, the board path is an unknown path, and every fixed page
+//! is the page it was before.
+//!
 //! `build_store` is optional. Without it no store is made, read, freed or metered. A project with `fills_build_store`
 //! is the one whose repository's trunk fills its tenant's store, and a tenant has at most one.
 //!
@@ -134,6 +142,7 @@ use super::project_plans::{PlanPrograms, ProjectPlans};
 use super::ReposRoot;
 use std::sync::Arc;
 use super::trunk_build::{StepReadSettings, TrunkJobs};
+use super::views::PagesStore;
 use super::workflows::WorkflowDigest;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
 
@@ -181,6 +190,16 @@ struct File {
     /// A plan service for every project the file does not name. Off without it.
     #[serde(default)]
     project_plans: Option<FileProjectPlans>,
+    /// Agent-styled pages and the board (owner decision 22). Off without it.
+    #[serde(default)]
+    pages: Option<FilePages>,
+}
+
+/// `pages`: where page documents and board entries are kept.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePages {
+    root: String,
 }
 
 /// `project_plans`: the programs, the folder and the ports of the plan services this worker starts.
@@ -491,6 +510,8 @@ pub struct ForgeConfig {
     build_store: Option<StoreSettings>,
     /// The plan services of the projects the file does not name (owner decision 15). `None` is off.
     project_plans: Option<ProjectPlans>,
+    /// The page documents and board entries (owner decision 22). `None` is off.
+    pages: Option<PagesStore>,
 }
 
 impl ForgeConfig {
@@ -659,12 +680,22 @@ impl ForgeConfig {
                 Some(ProjectPlans::new(settings))
             }
         };
+        let pages = file
+            .pages
+            .map(|p| PagesStore::checked(&p.root))
+            .transpose()?;
         Ok(ForgeConfig {
             symbol_selection: file.symbol_selection,
             projects,
             build_store,
             project_plans,
+            pages,
         })
+    }
+
+    /// The store of page documents and board entries, when the file has a `pages` block (owner decision 22).
+    pub fn pages(&self) -> Option<&PagesStore> {
+        self.pages.as_ref()
     }
 
     /// The build stores of this host. Without the setting every store call refuses.

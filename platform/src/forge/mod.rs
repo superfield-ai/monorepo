@@ -37,6 +37,7 @@
 //! | `platform-forge-ci-memory` | [`ci_memory`] |
 //! | `platform-forge-build-store` | [`build_cache`], [`build_store`], [`trunk_build`] |
 //! | `platform-forge-pages` | [`pages`] |
+//! | `platform-forge-agent-pages` (owner decision 22) | [`views`] |
 //! | the runtime setting of all of them | [`config`] |
 //!
 //! [`api`] lists the operations of plan section 4.10, and [`flow`] joins the seams.
@@ -61,6 +62,7 @@ pub mod project_plans;
 pub mod queue;
 pub mod tickets;
 pub mod trunk_build;
+pub mod views;
 pub mod workflows;
 
 /// The component that owes the missing piece (plan section 5, owner decision 11).

@@ -434,7 +434,82 @@ pub const OPERATIONS: &[ForgeOp] = &[
         Some("forge.cache.budget"),
         "Set the size of the tenant's build store. Needs an Idempotency-Key header.",
     ),
+    // Pages (owner decision 22): a project's look and its one board. Served only with the `pages` block of the forge's
+    // file; without it each answers `forge_pages_off` and the catalog lists none. A person reads, so every command is
+    // an agent's. Storing, publishing and posting need `git:write`: canon names no narrower authority an agent holds
+    // (`docs/prototypes/forge-prototype-plan.md`, decision 22, "Who publishes").
+    read(
+        "pages.read",
+        PAGES_AREA,
+        "/v1/projects/:id/pages",
+        "views::PagesStore::live",
+        None,
+        "The project's live page document with its digest and who set it, whether it is valid now, the page URLs, every limit and the whole vocabulary: style tokens, components, entities and entry fields.",
+    ),
+    read(
+        "pages.versions",
+        PAGES_AREA,
+        "/v1/projects/:id/pages/versions",
+        "views::PagesStore::versions",
+        None,
+        "The stored versions of the page document, newest first, each with its author, its time and whether it is live. Pages with limit and after.",
+    ),
+    read(
+        "pages.version",
+        PAGES_AREA,
+        "/v1/projects/:id/pages/versions/:digest",
+        "views::PagesStore::version",
+        None,
+        "One stored version of the page document, by its digest.",
+    ),
+    read(
+        "pages.entries",
+        PAGES_AREA,
+        "/v1/projects/:id/pages/entries",
+        "views::PagesStore::entries",
+        None,
+        "The board entries, newest first. Takes topic. Pages with limit and after.",
+    ),
+    command(
+        "pages.check",
+        PAGES_AREA,
+        "/v1/projects/:id/pages/check",
+        "views::check",
+        None,
+        Some("forge.pages.document"),
+        "Check a page document and store nothing: a preview. Answers the digest it would get and an outline of what would be drawn, or the rule and the path that failed. Needs an Idempotency-Key header.",
+    ),
+    command(
+        "pages.put",
+        PAGES_AREA,
+        "/v1/projects/:id/pages/versions",
+        "views::PagesStore::put",
+        GIT_WRITE,
+        Some("forge.pages.document"),
+        "Store a checked page document as a version. It is not live. The same content answers the same digest. Needs an Idempotency-Key header.",
+    ),
+    command(
+        "pages.publish",
+        PAGES_AREA,
+        "/v1/projects/:id/pages/live",
+        "views::PagesStore::publish",
+        GIT_WRITE,
+        Some("forge.pages.publish"),
+        "Move the live pointer to a stored digest, or to null for the fixed pages alone. It moves only from expect_live. An older digest rolls back. Needs an Idempotency-Key header.",
+    ),
+    command(
+        "pages.post_entry",
+        PAGES_AREA,
+        "/v1/projects/:id/pages/entries",
+        "views::PagesStore::post_entry",
+        GIT_WRITE,
+        Some("forge.pages.entry"),
+        "Append one board entry: topic, title, detail and state. The board shows it at its next load. Needs an Idempotency-Key header.",
+    ),
 ];
+
+/// The area of the operations that need the `pages` block of the forge's file (owner decision 22).
+pub const PAGES_AREA: &str = "pages";
 
 /// The operation with this id.
 pub fn operation(id: &str) -> Option<&'static ForgeOp> {

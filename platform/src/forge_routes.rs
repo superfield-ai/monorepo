@@ -20,6 +20,7 @@ use melt_http::{header, Request, Response, Router, StatusCode};
 use serde_json::{json, Map, Value};
 use superfield_platform::forge::api::{self, Effect, ForgeOp, Standing};
 use superfield_platform::forge::pages;
+use superfield_platform::forge::views;
 
 use crate::api_catalog::{identify, Caller};
 use crate::dave;
@@ -76,8 +77,15 @@ fn is_page(path: &str) -> bool {
     path.strip_prefix("/projects/")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(id, page)| {
-            uuid_shape(id).is_some() && (pages::page(page).is_some() || ticket_of(page).is_some())
+            uuid_shape(id).is_some()
+                && (pages::page(page).is_some() || ticket_of(page).is_some() || is_board(page))
         })
+}
+
+/// Whether a path segment after `/projects/<id>/` is the board's page. It is one only while the forge's file has a
+/// `pages` block (owner decision 22). Without it the path is an unknown one, as before.
+fn is_board(page: &str) -> bool {
+    page == views::BOARD_PAGE && crate::next::pages_on()
 }
 
 /// The ticket a page path names after `/projects/<id>/`: `tickets/<ticket>`, one segment of plain characters.
@@ -190,6 +198,16 @@ async fn read(api: Arc<Api>, op: &'static ForgeOp, req: Request) -> Response {
         }
         None => return bad("invalid_cursor"),
     }
+    // The entries of one topic.
+    if op.id == "pages.entries" {
+        match query(&req, "topic") {
+            Some(None) => {}
+            Some(Some(topic)) => {
+                input.insert("topic".into(), topic.into());
+            }
+            None => return bad("invalid_topic"),
+        }
+    }
     // A run's path names no project.
     if op.id == "ci.runs" {
         match query(&req, "project_id").flatten() {
@@ -247,7 +265,8 @@ async fn command(api: Arc<Api>, op: &'static ForgeOp, req: Request) -> Response 
     .await
 }
 
-/// `GET /projects/<id>/<code|ci|tickets|queue>`: one page for a paired browser that is a reader of the project.
+/// `GET /projects/<id>/<code|ci|tickets|queue>`, and `board` with the `pages` block: one page for a paired browser
+/// that is a reader of the project.
 async fn page(api: Arc<Api>, req: Request) -> Response {
     let missing = || melt_http::text(StatusCode::NOT_FOUND, "not found");
     // A path the auth layer did not let through as a page needed a session, and it is no page.
@@ -264,6 +283,8 @@ async fn page(api: Arc<Api>, req: Request) -> Response {
         "after",
         "commits_after",
         "questions_after",
+        // A stored version of the board that is not live, for a preview.
+        "version",
     ] {
         match query(&req, name) {
             Some(None) => {}
@@ -284,7 +305,7 @@ async fn page(api: Arc<Api>, req: Request) -> Response {
     let trace = dave::trace_of(&req);
     match dave::worker_doc(&api, "forge.page", &input, &trace).await {
         Some((200, doc)) => match doc["html"].as_str() {
-            Some(html) => document(html.to_string()),
+            Some(html) => document(html.to_string(), doc["sheet"] == true),
             None => melt_http::text(StatusCode::BAD_GATEWAY, "unavailable"),
         },
         // This browser is no longer the one an agent is paired with.
@@ -298,20 +319,34 @@ async fn page(api: Arc<Api>, req: Request) -> Response {
 }
 
 /// A page's response. The policy allows its own style and nothing else: no script, no form, no request and no frame.
-fn document(body: String) -> Response {
+/// `sheet` says the worker drew the page with Platform's one style sheet (owner decision 22, the `pages` block). The
+/// policy then names that sheet by its hash in place of `'unsafe-inline'`, so no other style and no `style`
+/// attribute applies. Without the block the header is the one it was.
+fn document(body: String, sheet: bool) -> Response {
+    static HASHED: std::sync::OnceLock<Option<header::HeaderValue>> = std::sync::OnceLock::new();
+    let hashed = HASHED
+        .get_or_init(|| header::HeaderValue::from_str(&views::content_security_policy()).ok())
+        .clone();
+    let policy = match (sheet, hashed) {
+        (false, _) => header::HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+        (true, Some(policy)) => policy,
+        // No policy that names the sheet could be made, so no style is allowed at all.
+        (true, None) => header::HeaderValue::from_static(
+            "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    };
     let mut res = http::Response::new(melt_http::full(body));
     let h = res.headers_mut();
     for (name, value) in [
         (header::CONTENT_TYPE, "text/html; charset=utf-8"),
         (header::CACHE_CONTROL, "no-store"),
-        (
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
-        ),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ] {
         h.insert(name, header::HeaderValue::from_static(value));
     }
+    h.insert(header::CONTENT_SECURITY_POLICY, policy);
     res
 }

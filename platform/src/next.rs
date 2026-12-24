@@ -114,6 +114,20 @@ pub const MANUAL: &[Manual] = &[
         forge: true,
     },
     Manual {
+        id: "pages.board",
+        method: "GET",
+        path: "/projects/{project_id}/board",
+        summary: "No call of yours: the person opens this page in the paired browser. It shows the live board inside a labelled frame, and loads again every 30 seconds. It is read-only.",
+        forge: true,
+    },
+    Manual {
+        id: "pages.board_preview",
+        method: "GET",
+        path: "/projects/{project_id}/board?version=<digest>",
+        summary: "No call of yours: the person opens this page to see a stored version that is not live. The page says PREVIEW, not live.",
+        forge: true,
+    },
+    Manual {
         id: "wait.retry",
         method: "SAME",
         path: "the same path",
@@ -133,6 +147,7 @@ pub fn follow(op: &str) -> &'static [Hint] {
         "projects.create" => &[
             Hint { op: "repos.create", when: "the project needs a repository" },
             Hint { op: "projects.attach_repository", when: "when the repository exists already" },
+            Hint { op: "pages.read", when: "to set the look of the project's pages, or add a board the person follows" },
         ],
         "repos.create" => &[
             Hint { op: "projects.attach_repository", when: "attach it to a project, or tickets cannot name its branches" },
@@ -169,6 +184,7 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "tickets.read", when: "one ticket with its fields, criteria and revision" },
             Hint { op: "queue.read", when: "which tickets wait to land" },
             Hint { op: "pages.open", when: "to show the person the tickets" },
+            Hint { op: "pages.read", when: "to add a board the person follows: it can show these tickets beside what you post" },
         ],
         "tickets.open" => &[
             Hint { op: "tickets.read", when: "read the ticket and its revision" },
@@ -246,6 +262,39 @@ pub fn follow(op: &str) -> &'static [Hint] {
             Hint { op: "requests.get", when: "one run, by its request_id" },
             Hint { op: "requests.logs", when: "its logs" },
             Hint { op: "queue.candidate", when: "whether a run can land a ticket" },
+        ],
+        // Owner decision 22: the look of the pages and the board a person follows.
+        "pages.read" => &[
+            Hint { op: "pages.check", when: "preview a document: it stores nothing and says what would be drawn, or the rule and path that failed" },
+            Hint { op: "pages.put", when: "store a checked document as a version" },
+            Hint { op: "pages.post_entry", when: "post what you are doing now: a live board shows it at its next load" },
+            Hint { op: "pages.versions", when: "the stored versions" },
+        ],
+        "pages.check" => &[
+            Hint { op: "pages.put", when: "store the document you checked: the same body" },
+        ],
+        "pages.put" => &[
+            Hint { op: "pages.publish", when: "make it live: digest is the one in this reply, expect_live is the live digest pages.read shows, or null" },
+            Hint { op: "pages.board_preview", when: "the person can look at it before it is live" },
+        ],
+        "pages.publish" => &[
+            Hint { op: "pages.board", when: "tell the person this URL" },
+            Hint { op: "pages.post_entry", when: "post an entry the board binds to" },
+            Hint { op: "pages.read", when: "read back what is live" },
+            Hint { op: "pages.versions", when: "the versions you can roll back to: publish the older digest, with expect_live set to the live one" },
+        ],
+        "pages.post_entry" => &[
+            Hint { op: "pages.entries", when: "read the entries back" },
+            Hint { op: "pages.post_entry", when: "the next entry: a new Idempotency-Key" },
+            Hint { op: "pages.board", when: "the person follows along here" },
+        ],
+        "pages.entries" => &[
+            Hint { op: "pages.post_entry", when: "post one more" },
+            Hint { op: "pages.read", when: "the live document that draws them" },
+        ],
+        "pages.versions" | "pages.version" => &[
+            Hint { op: "pages.publish", when: "make a stored digest live, or roll back to an older one" },
+            Hint { op: "pages.read", when: "what is live now" },
         ],
         "cache.stats" => &[Hint { op: "cache.set_budget", when: "set the size of the build store" }],
         "cache.set_budget" => &[Hint { op: "cache.stats", when: "what the store holds" }],
@@ -488,8 +537,27 @@ pub const ADVICE: &[Advice] = &[
     a("authentication_unavailable", "The server could not check the token just now.", &[h("wait.retry", "send the call again")], None),
     a("internal", "The server failed.", &[h("wait.retry", "send the call again")], Some(HOST)),
     // ---- What the pre-alpha does not have: generated surfaces and Dave (owner decisions 1 and 20) ----
-    a("capability_not_offered", "The capability is named by the registry and has nothing behind it here. studio.publish, studio.steer and entity.save are not available in this pre-alpha. The pages of this pre-alpha are fixed: CODE, CI, TICKETS, one ticket, and QUEUE. No generated or published surface exists (forge prototype plan, owner decision 1), and nothing you call turns one on.",
-      &[h("tickets.edit", "to show a ticket's problem, criteria, test_plan, handoff, risk and touchpoints: set them as the ticket's fields"), h("tickets.read", "read back what the page will show"), h("pages.ticket", "the person reads them on the ticket's page")], None),
+    a("capability_not_offered", "The capability is named by the registry and has nothing behind it here. studio.publish, studio.steer and entity.save are not available in this pre-alpha. The pages CODE, CI, TICKETS, one ticket, and QUEUE are fixed, and no published surface with an action exists (forge prototype plan, owner decision 1). Where this server has agent pages, you set a project's look and add one read-only board with the pages operations (owner decision 22): they need neither capability.",
+      &[h("pages.read", "the look and the board you can set, with the whole vocabulary, where this server has agent pages"), h("tickets.edit", "to show a ticket's problem, criteria, test_plan, handoff, risk and touchpoints: set them as the ticket's fields"), h("tickets.read", "read back what the page will show"), h("pages.ticket", "the person reads them on the ticket's page")], None),
+    // ---- Agent pages (owner decision 22) ----
+    a("forge_pages_off", "This server has no pages block in its forge file, so no project's look or board can be set here. The fixed pages work.",
+      &[h("pages.open", "the person reads the fixed pages")], Some(HOST)),
+    a("forge_view_invalid", "The page document breaks a rule. Nothing was stored. detail holds the rule, the path as a JSON pointer, what was found there and what is allowed.",
+      &[h("pages.read", "the allowed style tokens, components, props, entities and limits"), h("pages.check", "send the fixed document: a check stores nothing")], None),
+    a("executable_content", "A string or a key could carry markup, a script or a remote address: detail.path names it, and detail.refused_in_text lists what no text may hold. Nothing was stored. A page shows text only: no HTML, no script, no CSS, no image and no link of yours ever reaches a browser.",
+      &[h("pages.read", "what a text may hold"), h("pages.check", "send plain text and check again")], None),
+    a("forge_view_too_large", "The page document is over 64 KB.", &[h("pages.check", "send a shorter one")], None),
+    a("forge_view_not_found", "This project stores no version with that digest.",
+      &[h("pages.versions", "the digests this project stores"), h("pages.put", "store the document first")], None),
+    a("forge_view_live_moved", "The live pointer is not where expect_live says: another call moved it. detail.live is where it is now. Nothing changed.",
+      &[h("pages.read", "what is live now"), h("pages.publish", "send it again with expect_live set to that digest")], None),
+    a("forge_view_versions_full", "The project holds 200 versions, and each of them was live.", &[h("pages.versions", "the stored versions")], Some(HOST)),
+    a("forge_entry_invalid", "A field of the board entry breaks its rule. detail names the field and the rule. Nothing was stored.",
+      &[h("pages.read", "the fields of an entry and their limits"), h("pages.post_entry", "send the fixed entry")], None),
+    a("forge_pages_rate_limited", "Too many publishes or posts for this project in one minute. detail.retry_after_secs says how long to wait.",
+      &[h("wait.retry", "send it again after that many seconds, with the same Idempotency-Key")], None),
+    a("forge_pages_busy", "Another write of this project's pages is under way.", &[h("wait.retry", "send the call again")], None),
+    a("forge_pages_store_failed", "The server could not read or write its page store.", &[h("wait.retry", "send the call again")], Some(HOST)),
     a("unknown_capability", "The pinned registry has no capability of this name.",
       &[h("catalog.get", "the capabilities this server names, each with offered true or false")], None),
     a("dave_unavailable", "Dave is not available in this pre-alpha deployment: no model provider is configured, and nothing you call configures one. You need no conversation to work here. The pages of this pre-alpha are fixed: CODE, CI, TICKETS, one ticket, and QUEUE. No generated or published surface exists (forge prototype plan, owner decision 1), and nothing you call turns one on.",
@@ -595,7 +663,11 @@ fn fields(schema: &Value) -> Value {
                         .as_object()
                         .map(|p| p.keys().map(String::as_str).collect())
                         .unwrap_or_default();
-                    format!("object with {}", inner.join(", "))
+                    if inner.is_empty() {
+                        "object".to_string()
+                    } else {
+                        format!("object with {}", inner.join(", "))
+                    }
                 }
                 Value::String(t) => t.clone(),
                 other => other.to_string(),
@@ -615,6 +687,10 @@ fn fields(schema: &Value) -> Value {
 pub fn step(hint: &Hint, known: &Known<'_>, forge: bool) -> Option<Value> {
     if let Some(m) = MANUAL.iter().find(|m| m.id == hint.op) {
         if m.forge && !forge {
+            return None;
+        }
+        // The board's page exists only with the `pages` block.
+        if m.id.starts_with("pages.board") && !pages_on() {
             return None;
         }
         return Some(json!({
@@ -796,4 +872,16 @@ pub fn set_forge(on: bool) {
 
 pub fn forge_on() -> bool {
     FORGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say once, at start, whether the forge's file has a `pages` block in this process (owner decision 22).
+pub fn set_pages(on: bool) {
+    PAGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether agent-styled pages and the board are on. Off, the catalog lists no `pages` operation and no hint names one.
+pub fn pages_on() -> bool {
+    PAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
