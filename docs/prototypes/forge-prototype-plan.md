@@ -59,6 +59,9 @@ Sharp is how the forge wins. Every forge feature uses Sharp where Sharp can do t
     - **Not metered.** No price exists for a page document, and `platform/docs/billing.md` leaves every price to the owner.
     - **Not done.** The Vamp checks, the accessibility check and the two-width browser proof that `ui-scheme.md` asks of a published surface were not run for a board. No real browser loaded a styled page in the demo run. The accent colors are Platform's own pick, at a contrast of 6 to 1 or more: canon names no ratio.
 23. **What is built next.** Owner, 23 December 2026: "let's do your 4 open items next, and add that UI engine as a fifth one." The order is in `forge-build-checklist.md`, "Next, in order": Sharp in the queue with many agents, CI memory, the build cache, CI isolation in FastEnv, the UI engine.
+24. **CI memory is Sharp's trace, not remembered runs.** Owner, 24 December 2026: "The platform CI memory, doesn't need to remember runs. It needs to have a trace from sharp of what changed and waht needs to run." Also: "With sharp we also need to allow the user to define boundaries that trigger changes which are outside the AST of teh program. For example, the user may say that whenever a json file changes, or a separate python (or wahtever) program's source changes, it walks the rust program's AST from an entry point." And: "We don't have a way to understand this graph unless the user points this out and flags it. In the future we may invent ways of identifying this for the user, but for now we will require an artifact from them with these optional maps." The owner called the two-week shadow sample "arbitrary" the same day.
+    - **What it replaces.** Step 3 of section 4.6 ("remember") and the predictions by declared inputs are not the forge's CI memory. Their code stays, off, and nothing in the forge depends on it. Steps 1 and 2 of section 4.6 are the feature.
+    - **Deduced, not decided by the owner.** The map is one file in the project's repository, read from trunk, so that a ticket cannot narrow its own checks. A changed file that no map entry and no Sharp rule places still runs every check. A map entry only adds checks to a run, never removes one. Each run stores Sharp's trace: what changed, what it reached, which checks ran and why.
 
 ## 4. The products
 
@@ -144,6 +147,8 @@ Sharp is agent version control on Git's own formats (`crates/sharp/README.md`). 
 - **The design is not policy.** Chapters 6 and 7 are proposals. The engineering strategy remains the adopted policy, and it says features merge serially.
 
 ### 4.6 CI memory, built on Sharp
+
+**Owner decision 24 (24 December 2026) changes this section.** CI memory is steps 1 and 2 below, plus the owner's map of boundaries outside the program's syntax tree. Step 3, the predictions by declared inputs and the two-week sample are no part of the forge's CI memory. They stay below as the record of what was built before the decision.
 
 CI memory answers one question for every check: can this change alter this check's result?
 
