@@ -1,6 +1,7 @@
-//! `sharp compose-candidate`: [`crate::forge::compose_candidate`] for a queue that may not link Sharp.
+//! `sharp compose-candidate`: [`crate::forge::compose_candidate`] for a queue that may not link Sharp
+//! (`docs/git-backed-design.md` §2.4).
 
-// Plan: sharp-forge-compose-candidate and ctl-serial-queue-for-hosted-plan (forge plan §4.5 "Division")
+// Plan: sharp-forge-compose-candidate and ctl-serial-queue-for-hosted-plan (`docs/prototypes/forge-prototype-plan.md` §4.5, "Division")
 // Intent: forgectl owns the queue and Sharp only merges. ctl links no Sharp crate (`scripts/product-deps.toml`),
 //         so it runs this verb and reads one JSON report.
 // Approach: the request comes on stdin. Its answers are the queue's own record, by term. Sharp needs the three

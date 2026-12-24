@@ -566,7 +566,7 @@ fn refusal(report: &land::GateReport, trunk_fails: bool) -> String {
     if trunk_fails {
         why.push_str(". Trunk alone fails too");
     }
-    // `tsc` prints `src/a.ts(3,7): error TS2554: ...` on stdout.
+    // `tsc` prints `<file>(3,7): error TS2554: ...` on stdout.
     for line in report.stdout.iter().flat_map(|s| s.lines()) {
         if line.contains("): error TS") {
             why.push_str("\n");

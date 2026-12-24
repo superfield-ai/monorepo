@@ -1,4 +1,5 @@
-//! The trace of a pushed commit: what changed, what it reaches, and which checks must run.
+//! The trace of a pushed commit: what changed, what it reaches, and which checks must run
+//! (the verb `ci-trace` of `docs/git-backed-design.md` §10).
 //!
 //! Plan: forge prototype plan section 4.6 and owner decision 24 (`docs/prototypes/forge-prototype-plan.md`).
 //! Intent: CI memory is this trace. Nothing is remembered from an earlier run. A caller that holds a bare
