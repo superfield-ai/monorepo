@@ -195,7 +195,7 @@ pub fn refusals(
 // Approach: `run_hook` asks `forge::code::trunk_rule` (library) for each update, beside `refusals`. It also refuses
 //           Sharp's own refs. `prepare_plain_push` tells Git to hide them, and a repository made before the forge was
 //           on may lack that setting.
-// Status: implemented, compile only, untested. It adds nothing unless the worker set `FORGE_TRUNK_ENV`.
+// Status: implemented and tested (`platform/tests/forge_landing.rs`). It adds nothing unless the worker set `FORGE_TRUNK_ENV`.
 /// Every reason the forge refuses these updates. `exists` answers whether the repository holds a ref now.
 fn forge_refusals(updates: &[Update], trunk: &str, exists: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();

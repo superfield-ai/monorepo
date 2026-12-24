@@ -1502,10 +1502,10 @@ impl Forge {
     //           needs, as flowd resolves it now. `ProtectedGreen::prove` then verifies the receipt again. The remote is
     //           asked whether the landing can happen before ctl is told of it. ctl admits on its own second proof, a
     //           pass that it reads from flowd, and then the remote's trunk moves by compare-and-swap.
-    // Status: implemented, compile only, untested. No protected flowd exists on any host, so no receipt verifies and
-    //         every landing is refused. The two moves are not one transaction: when the second fails after the first,
-    //         the same command with the same key finishes it while the receipt is fresh. `finish_landing` finishes it
-    //         at any later time.
+    // Status: implemented, and tested by `platform/tests/forge_landing.rs` with a flowd that is no install. No protected
+    //         flowd exists on any host, so no receipt verifies and every landing is refused there. The two moves
+    //         are not one transaction: when the second fails after the first, the same command with the same key
+    //         finishes it while the receipt is fresh. `finish_landing` finishes it at any later time.
     /// The proof that the run `request_id` made `commit_oid` green. Any doubt is a refusal.
     fn protected_green(
         &self,
@@ -1743,7 +1743,7 @@ impl Forge {
     //           the green. The stored receipt verifies again under today's keys, as of that moment. ctl says that its own
     //           trunk took the candidate on a pass of flowd's. The remote's trunk is still where that landing found it.
     //           Then the same compare-and-swap runs. Only the age of the receipt is not asked about again.
-    // Status: implemented, compile only, untested. An agent asks for it. Nothing asks by itself.
+    // Status: implemented and tested (`platform/tests/forge_landing.rs`). An agent asks for it. Nothing asks by itself.
     /// Finish the landing of `ticket`'s candidate that was cut off between the two trunks. It begins none.
     fn finish_landing(
         &self,
@@ -1867,7 +1867,7 @@ impl Forge {
     // Intent: a finished landing is on record with the kind of receipt behind it, so a page and an agent can show an
     //         unprotected one as unprotected.
     // Approach: one audit row after both trunks moved. `queue.landings` and the QUEUE page read these rows.
-    // Status: implemented, compile only, untested. A landing whose row cannot be written has still landed, and the
+    // Status: implemented and tested (`platform/tests/forge_landing.rs`). A landing whose row cannot be written has still landed, and the
     //         command answers the storage error.
     /// Record that `ticket`'s candidate `oid` is on both trunks. Answers what the record says of the run's selection.
     fn record_landed(
@@ -1908,8 +1908,33 @@ impl Forge {
                 "selection": selection,
             })),
         };
+        // A repeat of a landing finds it done and answers it again. It is one landing, so it has one row: `queue.landings`
+        // and the QUEUE page would list it once for each repeat otherwise. The lock makes two repeats at once see one another.
+        let (project_id, tenant_id) = (project.project.to_string(), project.tenant.to_string());
         self.connection()?
-            .transaction::<_, PgError>(|tx| row.write(tx))
+            .transaction::<_, PgError>(|tx| {
+                tx.query(
+                    "select pg_advisory_xact_lock(hashtextextended('forge.queue.landed:' || $1, 0))::text",
+                    &[Some(&project_id)],
+                )?;
+                let held = tx.query(
+                    "select 1 from audit_log
+                     where action = 'forge.queue.landed' and resource_type = 'project' and resource_id = $1
+                       and result = 'allowed' and detail->>'tenant_id' = $2 and detail->>'ticket' = $3
+                       and detail->>'trunk_oid' = $4
+                     limit 1",
+                    &[
+                        Some(&project_id),
+                        Some(&tenant_id),
+                        Some(&clip(ticket, 256)),
+                        Some(oid),
+                    ],
+                )?;
+                if held.rows.is_empty() {
+                    row.write(tx)?;
+                }
+                Ok(())
+            })
             .map_err(dave::pg)?;
         Ok(selection)
     }
