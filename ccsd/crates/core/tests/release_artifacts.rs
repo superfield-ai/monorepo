@@ -92,7 +92,8 @@ fn s(p: &Path) -> &str {
 
 /// `ccsd-ctl artifacts sbom` over the workspace `Cargo.lock`, with `extra`.
 fn sbom(out: &Path, extra: &[&str]) {
-    let lock = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../../Cargo.lock");
+    let lock = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../../Cargo.lock");
     let mut args = vec!["artifacts", "sbom", "--lock", s(&lock), "--out", s(out)];
     args.extend(extra);
     let o = ctl(&args);
@@ -202,9 +203,11 @@ fn the_genuine_set_is_accepted_and_each_defect_is_refused_by_name() {
 #[test]
 fn the_sbom_command_names_the_program_and_holds_exactly_the_listed_packages() {
     let root = tempfile::tempdir().unwrap();
-    let lock =
-        std::fs::read_to_string(Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../../Cargo.lock"))
-            .unwrap();
+    let lock = std::fs::read_to_string(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("../../../Cargo.lock"),
+    )
+    .unwrap();
     let ring = lock
         .split("name = \"ring\"\nversion = \"")
         .nth(1)

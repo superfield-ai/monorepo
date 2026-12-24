@@ -1316,8 +1316,12 @@ sed -n 's/^ccsd-seal-service: public key //p' "$state/seal-service.log" > "$stat
 "#,
         ctl = ctl.display(),
         socket = socket.display(),
-        broker = &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker").unwrap().leak(),
-        seal = &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service").unwrap().leak(),
+        broker = &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+            .unwrap()
+            .leak(),
+        seal = &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+            .unwrap()
+            .leak(),
     )
 }
 
@@ -1702,7 +1706,9 @@ impl GuideHost {
         };
         let socket = dir.path().join("core.sock");
         program(&bin.join("melt"), &melt_stand_in(&socket, &ctl));
-        let shipped = Path::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak()).parent().unwrap();
+        let shipped = Path::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
+            .parent()
+            .unwrap();
         let path = format!(
             "{}:{}:{}:/usr/bin:/bin",
             bin.display(),
@@ -2379,7 +2385,10 @@ fn the_guides_move_takes_a_software_sealed_store_to_the_seal_service_and_leaves_
     );
     program(
         &bin.join("melt"),
-        &melt_stand_in(&host.socket(), Path::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())),
+        &melt_stand_in(
+            &host.socket(),
+            Path::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak()),
+        ),
     );
     let fill = |text: String| {
         text.replace("__HOST_DIR__/ccsd/core.sock", &socket)
