@@ -153,7 +153,7 @@ fn http(port: u16, method: &str, path: &str, bearer: Option<&str>, body: &str) -
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
     let raw = format!(
-        "{method} {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n{auth}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{auth}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     s.write_all(raw.as_bytes()).unwrap();

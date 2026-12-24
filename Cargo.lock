@@ -2344,14 +2344,18 @@ dependencies = [
  "forge-core",
  "forge-flowd",
  "forge-flowd-client",
+ "forge-flowd-proto-grpc",
  "forge-flowd-protocol",
  "forge-git",
  "forge-sandbox",
  "forge-workflow",
  "forgectl",
  "libc",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-stream",
+ "tonic",
 ]
 
 [[package]]

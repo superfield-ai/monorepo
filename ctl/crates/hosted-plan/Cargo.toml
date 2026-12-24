@@ -29,3 +29,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 # The tests put a real in-process flowd behind the gate that `force-close` asks. Dev-only, as in forgectl.
 forge-flowd = { path = "../flowd" }
 libc = "0.2"
+# `examples/landing_test_flowd.rs`: the flowd that platform/tests/forge_landing.rs starts as a process, because Platform
+# links no ctl crate.
+forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
+rustls = { version = "0.23", features = ["ring"] }
+tokio-stream = "0.1"
+tonic = { version = "0.12", features = ["tls"] }

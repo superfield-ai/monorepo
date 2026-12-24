@@ -9,7 +9,8 @@ description = "Hosted entry point for Superfield repositories and workloads"
 # fastenv's org VM tests with `cargo test -p`, so a change to any of them selects these tests
 # (ci/affected-packages.py). `scripts/ci-gates.sh` fails when a test builds a package not named here.
 [package.metadata.ci]
-builds = ["ccsd-core", "melt-cli", "fastenv", "fastenv-cli"]
+# tests/forge_landing.rs starts ctl's programs as processes. Platform links none of them.
+builds = ["ccsd-core", "melt-cli", "fastenv", "fastenv-cli", "forge-ci", "forge-hosted-plan", "forgectl"]
 # Run-time reads: tests/dave.rs runs ../blueprint/engine/serve.ts, src/engine_promotion.rs reads
 # research-program.md and thresholds.json, and tests/hosted_owner_repos_dataset.rs runs the harness on the owner-repos
 # set. blueprint/ is a lane that selects no Cargo package, so these select it.

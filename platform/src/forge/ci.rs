@@ -207,8 +207,8 @@ impl RunRow {
 //           and the clock of now. So a key taken away, a stale receipt, a developer receipt or another commit refuses
 //           at the landing, even when the run was green before. The executable is another crate, so it can ask for a
 //           proof and can never make one. `queue::MergeEngine::land` and `queue::MergeQueue::admit` take it.
-// Status: implemented, compile only, untested. No protected flowd is installed on any host yet, so no receipt passes
-//         and every landing is refused in practice.
+// Status: implemented, and tested by `platform/tests/forge_landing.rs` with a flowd that is no install. No
+//         protected flowd is installed on any host yet, so no receipt passes and every landing is refused in practice.
 /// Proof that one run is green by a protected receipt, for one commit of one project under one workflow. It is not
 /// `Clone`: one proof is for one landing.
 #[derive(Debug)]
@@ -380,7 +380,7 @@ impl ProtectedGreen {
 // Approach: Platform writes this record into the append-only audit log after it proved the green and before it asks ctl
 //           to land. Later it is Platform's own word that this very landing began in time. It is no green: `prove_begun`
 //           still needs the receipt, and `queue.finish_landing` still needs ctl to say that it landed the candidate.
-// Status: implemented, compile only, untested. A landing from before this record existed has none, and it is refused.
+// Status: implemented and tested (`platform/tests/forge_landing.rs`). A landing from before this record existed has none, and it is refused.
 /// One landing that began.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BegunLanding {

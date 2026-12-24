@@ -344,7 +344,7 @@ pub fn trunk_of(dir: &Path) -> Result<Trunk, ForgeError> {
 //           already push, and a push can never delete trunk to create it again.
 //           A queue landing does not go through `receive-pack`. It is the compare-and-swap of
 //           `queue::SharpEngine::land`, and it holds a `ProtectedGreen` for the very commit it moves trunk to.
-// Status: implemented and wired, compile only, untested. Off for every repository the forge does not name.
+// Status: implemented, wired and tested (`platform/tests/forge_landing.rs`). Off for every repository the forge does not name.
 /// What is trying to move a ref.
 #[derive(Debug, Clone, Copy)]
 pub enum RefMover<'a> {

@@ -87,6 +87,8 @@ fn run() -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("bind {addr}: {e}"))?;
+        // The bound address: with `--listen 127.0.0.1:0` the caller learns the port here.
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
         eprintln!("flowd_platform_executor: listening on {addr}, resumed {resumed} operation(s)");
         serve(adapter, listener).await;
         Ok(())
