@@ -70,6 +70,7 @@ Sharp is how the forge wins. Every forge feature uses Sharp where Sharp can do t
     - **Deduced: the landing.** A selective run lands a candidate only when its trace was measured from the trunk the candidate sits on, and only while the setting is on. The landing's record says `selective` and names the trace's digest.
     - **Deduced, and a departure from canon: the setting.** One setting of a project turns selection on, `prototype_select_checks`, off by default. `docs/engineering-strategy.md`, "Symbol-level merge runs", says symbol selection gates a merge only after the owner approves a shadow report. No report was approved. The departure follows from this decision and from the owner's word "arbitrary" for the sample. It is prototype only.
     - **Deduced: a full run on request.** `force_full_run` on a run request runs every check. The trace then says `forced_full_run`.
+25. **The prototype branch is on `main`.** Owner, 24 December 2026: "once you finish the next build I want you to merge this whole branch onto main". It landed that day as a fast-forward of `main` to `ba8a68522`, after the fast gate passed on that commit. The Hero Pass rule leaves such a branch unmerged, and the owner's instruction overrides it for this branch. No test of the forge code was run. Every forge setting stays off by default.
 
 ## 4. The products
 
