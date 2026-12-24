@@ -564,3 +564,275 @@ fn merge_feature_gate_starts_a_stopped_flowd_before_connecting() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `build-output-owned-by-worktree`: the real binary, a repo with one
+/// mergeable feature `a`, a scratch `HOME` whose build root and ledger no other
+/// test shares, and worktrees that build under it.
+struct Builds {
+    root: PathBuf,
+    repo: PathBuf,
+    xdg: PathBuf,
+}
+
+impl Drop for Builds {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Builds {
+    fn new(name: &str) -> Builds {
+        let root = std::env::temp_dir().join(format!(
+            "forgectl-merge-builds-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(
+            root.join("home/.gitconfig"),
+            "[user]\n\tname = t\n\temail = t@t\n",
+        )
+        .unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -qb main && git commit -q --allow-empty -m init",
+        );
+        sh(
+            &repo,
+            "git checkout -qb feature/a && echo a > a.txt && git add -A && git commit -qm a \
+             && git checkout -q main",
+        );
+        let (socket, _) = start_scratch_flowd_granting(&["merge-feature"], None);
+        let xdg = xdg_config_home_for(&socket);
+        let builds = Builds { root, repo, xdg };
+        for args in [
+            vec![
+                "add-feature",
+                "a",
+                "work",
+                "feature/a",
+                "--acceptance-criteria",
+                "it works",
+            ],
+            vec![
+                "complete-checklist-item",
+                "a",
+                "legacy-acceptance-criteria",
+                "legacy-1",
+                "--evidence",
+                "tested",
+            ],
+            vec!["sync-branch", "a"],
+            vec!["set-ci", "a", "--green", "true", "--executed", "1"],
+        ] {
+            builds.ok(&args);
+        }
+        builds
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        support::forgectl()
+            .current_dir(&self.repo)
+            .arg("--db")
+            .arg(self.root.join("proj.plan"))
+            .args(args)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env_remove("FORGECTL_AGENT")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(o.status.success(), "{args:?}: {said}");
+        said
+    }
+
+    /// A worktree of the repo on a new branch, or on `feature/a`.
+    fn worktree(&self, name: &str, branch: &str) -> PathBuf {
+        let tree = self.root.join("trees").join(name);
+        let new = if branch == "feature/a" { "" } else { "-b" };
+        sh(
+            &self.repo,
+            &format!("git worktree add -q {} {new} {branch}", tree.display()),
+        );
+        tree
+    }
+
+    fn build_dir(&self, name: &str) -> PathBuf {
+        let dir = self.root.join("home/tmp/monorepo-ci-user").join(name);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("target/artifact"), "x").unwrap();
+        dir
+    }
+
+    fn register(&self, worktree: &Path, dir: &Path) -> std::process::Output {
+        self.run(&[
+            "build-output",
+            "register",
+            "--worktree",
+            worktree.to_str().unwrap(),
+            dir.to_str().unwrap(),
+        ])
+    }
+
+    fn ledger(&self) -> Vec<forge_core::build_output::OwnerRecord> {
+        let path = self
+            .root
+            .join("home/tmp/superfield-worktrees/repo/build-outputs.jsonl");
+        forge_core::build_output::read_ledger(&path).unwrap()
+    }
+
+    /// What the landing said about `dir`, one item per line.
+    fn reasons(said: &str, dir: &Path) -> Vec<String> {
+        let start = format!("  build output {}: ", dir.display());
+        said.lines()
+            .filter_map(|l| l.strip_prefix(&start))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[test]
+fn register_worktree_names_the_branchs_feature_or_the_worktree_and_refuses_a_foreign_path() {
+    let b = Builds::new("register");
+    let adhoc = b.worktree("adhoc-1", "adhoc/one");
+    let of_a = b.worktree("wt-a", "feature/a");
+    let (adhoc_dir, a_dir) = (b.build_dir("adhoc-1"), b.build_dir("wt-a"));
+    assert!(b.register(&adhoc, &adhoc_dir).status.success());
+    assert!(b.register(&of_a, &a_dir).status.success());
+    let records = b.ledger();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].feature, "worktree-adhoc-1");
+    assert_eq!(records[0].worktree.as_deref(), Some(adhoc.as_path()));
+    assert_eq!(records[0].owner, adhoc.display().to_string());
+    assert_eq!(records[0].dir, adhoc_dir);
+    assert_eq!(records[1].feature, "a");
+    assert_eq!(records[1].worktree, None);
+    assert_eq!(records[1].dir, a_dir);
+
+    // Again: exit 0, and the records are as they were.
+    assert!(b.register(&adhoc, &a_dir).status.success());
+    assert_eq!(b.ledger(), records);
+
+    // Another repo, a dir inside a worktree, a plain dir, and no dir at all.
+    let other = b.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    sh(&other, "git init -qb main");
+    let inside = adhoc.join("sub");
+    let plain = b.root.join("plain");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    let dir = b.build_dir("refused");
+    for path in [other, inside, plain, b.root.join("absent")] {
+        let o = b.register(&path, &dir);
+        assert_eq!(o.status.code(), Some(6), "{}: {o:?}", path.display());
+        assert_eq!(b.ledger(), records, "{}", path.display());
+    }
+}
+
+/// Defeat run: remove the `release_landed` call from the `--no-push` arm of
+/// `merge-feature`, and the landed feature's dir stays.
+#[test]
+fn a_single_landing_frees_its_dir_and_a_gone_worktrees_dir_and_keeps_a_live_ones() {
+    let b = Builds::new("landing");
+    let (landed_tree, gone_tree, live_tree) = (
+        b.worktree("wt-a", "feature/a"),
+        b.worktree("gone", "adhoc/gone"),
+        b.worktree("live", "adhoc/live"),
+    );
+    let (landed, gone, live) = (
+        b.build_dir("wt-a"),
+        b.build_dir("gone"),
+        b.build_dir("live"),
+    );
+    for (tree, dir) in [
+        (&landed_tree, &landed),
+        (&gone_tree, &gone),
+        (&live_tree, &live),
+    ] {
+        assert!(b.register(tree, dir).status.success());
+    }
+    sh(
+        &b.repo,
+        &format!("git worktree remove {}", gone_tree.display()),
+    );
+
+    let said = b.ok(&["merge-feature", "a", "--no-push"]);
+    assert!(!landed.exists(), "the landed feature's dir: {said}");
+    assert!(!gone.exists(), "the gone worktree's dir: {said}");
+    assert!(live.join("target/artifact").exists(), "{said}");
+    assert_eq!(
+        Builds::reasons(&said, &landed),
+        vec!["freed 1 bytes"],
+        "{said}"
+    );
+    assert_eq!(
+        Builds::reasons(&said, &gone),
+        vec!["freed 1 bytes"],
+        "{said}"
+    );
+    let kept = Builds::reasons(&said, &live);
+    assert_eq!(kept.len(), 1, "{said}");
+    assert!(kept[0].starts_with("kept: its worktree"), "{said}");
+    let left = b.ledger();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].dir, live);
+}
+
+/// A tree that this user cannot delete: a read-only directory deeper than
+/// `PATH_MAX`, so no `chmod` by path reaches it.
+#[test]
+fn a_dir_that_cannot_be_removed_whole_changes_no_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Builds::new("partial");
+    let tree = b.worktree("wt-a", "feature/a");
+    let dir = b.build_dir("wt-a");
+    assert!(b.register(&tree, &dir).status.success());
+    let chain = |base: &Path| (0..15).fold(base.to_path_buf(), |p, _| p.join("d".repeat(200)));
+    let deep = chain(&dir.join("cache"));
+    std::fs::create_dir_all(&deep).unwrap();
+    let locked = chain(&b.root.join("half")).join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("file"), "x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::rename(b.root.join("half"), deep.join("half")).unwrap();
+
+    let landing = b.run(&["merge-feature", "a", "--no-push"]);
+    let again = b.run(&["build-output", "release"]);
+    let records = b.ledger();
+    let artifact_left = dir.join("target/artifact").exists();
+    // Bring the deep half back within reach, so the scratch dir can go.
+    std::fs::rename(deep.join("half"), b.root.join("half")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let said = String::from_utf8_lossy(&landing.stdout).into_owned();
+    assert!(landing.status.success(), "{landing:?}");
+    let reasons = Builds::reasons(&said, &dir);
+    assert_eq!(reasons.len(), 1, "{said}");
+    assert!(
+        reasons[0].starts_with("freed 1 bytes, kept its record: 1 path(s) could not be removed"),
+        "{said}"
+    );
+    assert!(
+        reasons[0].contains(deep.join("half").to_str().unwrap()),
+        "{said}"
+    );
+    assert!(!artifact_left, "what can go is gone");
+    assert_eq!(records.len(), 1, "the record stays");
+    assert_eq!(again.status.code(), Some(0), "{again:?}");
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("could not be removed"),
+        "{again:?}"
+    );
+}

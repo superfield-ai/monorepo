@@ -1,0 +1,45 @@
+# ccsd isolation install plan. Run as root. ccsd-ctl never runs these.
+# It changes no sysctl. Review each line first.
+
+# core-service-uids: two separate users, no login
+groupadd --system ccsd
+groupadd --system ccsd-svc
+useradd --system --no-create-home --shell /usr/sbin/nologin -g ccsd ccsd
+useradd --system --no-create-home --shell /usr/sbin/nologin -g ccsd-svc ccsd-svc
+
+# store-dir-owner-mode and socket-dir-owner-mode: core owns both
+install -d -o ccsd -g ccsd -m 0700 /srv/ccsd/store
+install -d -o ccsd -g ccsd -m 0755 /srv/ccsd/sock
+# Every directory above both belongs to root or ccsd, and only a sticky one
+# may be group or other writable.
+
+# socket-file-mode: the socket stays in the core-owned directory. If one is
+# left over, it must be owned by core with no access for other users:
+#   chmod 0660 /srv/ccsd/sock/ccsd.sock
+
+# restricted-mounts: the store and socket directories sit on a nosuid,nodev,noexec mount.
+# Add a line like this to /etc/fstab for a dedicated filesystem or tmpfs, then mount it:
+#   tmpfs /srv/ccsd/sock tmpfs nosuid,nodev,noexec,mode=0755,uid=ccsd 0 0
+# The store needs a disk filesystem mounted with: nosuid,nodev,noexec
+
+# no-writable-executables: every program ccsd runs belongs to root, nobody else
+# writes it, and every directory above it belongs to root too
+chown root:root /usr/libexec/ccsd/ccsd /usr/libexec/ccsd/ccsd-audit-shipper
+chmod 0755 /usr/libexec/ccsd/ccsd /usr/libexec/ccsd/ccsd-audit-shipper
+
+# memory-locking, core-dumps-disabled, no-capabilities: systemd unit lines for ccsd
+#   [Service]
+#   User=ccsd
+#   LimitMEMLOCK=infinity
+#   LimitCORE=0
+#   CapabilityBoundingSet=
+#   AmbientCapabilities=
+#   NoNewPrivileges=yes
+#   ReadWritePaths=/srv/ccsd/store /srv/ccsd/sock
+#   ExecStart=/usr/libexec/ccsd/ccsd --profile hardened --service-uid <uid of ccsd-svc> --store /srv/ccsd/store --socket /srv/ccsd/sock/ccsd.sock
+
+# egress-launcher: children run under fastenv-ns, already built by this repository.
+# Install it as root at /usr/local/libexec/fastenv/fastenv-ns (see crates/fastenv docs).
+
+# Then verify as the core user:
+#   sudo -u ccsd ccsd-ctl install check --service-uid <uid of ccsd-svc> --store-dir /srv/ccsd/store --socket /srv/ccsd/sock/ccsd.sock

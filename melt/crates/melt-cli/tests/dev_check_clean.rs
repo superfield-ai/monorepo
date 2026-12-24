@@ -156,11 +156,10 @@ fn a_process_and_a_socket_of_a_removed_melt_dev_root_are_still_found() {
     let process = Held::naming(&root);
     let socket = root.join("s.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    let bound = format!("melt dev check-clean: leftover socket {}", socket.display());
     let (code, output) = base.check();
     assert_eq!(code, Some(1), "{output}");
     assert!(says(&output, &leftover_root(&root)), "{output}");
-    assert!(says(&output, &bound), "{output}");
+    assert!(says(&output, &socket_at(&socket)), "{output}");
 
     // The root is gone and the process and the bound socket stay.
     fs::remove_dir_all(&root).unwrap();
@@ -168,11 +167,77 @@ fn a_process_and_a_socket_of_a_removed_melt_dev_root_are_still_found() {
     assert_eq!(code, Some(1), "{output}");
     assert!(!output.contains("leftover runtime root"), "{output}");
     assert!(says(&output, &names_root(&process, &root)), "{output}");
-    assert!(says(&output, &bound), "{output}");
+    assert!(says(&output, &socket_lost(&socket)), "{output}");
 
     drop((process, listener));
     let (code, output) = base.check();
     assert_eq!(code, Some(0), "{output}");
+}
+
+/// The line for a socket whose file is at `path`.
+fn socket_at(path: &Path) -> String {
+    format!("melt dev check-clean: leftover socket {}", path.display())
+}
+
+/// The line for a socket bound at `path` whose file is not there and was not found.
+fn socket_lost(path: &Path) -> String {
+    format!("{} (its file was moved or removed)", socket_at(path))
+}
+
+/// Bind as CCSD does (`bind_private_group` in `ccsd/crates/peercred/src/lib.rs`): in a private directory beside
+/// `path`, then renamed to it. The kernel's table keeps the first name, which is returned.
+fn bind_private(path: &Path, n: u32) -> (UnixListener, PathBuf) {
+    let private = path.parent().unwrap().join(format!(".b1.{n}"));
+    fs::create_dir(&private).unwrap();
+    let bound = private.join("s");
+    let listener = UnixListener::bind(&bound).unwrap();
+    fs::rename(&bound, path).unwrap();
+    fs::remove_dir(&private).unwrap();
+    (listener, bound)
+}
+
+#[test]
+fn a_socket_renamed_after_its_bind_is_named_by_the_path_it_has_now() {
+    let _alone = alone();
+    let base = Base::new();
+    let root = base.dir("melt-dev-0badf00d", true);
+    fs::create_dir(root.join("d")).unwrap();
+    let (core, inner) = (root.join("c.sock"), root.join("d/i.sock"));
+    let (_core, core_bound) = bind_private(&core, 0);
+    let (_inner, inner_bound) = bind_private(&inner, 1);
+    let (code, output) = base.check();
+    assert_eq!(code, Some(1), "{output}");
+    for path in [&core, &inner] {
+        assert!(says(&output, &socket_at(path)), "{output}");
+    }
+    assert!(!output.contains("/.b1."), "{output}");
+
+    // Only the first one's file goes. Its socket is still bound and still reported, by the name the kernel has.
+    fs::remove_file(&core).unwrap();
+    let (code, output) = base.check();
+    assert_eq!(code, Some(1), "{output}");
+    assert!(says(&output, &socket_lost(&core_bound)), "{output}");
+    assert!(says(&output, &socket_at(&inner)), "{output}");
+
+    fs::remove_dir_all(&root).unwrap();
+    let (code, output) = base.check();
+    assert_eq!(code, Some(1), "{output}");
+    assert!(says(&output, &socket_lost(&core_bound)), "{output}");
+    assert!(says(&output, &socket_lost(&inner_bound)), "{output}");
+}
+
+#[test]
+fn two_sockets_bound_at_one_path_are_both_reported() {
+    let _alone = alone();
+    let base = Base::new();
+    let path = base.dir("melt-dev-0badf00d", true).join("s.sock");
+    let _first = UnixListener::bind(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let _second = UnixListener::bind(&path).unwrap();
+    let (code, output) = base.check();
+    assert_eq!(code, Some(1), "{output}");
+    assert!(says(&output, &socket_at(&path)), "{output}");
+    assert!(says(&output, &socket_lost(&path)), "{output}");
 }
 
 /// The cgroup subtree delegated to this user. The test fails by name where there is none: it never passes and never

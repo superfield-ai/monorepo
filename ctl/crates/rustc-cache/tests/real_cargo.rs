@@ -107,6 +107,8 @@ fn build_args(
         // cargo calls; a test measures its own builds, never the outer run's.
         .env_remove("FORGE_RUSTC_CACHE_EVENTS")
         .env_remove("FORGE_RUSTC_CACHE_REMAP")
+        // An outer build may turn linking off; a test says so itself.
+        .env_remove("FORGE_RUSTC_CACHE_RESTORE")
         .env_remove("RUSTC_WORKSPACE_WRAPPER");
     if let Some(s) = store {
         c.env("FORGE_RUSTC_CACHE_DIR", s);
@@ -728,17 +730,20 @@ fn second_worktree_added(name: &str, envs: &[(&str, &str)]) -> (u64, u64, Run) {
     (added, first, second)
 }
 
+/// Each library is linked. Its `.rmeta` is a private copy, because cargo
+/// needs one output with a new time and a linked file's time is shared
+/// (`rustc-cache-restore-changes-files-a-linker-reads`).
 #[test]
-fn a_second_worktree_adds_under_ten_percent_of_the_first_and_reports_links() {
+fn a_second_worktree_links_every_library_and_adds_under_a_third_of_the_first() {
     let (added, first, second) = second_worktree_added("added-link", &[]);
     assert_eq!(second.misses.len(), 0, "misses {:?}", second.misses);
     eprintln!("second worktree added {added} of {first} bytes");
     assert!(
-        added * 10 < first,
+        added * 3 < first,
         "the second worktree added {added} bytes of {first}"
     );
     assert!(
-        second.restored.reflink + second.restored.hardlink > 0 && second.restored.copy == 0,
+        second.restored.reflink + second.restored.hardlink >= 3 && second.restored.copy <= 3,
         "restore methods: {:?}",
         second.restored
     );
@@ -1051,5 +1056,97 @@ fn a_changed_build_script_output_misses_and_path_keying_does_not_cross_dirs() {
         "path keying crossed dirs: {:?}",
         b.hits
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- rustc-cache-restore-changes-files-a-linker-reads ----
+
+/// `workspace`, with a build script in `core` that runs in every build dir.
+/// Cargo then holds a file newer than anything the store has, so a restored
+/// library is fresh only if the restore gave it a time of its own.
+fn workspace_with_build_script(ws: &Path) {
+    workspace(ws);
+    write(&ws.join("core/build.rs"), "fn main() {}\n");
+}
+
+/// Every file cargo's `deps` directory holds, with its modification time.
+fn times(target: &Path) -> std::collections::BTreeMap<PathBuf, std::time::SystemTime> {
+    std::fs::read_dir(target.join("debug/deps"))
+        .unwrap()
+        .flatten()
+        .map(|e| (e.path(), e.metadata().unwrap().modified().unwrap()))
+        .collect()
+}
+
+/// Build again and require that cargo ran no compiler at all.
+fn assert_fresh(ws: &Path, target: &Path, store: &Path) {
+    let r = build_args(ws, target, Some(store), &[], &["-v"]);
+    let said = String::from_utf8_lossy(&r.out.stderr);
+    assert!(
+        said.contains("Fresh fcore") && !said.contains("Running `"),
+        "cargo did not find {} fresh:\n{said}",
+        target.display()
+    );
+    assert!(r.hits.is_empty() && r.misses.is_empty() && r.passes.is_empty());
+}
+
+/// A second build dir restored from the store changes no time in the first,
+/// and both stay fresh.
+#[test]
+fn a_restore_changes_no_time_in_another_build_dir_and_both_stay_fresh() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = scratch("two-dirs");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace_with_build_script(&ws);
+    build(&ws, &dir.join("t0"), Some(&store), &[]);
+    let (t1, t2) = (dir.join("t1"), dir.join("t2"));
+    let one = build(&ws, &t1, Some(&store), &[]);
+    assert_eq!(one.hits, vec!["fcore", "fleaf", "futil"]);
+    let before = times(&t1);
+    // Every entry was last used long ago, as far as eviction knows.
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(9000);
+    for e in forge_rustc_cache::evict::entries(&store) {
+        let meta = std::fs::File::open(e.dir.join("meta.json")).unwrap();
+        meta.set_modified(long_ago).unwrap();
+    }
+    let two = build(&ws, &t2, Some(&store), &[]);
+    assert_eq!(two.hits, vec!["fcore", "fleaf", "futil"]);
+    if two.restored.hardlink > 0 {
+        let ino = |t: &Path| std::fs::metadata(find_rlib(t, "fcore")).unwrap().ino();
+        assert_eq!(ino(&t1), ino(&t2), "the library is one inode in both dirs");
+    }
+    assert_eq!(before, times(&t1), "the second restore changed a time");
+    let entries = forge_rustc_cache::evict::entries(&store);
+    assert_eq!(entries.len(), 3);
+    for e in entries {
+        assert!(e.last_use > long_ago, "a restore is a use: {e:?}");
+    }
+    assert_fresh(&ws, &t2, &store);
+    assert_fresh(&ws, &t1, &store);
+    assert_eq!(run_app(&t1), "49");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A dependency compiled again next to restored dependents: the dependents'
+/// stored files are older than it, and the build is still fresh afterwards.
+#[test]
+fn dependents_restored_after_a_recompiled_dependency_are_fresh() {
+    let dir = scratch("evicted-dep");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    build(&ws, &dir.join("t0"), Some(&store), &[]);
+    for shard in std::fs::read_dir(store.join("entries")).unwrap().flatten() {
+        for e in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            let meta = std::fs::read_to_string(e.path().join("meta.json")).unwrap();
+            if meta.contains("\"crate_name\":\"fcore\"") {
+                std::fs::remove_dir_all(e.path()).unwrap();
+            }
+        }
+    }
+    let t1 = dir.join("t1");
+    let r = build(&ws, &t1, Some(&store), &[]);
+    assert_eq!(r.misses, vec!["fcore"]);
+    assert_eq!(r.hits, vec!["fleaf", "futil"]);
+    assert_fresh(&ws, &t1, &store);
     let _ = std::fs::remove_dir_all(&dir);
 }

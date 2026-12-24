@@ -10,6 +10,15 @@
 //! the dir is freed only once every member is merged or abandoned. A dir with no record is never touched: it is reported
 //! as unowned. A feature missing from the plan is not "merged", so it is kept.
 //!
+//! A worktree whose branch belongs to no plan feature owns its dir itself
+//! (`build-output-owned-by-worktree`): the record's `worktree` names it, and
+//! the dir is freed only once [`worktree_gone`] finds no trace of it.
+//!
+//! In use also means mounted: [`dir_in_use`] reads every process's mountinfo,
+//! since a container shows its open files under the mount point (`/target`),
+//! not under the host path. A dir that cannot be removed whole loses what can
+//! go, and its record stays ([`Outcome::Partial`]).
+//!
 //! A completing feature's release passes [`release_keeping`] a keeper that
 //! moves the dir's logs out first (`build_logs`).
 //!
@@ -44,6 +53,12 @@ pub struct OwnerRecord {
     /// without it, so the old format reads and writes unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
+    /// The worktree that owns the dir, when its branch belongs to no plan
+    /// feature. `feature` is then `worktree-<name>`, which no plan feature
+    /// has, so a forgectl that predates this field keeps the dir. A ledger
+    /// line without it reads as before, and one is written without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
     pub dir: PathBuf,
     /// A worktree path, or `ci-user:<name>`.
     pub owner: String,
@@ -101,8 +116,13 @@ pub enum Outcome {
     KeptActive,
     /// The feature is not in the plan.
     KeptUnknownFeature,
-    /// A process has a file open under the dir.
+    /// The worktree that owns the dir exists, or git still lists it.
+    KeptWorktree(PathBuf),
+    /// A process has a file open under the dir, or a mount of it.
     KeptInUse,
+    /// Everything that could be removed is gone. These paths are left, each
+    /// with its error, and the record stays.
+    Partial(Vec<(PathBuf, String)>),
     /// The dir has no ledger record. Never touched.
     Unowned,
     /// The record named a dir that no longer exists. The record is dropped.
@@ -118,8 +138,8 @@ pub struct Line {
     pub dir: PathBuf,
     pub feature: Option<String>,
     pub outcome: Outcome,
-    /// Bytes under the dir when it was freed (or would be, on a dry run).
-    /// Zero for every other outcome.
+    /// Bytes freed (or that would be, on a dry run). Zero for every outcome
+    /// but [`Outcome::Freed`] and [`Outcome::Partial`].
     pub bytes: u64,
 }
 
@@ -154,6 +174,56 @@ fn open_up_and_measure(dir: &Path, chmod: bool) -> u64 {
         }
     }
     total
+}
+
+/// Delete `path` whole: a file, a symlink itself, or a tree. The production
+/// remover of [`Probe::remove`]. `remove_dir_all` never follows a symlink.
+pub fn remove_path(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Remove everything under `path`, and `path`, that `remove` can. Returns the
+/// paths left, each with its error. `remove` stops at its first error, so a
+/// directory it fails on is taken child by child. A directory of which nothing
+/// could go is named once, not once per child.
+fn remove_what_can_go(path: &Path, remove: Remover) -> Vec<(PathBuf, String)> {
+    let failed = match remove(path) {
+        Ok(()) => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => e.to_string(),
+    };
+    let whole = |why| vec![(path.to_path_buf(), why)];
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return whole(failed);
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return whole(failed);
+    };
+    let children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut left = Vec::new();
+    let mut untouched = 0;
+    for child in &children {
+        let below = remove_what_can_go(child, remove);
+        if below.first().is_some_and(|(p, _)| p == child) {
+            untouched += 1;
+        }
+        left.extend(below);
+    }
+    if left.is_empty() {
+        // The children are gone, so only the directory itself can be left.
+        return match remove(path) {
+            Ok(()) => Vec::new(),
+            Err(e) => whole(e.to_string()),
+        };
+    }
+    if children.len() > 1 && untouched == children.len() {
+        return whole(failed);
+    }
+    left
 }
 
 /// Read the ledger. A missing file is an empty ledger. A malformed line is an error.
@@ -291,10 +361,129 @@ pub fn register(ledger: &Path, build_root: &Path, mut record: OwnerRecord) -> Re
     write_ledger(ledger, &records)
 }
 
-/// Whether any process has a file, cwd or root open under `dir`, read from `/proc`.
+/// [`register`] for a dir that may have an owner already: a record of the dir
+/// is returned and the ledger is not written.
+pub fn register_if_absent(
+    ledger: &Path,
+    build_root: &Path,
+    mut record: OwnerRecord,
+) -> Result<Option<OwnerRecord>, String> {
+    record.dir = checked_dir(&record.dir, build_root)?;
+    let _lock = lock_ledger(ledger)?;
+    let mut records = read_ledger(ledger)?;
+    if let Some(at) = records.iter().position(|r| r.dir == record.dir) {
+        return Ok(Some(records.swap_remove(at)));
+    }
+    records.push(record);
+    write_ledger(ledger, &records)?;
+    Ok(None)
+}
+
+/// Whether no trace is left of `worktree`, the owner of the build dir `dir`:
+/// its path does not exist, and no `<common>/worktrees/*/gitdir` entry names
+/// it. Entries are matched by directory name, against the worktree's and the
+/// build dir's: a build dir is named after its worktree wherever that lies, so
+/// a live worktree of the same name elsewhere may be building in it. Anything
+/// that cannot be read, other than by not existing, counts as a trace.
+pub fn worktree_gone(worktree: &Path, dir: &Path, common_dir: &Path) -> bool {
+    use std::io::ErrorKind::NotFound;
+    if !worktree.is_absolute()
+        || !std::fs::symlink_metadata(worktree).is_err_and(|e| e.kind() == NotFound)
+    {
+        return false;
+    }
+    let entries = match std::fs::read_dir(common_dir.join("worktrees")) {
+        Ok(entries) => entries,
+        // git removes the directory with its last entry. A common dir that is
+        // itself absent answers nothing.
+        Err(e) => return e.kind() == NotFound && common_dir.is_dir(),
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let text = match std::fs::read_to_string(entry.path().join("gitdir")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(_) => return false,
+        };
+        // The entry reads `<worktree>/.git`.
+        let name = Path::new(text.trim()).parent().and_then(Path::file_name);
+        if name.is_none() || name == worktree.file_name() || name == dir.file_name() {
+            return false;
+        }
+    }
+    true
+}
+
+/// One mount of a mountinfo file: `major:minor`, the path inside that
+/// filesystem that is mounted, and where it is mounted.
+struct Mount {
+    device: String,
+    root: PathBuf,
+    point: PathBuf,
+}
+
+/// The mounts of a `/proc/<pid>/mountinfo` text (proc_pid_mountinfo(5)):
+/// `<id> <parent> <major:minor> <root> <mount point> ...`.
+fn mounts(text: &[u8]) -> Vec<Mount> {
+    text.split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|b| *b == b' ').skip(2);
+            Some(Mount {
+                device: String::from_utf8_lossy(fields.next()?).into_owned(),
+                root: unescape(fields.next()?),
+                point: unescape(fields.next()?),
+            })
+        })
+        .collect()
+}
+
+/// A mountinfo path: space, tab, newline and backslash are `\ooo`, in octal.
+fn unescape(field: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        let octal = (field[i] == b'\\')
+            .then(|| field.get(i + 1..i + 4))
+            .flatten()
+            .and_then(|d| std::str::from_utf8(d).ok())
+            .and_then(|d| u8::from_str_radix(d, 8).ok());
+        out.push(octal.unwrap_or(field[i]));
+        i += if octal.is_some() { 4 } else { 1 };
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+/// Where `dir` lies: the device of the filesystem that holds it, and its path
+/// inside that filesystem. `None` when no mount holds it, or when something is
+/// mounted at or under it: a delete would go through that mount.
+fn place_of(dir: &Path, own: &[Mount]) -> Option<(String, PathBuf)> {
+    if own.iter().any(|m| m.point.starts_with(dir)) {
+        return None;
+    }
+    // The last of the deepest mounts: a later mount hides an earlier one.
+    let holder = own
+        .iter()
+        .filter(|m| dir.starts_with(&m.point))
+        .max_by_key(|m| m.point.components().count())?;
+    let inside = dir.strip_prefix(&holder.point).ok()?;
+    Some((holder.device.clone(), holder.root.join(inside)))
+}
+
+/// Whether any process has a file, cwd or root open under `dir`, or has `dir`
+/// or a dir under it mounted anywhere, read from `/proc`.
 pub fn dir_in_use(dir: &Path) -> bool {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
+    dir_in_use_in(Path::new("/proc"), dir)
+}
+
+fn dir_in_use_in(proc: &Path, dir: &Path) -> bool {
+    let Ok(procs) = std::fs::read_dir(proc) else {
         // Cannot see processes: assume in use, never free blind.
+        return true;
+    };
+    let own = std::fs::read(proc.join("self/mountinfo")).unwrap_or_default();
+    let Some((device, inside)) = place_of(dir, &mounts(&own)) else {
+        // Cannot tell a mount of the dir from another: assume in use.
         return true;
     };
     for p in procs.flatten() {
@@ -303,6 +492,20 @@ pub fn dir_in_use(dir: &Path) -> bool {
             continue;
         }
         let base = p.path();
+        match std::fs::read(base.join("mountinfo")) {
+            Ok(text) => {
+                if mounts(&text)
+                    .iter()
+                    .any(|m| m.device == device && m.root.starts_with(&inside))
+                {
+                    return true;
+                }
+            }
+            // The mounts of a running process are hidden: assume the worst. Any
+            // other error is a process that has ended or is a zombie.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return true,
+            Err(_) => {}
+        }
         for link in ["cwd", "root", "exe"] {
             if let Ok(t) = std::fs::read_link(base.join(link)) {
                 if t.starts_with(dir) {
@@ -332,54 +535,57 @@ pub fn dir_in_use(dir: &Path) -> bool {
     false
 }
 
-/// Why `dir` is unsafe to free, or `None` when [`checked_dir`] accepts it.
-fn unsafe_path(dir: &Path, build_root: &Path) -> Option<String> {
-    checked_dir(dir, build_root).err()
+/// Deletes one path whole, or fails.
+pub type Remover<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+
+/// The questions a release asks, and the two things it does to a dir.
+pub struct Probe<'a> {
+    /// The plan's view of a feature.
+    pub state: &'a dyn Fn(&str) -> FeatureState,
+    /// Whether no trace is left of the worktree (first) that owns the dir
+    /// (second): [`worktree_gone`] in production.
+    pub worktree_gone: &'a dyn Fn(&Path, &Path) -> bool,
+    /// Whether a process uses a dir: [`dir_in_use`] in production.
+    pub in_use: &'a dyn Fn(&Path) -> bool,
+    /// Runs right before a dir is deleted, after every guard has passed, with
+    /// the canonical path the delete will use. It moves out what must outlive
+    /// the dir and returns the bytes it moved. When it fails the dir stays and
+    /// so does its record. A dry run never calls it.
+    pub keep_first: &'a dyn Fn(&OwnerRecord, &Path) -> Result<u64, String>,
+    /// [`remove_path`] in production.
+    pub remove: Remover<'a>,
 }
 
-/// [`release_keeping`] with nothing to keep: `forgectl build-output release`.
+/// Which records a release considers. The others are left alone, unreported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Select<'a> {
+    All,
+    /// The records that name this feature, batch or member.
+    Named(&'a str),
+    /// The records a worktree owns.
+    WorktreeOwned,
+}
+
+impl Select<'_> {
+    fn takes(&self, r: &OwnerRecord) -> bool {
+        match self {
+            Select::All => true,
+            Select::Named(id) => r.names(id),
+            Select::WorktreeOwned => r.worktree.is_some(),
+        }
+    }
+}
+
+/// Release the outputs `select` names, and report each of `also_check` that
+/// has no record as unowned. `dry_run` reports what would be freed and changes
+/// nothing.
 pub fn release(
     ledger: &Path,
     build_root: &Path,
-    feature: Option<&str>,
+    select: Select,
     also_check: &[PathBuf],
-    state: &dyn Fn(&str) -> FeatureState,
-    in_use: &dyn Fn(&Path) -> bool,
+    probe: &Probe,
     dry_run: bool,
-) -> Result<Vec<Line>, String> {
-    release_keeping(
-        ledger,
-        build_root,
-        feature,
-        also_check,
-        state,
-        in_use,
-        dry_run,
-        &|_, _| Ok(0),
-    )
-}
-
-/// Release the outputs of `feature` (or of every feature, when `None`), and
-/// report each of `also_check` that has no record as unowned.
-///
-/// `state` answers the plan's view of a feature. `in_use` answers whether a
-/// process has a file open under a dir ([`dir_in_use`] in production).
-/// `dry_run` reports what would be freed and changes nothing.
-///
-/// `keep` runs right before a dir is deleted, after every guard has passed,
-/// with the canonical path the delete will use. It moves out what must outlive
-/// the dir and returns the bytes it moved. When it fails the dir stays and so
-/// does its record. A dry run never calls it.
-#[allow(clippy::too_many_arguments)]
-pub fn release_keeping(
-    ledger: &Path,
-    build_root: &Path,
-    feature: Option<&str>,
-    also_check: &[PathBuf],
-    state: &dyn Fn(&str) -> FeatureState,
-    in_use: &dyn Fn(&Path) -> bool,
-    dry_run: bool,
-    keep_first: &dyn Fn(&OwnerRecord, &Path) -> Result<u64, String>,
 ) -> Result<Vec<Line>, String> {
     let _lock = lock_ledger(ledger)?;
     let records = read_ledger(ledger)?;
@@ -388,7 +594,7 @@ pub fn release_keeping(
     let mut known: BTreeSet<PathBuf> = BTreeSet::new();
     for r in records {
         known.insert(r.dir.clone());
-        if feature.is_some_and(|f| !r.names(f)) {
+        if !select.takes(&r) {
             keep.push(r);
             continue;
         }
@@ -408,18 +614,19 @@ pub fn release_keeping(
             keep.push(r.clone());
             continue;
         }
-        match r.state(state) {
-            FeatureState::Active => {
-                line(Outcome::KeptActive);
-                keep.push(r.clone());
-                continue;
-            }
-            FeatureState::Unknown => {
-                line(Outcome::KeptUnknownFeature);
-                keep.push(r.clone());
-                continue;
-            }
-            FeatureState::Finished => {}
+        let kept = match &r.worktree {
+            Some(w) if (probe.worktree_gone)(w, &r.dir) => None,
+            Some(w) => Some(Outcome::KeptWorktree(w.clone())),
+            None => match r.state(probe.state) {
+                FeatureState::Active => Some(Outcome::KeptActive),
+                FeatureState::Unknown => Some(Outcome::KeptUnknownFeature),
+                FeatureState::Finished => None,
+            },
+        };
+        if let Some(outcome) = kept {
+            line(outcome);
+            keep.push(r.clone());
+            continue;
         }
         if std::fs::symlink_metadata(&r.dir)
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -430,12 +637,15 @@ pub fn release_keeping(
             }
             continue;
         }
-        if let Some(why) = unsafe_path(&r.dir, build_root) {
-            line(Outcome::Refused(why));
-            keep.push(r.clone());
-            continue;
-        }
-        if in_use(&r.dir) {
+        let canonical = match checked_dir(&r.dir, build_root) {
+            Ok(c) => c,
+            Err(why) => {
+                line(Outcome::Refused(why));
+                keep.push(r.clone());
+                continue;
+            }
+        };
+        if (probe.in_use)(&canonical) {
             line(Outcome::KeptInUse);
             keep.push(r.clone());
             continue;
@@ -463,7 +673,7 @@ pub fn release_keeping(
             }
         };
         let bytes = open_up_and_measure(&target, true);
-        let moved = match keep_first(&r, &target) {
+        let moved = match (probe.keep_first)(&r, &target) {
             Ok(m) => m,
             Err(why) => {
                 line(Outcome::Refused(format!(
@@ -483,18 +693,20 @@ pub fn release_keeping(
             continue;
         }
         let bytes = bytes.saturating_sub(moved);
-        match std::fs::remove_dir_all(&target) {
-            Ok(()) => lines.push(Line {
-                dir: r.dir.clone(),
-                feature: Some(r.feature.clone()),
-                outcome: Outcome::Freed,
-                bytes,
-            }),
-            Err(e) => {
-                line(Outcome::Refused(format!("remove failed: {e}")));
-                keep.push(r.clone());
-            }
-        }
+        let left = remove_what_can_go(&target, probe.remove);
+        let (outcome, bytes) = if left.is_empty() {
+            (Outcome::Freed, bytes)
+        } else {
+            keep.push(r.clone());
+            let still = open_up_and_measure(&target, false);
+            (Outcome::Partial(left), bytes.saturating_sub(still))
+        };
+        lines.push(Line {
+            dir: r.dir.clone(),
+            feature: Some(r.feature.clone()),
+            outcome,
+            bytes,
+        });
     }
     for d in also_check {
         let canonical = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());

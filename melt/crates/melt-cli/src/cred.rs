@@ -16,7 +16,7 @@
 //! Canonical doc: "The `melt cred` command" and "Project settings for `melt cred`" in `melt/docs/design/deploy.md`.
 
 mod fill;
-mod settings;
+pub(crate) mod settings;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -78,6 +78,17 @@ const ROLES: &[Role] = &[
         audit::ccsd_checkpoint_store,
     ),
 ];
+
+/// Whether `word` names a role.
+pub(crate) fn is_role(word: &str) -> bool {
+    ROLES.iter().any(|r| r.name == word)
+}
+
+/// The words that make `melt` CCSD's program of `role` with no settings file read, in front of that program's own
+/// arguments. `melt dev` and `melt deploy` start each CCSD role with them.
+pub const fn leading_words(role: &'static str) -> [&'static str; 3] {
+    ["cred", "--no-settings", role]
+}
 
 /// Melt's own words, between `cred` and ROLE. They never reach CCSD.
 #[derive(Default)]

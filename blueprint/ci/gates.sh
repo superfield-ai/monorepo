@@ -53,7 +53,8 @@ step "rule validation"
 bun --no-install validate_rules.ts 2>&1 | tee -a "$log"
 
 step "unit tests"
-bun test --no-install ./tests 2>&1 | tee -a "$log"
+# bun ends a test after 5 s by default. A test that starts a tool took 5.2 s on a host at load 55 and failed the gate.
+bun test --no-install --timeout 60000 ./tests 2>&1 | tee -a "$log"
 
 step "graph drift"
 cp -r rules generate_graph.ts tooling "$scratch"/

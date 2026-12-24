@@ -116,9 +116,9 @@ release cut from the monorepo was `v0.11.0` on 23 October 2026.
    on a recorded receipt for the commit and not on a green test run.
    `docs/technical/sandboxed-run-gate.md` is the contract: what it proves,
    where it runs, and what `release-tag.sh` refuses.
-6. **Push.** `forgectl backup` pushes trunk and the tags that match
-   `release_tag_patterns` in `.forgectl.yaml` (`v*` and `melt/v*` here), so
-   the trunk tag `v<version>` goes with it.
+6. **Push.** `forgectl backup` pushes trunk. It pushes no tag here, because
+   `release_tag_patterns` is unset in `.forgectl.yaml` ("Release tags"
+   below). Push the trunk tag by name: `git push origin v<version>`.
 
 What refuses: a plugin edit without a manifest bump (`cargo test`), a tag
 for a commit the sandboxed end-to-end gate has not passed on
@@ -146,15 +146,21 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   and `forgectl release-tag` is removed, with its flowd request and its
   `release-tag` grant (`forgectl-groups-are-not-releases`, owner concern of
   15 December 2026). Do not cut a tag because a group completed.
+- **A melt tag is cut by hand.** `scripts/release-tag.sh` refuses the name
+  `melt/v<version>`. Run `scripts/sandbox-gate.sh check <commit>`, then
+  `git tag -a melt/v<version> <commit> -m "melt/v<version>"` once the commit is on
+  `main`, then `git push origin melt/v<version>`.
 - **Each repo names and cuts its own releases.** This repo cuts
-  `v<version>` for ctl and `melt/v<version>` for melt, through
-  `scripts/release-tag.sh`. The script refuses a commit the sandboxed gate
-  has not passed on, and it never pushes
+  `v<version>` for ctl, through `scripts/release-tag.sh`. The script
+  refuses a commit the sandboxed gate has not passed on, and it never pushes
   (`docs/technical/sandboxed-run-gate.md`).
 - **`forgectl backup` pushes the repo's own tags.** It pushes trunk and the
   tags reachable from trunk that match `release_tag_patterns` in
-  `.forgectl.yaml`. No pattern set means no tag is pushed. This repo sets
-  `['v*', 'melt/v*']`. A `<group>/v*` tag is not pushed unless a pattern
+  `.forgectl.yaml`. No pattern set means no tag is pushed. forgectl
+  supports the key since 0.26.0. This repo leaves it unset while older
+  forgectl builds on the host still read `.forgectl.yaml`, because they
+  refuse the key. Until it is set, push each release tag by name:
+  `git push origin <tag>`. A `<group>/v*` tag is not pushed unless a pattern
   names it.
 - History: the cadence was one `<group>/vYYYY.MM.DD` tag per completed
   plan group, cut with `forgectl release-tag`. It was withdrawn on 15

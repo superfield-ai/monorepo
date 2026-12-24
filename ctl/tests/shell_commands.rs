@@ -795,8 +795,8 @@ fn every_command_the_shell_lists_returns_to_the_prompt() {
 /// placeholder, and the `[opts]` marker dropped — it stands for the arguments
 /// the command can do without.
 ///
-/// `auto-loop` and `force-close` are the commands that need more than that. Its default is
-/// `--max 0`, which means "until something stops you" and is verbatim what
+/// `auto-loop`, `force-close` and `build-output register` are the commands that
+/// need more than that. The default of `auto-loop` is `--max 0`, which means "until something stops you" and is verbatim what
 /// `forge-supervisor` spawns; typed bare into the sweep it would sleep and
 /// tick for as long as the test harness let it. Bounding it is not an
 /// exemption — the arm still runs, it just runs once.
@@ -821,6 +821,11 @@ fn typed_line(listed: &str) -> String {
     // the line reach its arm rather than die in argument parsing.
     if line.starts_with("force-close ") {
         return format!("{} --wontfix", line);
+    }
+    // `build-output register` needs `--owner` unless it has `--worktree`. The
+    // help shows no slot for a conditional requirement either.
+    if line.starts_with("build-output register ") {
+        return format!("{} --owner {}", line, PLACEHOLDER);
     }
     line
 }

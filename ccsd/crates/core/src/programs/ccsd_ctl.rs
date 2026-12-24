@@ -49,7 +49,7 @@
 //! ccsd-ctl receipt-key create FILE
 //! ccsd-ctl verifier-key create FILE
 //! ccsd-ctl release-key create FILE
-//! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
+//! ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] [--name NAME --version VERSION] --out FILE
 //! ccsd-ctl artifacts sign --dir DIR --key KEYFILE
 //! ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
 //!
@@ -302,11 +302,16 @@ mod secret_prompt;
 const USAGE: &str = "usage:
   ccsd-ctl policy check FILE
   ccsd-ctl release-key create FILE
-  ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] --out FILE
+  ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] [--name NAME --version VERSION] --out FILE
   ccsd-ctl artifacts sign --dir DIR --key KEYFILE
   ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
   ccsd-ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH [--ccsd PATH]
-  ccsd-ctl install check --service-uid UID --store-dir DIR --socket PATH
+           [--ccsd-arg ARG ...] [--audit-shipper-bin PATH] [--ctl PATH] [--ctl-arg ARG ...]
+           [--seal-socket PATH] [--audit-sink-socket PATH [--audit-shipper-arg ARG ...]]
+           [--audit-verifier-socket PATH] [--checkpoint-socket PATH]
+  ccsd-ctl install check --service-uid UID --store-dir DIR --socket PATH [--audit-shipper-bin PATH]
+           [--pg-broker-bin PATH] [--proxy-bin PATH] [--monitor-bin PATH]
+  ccsd-ctl install check-program [--program PATH]
   ccsd-ctl journal compact --store DIR
       (offline: the store must be stopped; keeps the vault, roster and policy; keeps the old journal as journal.log.old)
   ccsd-ctl --socket PATH policy apply FILE
@@ -1584,7 +1589,12 @@ fn artifacts_command(args: Vec<String>) -> Result<(), Failure> {
                 Some(f) => Some(std::fs::read_to_string(f).map_err(|e| c(e.to_string()))?),
                 None => None,
             };
-            let out = art::sbom(&lock, only.as_deref()).map_err(c)?;
+            let component = match (flags.get("--name"), flags.get("--version")) {
+                (Some(n), Some(v)) => Some((n.as_str(), v.as_str())),
+                (None, None) => None,
+                _ => return Err(u("--name and --version go together")),
+            };
+            let out = art::sbom(&lock, only.as_deref(), component).map_err(c)?;
             std::fs::write(flag("--out")?, out).map_err(|e| c(e.to_string()))
         }
         ["artifacts", "sign"] => {

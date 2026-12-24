@@ -1,6 +1,6 @@
 {
   "name": "forgectl",
-  "version": "0.33.40+codex.20261223050000",
+  "version": "0.33.41+codex.20261223141005",
   "description": "Local-first task planning for forgectl-managed repositories.",
   "author": {
     "name": "superfield"

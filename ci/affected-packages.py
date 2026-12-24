@@ -50,6 +50,15 @@ just a test, consumes the file at run time. A package that depends on the change
 selected through that edge. `--check-builds` fails when a declared path does not exist,
 so a typo cannot hide a reader.
 
+A test that starts a container, uses the network or reads an environment variable that cargo does not set has an input
+no file shows. The package lists its test target, so that a pass is never reused on another tree:
+
+  [package.metadata.ci]
+  uncached = ["store_live"]
+
+A name covers every test binary of that target: a library's unit tests and its doc tests share one name. It selects no
+package. scripts/gate-proofs.py reads it. `--check-builds` fails on a name that is no test binary of the package.
+
 Blueprint is a lane: its Python and
 YAML under blueprint/ is tested by blueprint/ci/gates.sh, which every mode of scripts/ci-gates.sh runs, so a change
 there selects no Cargo package. Any other file the graph cannot place selects everything.
@@ -381,7 +390,7 @@ def affected(meta, changed, scope, readers, docs=None, nodes=None):
 
 def check_builds(meta, nodes=None):
     """Packages named after `"-p",` in a package's own Rust files that it does not depend on or declare, and
-    declared `builds` or `bun` names that name nothing."""
+    declared `builds`, `bun` or `uncached` names that name nothing."""
     root = meta["workspace_root"]
     members = set(meta["workspace_members"])
     bad = []
@@ -401,6 +410,11 @@ def check_builds(meta, nodes=None):
             for r in ci.get(key, []):
                 if not os.path.exists(os.path.join(root, r)):
                     bad.append(f"{p['name']} declares {key} = [{r!r}], which is no file or directory in this workspace")
+        uncached = ci.get("uncached", [])
+        tests = {t["name"] for t in p.get("targets", []) if t.get("test") or t.get("doctest")}
+        for t in uncached if isinstance(uncached, list) else [uncached]:
+            if not isinstance(uncached, list) or t not in tests:
+                bad.append(f"{p['name']} declares uncached = [{t!r}], which is no test binary of the package")
         pdir = os.path.dirname(p["manifest_path"])
         known = {d["name"] for d in p["dependencies"]} | set(ci.get("builds", []))
         known.add(p["name"])
@@ -747,6 +761,19 @@ def selftest():
     problems = check_builds(meta3, nodes)
     assert any("no-such-package" in b for b in problems) and any("no-such-bun" in b for b in problems), problems
     assert any("no/such/path-for-selftest" in b for b in problems), problems
+
+    # An `uncached` name is a test binary of its own package, else the check fails: a typo would leave a pass reusable.
+    def uncached_problems(value):
+        m = json.loads(json.dumps(meta))
+        m["packages"][0]["targets"] = [{"name": "leaf", "test": True, "doctest": True}, {"name": "live", "test": True},
+                                       {"name": "off", "test": False}, {"name": "build-script-build", "test": False}]
+        m["packages"][1]["targets"] = [{"name": "elsewhere", "test": True}]
+        m["packages"][0]["metadata"] = {"ci": {"uncached": value}}
+        return [b for b in check_builds(m, nodes) if "uncached" in b]
+    assert uncached_problems(["leaf", "live"]) == [], uncached_problems(["leaf", "live"])
+    for name in ("typo", "off", "build-script-build", "elsewhere"):
+        assert len(uncached_problems(["live", name])) == 1 and name in uncached_problems(["live", name])[0], name
+    assert uncached_problems("live"), "a name outside a list passed"
 
     # The forward closure forgectl fingerprints: the same edges walked the other way.
     cl = closures(meta, nodes)["packages"]

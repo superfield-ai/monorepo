@@ -1,6 +1,8 @@
 //! Unit tests of the install checks with injected facts.
 
 use super::*;
+use crate::programs::ccsd::tests::{programs_checked, CHILD_ROLES};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 struct Fake {
@@ -16,6 +18,8 @@ struct Fake {
     launcher: bool,
     /// Resolved paths, for a path reached through a symlink.
     real: BTreeMap<PathBuf, PathBuf>,
+    /// Every path the check asked for, in order.
+    asked: RefCell<Vec<PathBuf>>,
 }
 
 const CORE: u32 = 990;
@@ -75,14 +79,17 @@ fn good() -> Fake {
         users: vec![CORE, SVC],
         launcher: true,
         real: BTreeMap::new(),
+        asked: RefCell::default(),
     }
 }
 
 impl HostFacts for Fake {
     fn stat(&self, p: &Path) -> Option<PathFacts> {
+        self.asked.borrow_mut().push(p.into());
         self.paths.get(p).cloned()
     }
     fn entries(&self, d: &Path) -> Option<Vec<(String, PathFacts)>> {
+        self.asked.borrow_mut().push(d.into());
         Some(self.files.get(d).cloned().unwrap_or_default())
     }
     fn memlock_soft(&self) -> Option<u64> {
@@ -114,6 +121,7 @@ impl HostFacts for Fake {
             .then(|| "/usr/local/libexec/fastenv/fastenv-ns".into())
     }
     fn real_path(&self, p: &Path) -> Option<PathBuf> {
+        self.asked.borrow_mut().push(p.into());
         self.real.get(p).cloned()
     }
 }
@@ -245,6 +253,22 @@ fn a_missing_store_directory_fails_by_name() {
     assert_eq!(failed(&f), vec!["store-dir-owner-mode"]);
 }
 
+/// What `ccsd-ctl install plan` printed for these arguments at commit
+/// 19063c3ee, before it took program flags. `tests/install_process.rs` reads it
+/// too.
+const PLAN_BEFORE: &str = include_str!("../tests/data/install_plan.txt");
+
+/// The programs of a plan with no program flag.
+fn default_programs() -> PlanPrograms<'static> {
+    PlanPrograms {
+        ccsd: Path::new("/usr/libexec/ccsd/ccsd"),
+        ccsd_args: &[],
+        shipper: None,
+        ctl: "ccsd-ctl",
+        ctl_args: &[],
+    }
+}
+
 #[test]
 fn the_plan_names_each_control_and_runs_nothing() {
     let p = plan(
@@ -252,13 +276,148 @@ fn the_plan_names_each_control_and_runs_nothing() {
         "ccsd-svc",
         Path::new("/srv/ccsd/store"),
         Path::new("/srv/ccsd/sock/ccsd.sock"),
-        Path::new("/usr/libexec/ccsd/ccsd"),
+        &default_programs(),
+        &PlanServices::default(),
+    );
+    // Pinned: the bytes printed before the seal host block was added, then it.
+    let block = p
+        .strip_prefix(PLAN_BEFORE)
+        .expect("the plan's text changed");
+    assert!(block.starts_with("\n# Seal host: "), "{block}");
+    assert!(
+        block.contains("> ccsd-ctl install check-program\n"),
+        "{block}"
     );
     for c in CONTROLS.iter().chain([&EGRESS]) {
         assert!(p.contains(c), "plan lacks {c}");
     }
     assert!(p.contains("useradd") && p.contains("LimitCORE=0"));
     assert!(!p.contains("sysctl -w") && !p.contains("sysctl --"));
+}
+
+/// The plan with these services, split into what they add to the plan without
+/// them: the lines, and the words at the end of the start line. It fails when
+/// anything else of the plan differs.
+fn added_by(services: &PlanServices) -> (String, String) {
+    let print = |s: &PlanServices| {
+        let (store, socket) = ("/srv/ccsd/store", "/srv/ccsd/sock/ccsd.sock");
+        let (store, socket) = (Path::new(store), Path::new(socket));
+        plan("ccsd", "ccsd-svc", store, socket, &default_programs(), s)
+    };
+    let (without, with) = (print(&PlanServices::default()), print(services));
+    let start = |p: &str| {
+        let line = p.lines().find(|l| l.contains("ExecStart=")).unwrap();
+        line.to_string()
+    };
+    let words = start(&with)
+        .strip_prefix(&start(&without))
+        .expect("the start line's own words changed")
+        .to_string();
+    let with = with.replace(&start(&with), &start(&without));
+    let (head, tail) = without
+        .split_once("# Then verify as the core user:")
+        .unwrap();
+    let lines = with
+        .strip_prefix(head)
+        .and_then(|p| p.strip_suffix(tail))
+        .and_then(|p| p.strip_suffix("# Then verify as the core user:"))
+        .unwrap_or_else(|| panic!("other lines changed: {with}"));
+    (lines.to_string(), words)
+}
+
+const DIR_LINES: &str = "\
+# services: ccsd-svc makes its sockets in a directory of its own, and core's group may enter it
+install -d -o ccsd-svc -g ccsd -m 0710 /srv/svc
+";
+const GROUP_LINES: &str = "\
+# This lasts: every process of ccsd-svc is in core's group, so keep core's files closed to it
+usermod -a -G ccsd ccsd-svc
+";
+const CHECKPOINT_LINES: &str = "\
+# Run as root each time the checkpoint store has bound its socket:
+#   chown ccsd-svc:ccsd /srv/svc/checkpoint.sock
+#   chmod 0660 /srv/svc/checkpoint.sock
+";
+const VERIFIER_LINES: &str = "\
+# Run as root each time core listens. The verifier reads the audit keys there:
+#   chmod 0660 /srv/ccsd/sock/ccsd.sock
+# The --audit-shipper file needs this field:
+#   \"verifier_uid\": <uid of ccsd-svc>
+";
+const VERIFIER_WORDS: &str = " --allow-uid <uid of ccsd-svc>";
+
+#[test]
+fn the_plan_prints_what_each_named_service_needs() {
+    let (lines, words) = added_by(&PlanServices {
+        seal: Some(Path::new("/srv/svc/seal.sock")),
+        sink: Some(Path::new("/srv/svc/sink.sock")),
+        verifier: Some(Path::new("/srv/svc/verifier.sock")),
+        checkpoint: Some(Path::new("/srv/svc/checkpoint.sock")),
+        shipper_args: &["cred".to_string(), "audit-shipper".to_string()],
+    });
+    assert_eq!(
+        lines,
+        format!("{DIR_LINES}{GROUP_LINES}{CHECKPOINT_LINES}{VERIFIER_LINES}\n")
+    );
+    assert_eq!(
+        words,
+        format!(
+            "{VERIFIER_WORDS} --audit-shipper-bin /usr/libexec/ccsd/ccsd-audit-shipper \
+--audit-shipper-arg cred --audit-shipper-arg audit-shipper \
+--audit-shipper-arg --sink-uid --audit-shipper-arg <uid of ccsd-svc>"
+        )
+    );
+}
+
+#[test]
+fn the_plan_prints_nothing_for_a_service_that_is_not_named() {
+    let none = PlanServices::default();
+    let seal = PlanServices {
+        seal: Some(Path::new("/srv/svc/seal.sock")),
+        ..none
+    };
+    let sink = PlanServices {
+        sink: Some(Path::new("/srv/svc/sink.sock")),
+        ..none
+    };
+    let verifier = PlanServices {
+        verifier: Some(Path::new("/srv/svc/verifier.sock")),
+        ..none
+    };
+    let checkpoint = PlanServices {
+        checkpoint: Some(Path::new("/srv/svc/checkpoint.sock")),
+        ..none
+    };
+    let group = format!("{DIR_LINES}{GROUP_LINES}\n");
+    assert_eq!(added_by(&seal), (group.clone(), String::new()));
+    let words = " --audit-shipper-bin /usr/libexec/ccsd/ccsd-audit-shipper \
+--audit-shipper-arg --sink-uid --audit-shipper-arg <uid of ccsd-svc>";
+    assert_eq!(added_by(&sink), (group, words.into()));
+    assert_eq!(
+        added_by(&verifier),
+        (
+            format!("{DIR_LINES}{GROUP_LINES}{VERIFIER_LINES}\n"),
+            VERIFIER_WORDS.into()
+        )
+    );
+    assert_eq!(
+        added_by(&checkpoint),
+        (format!("{DIR_LINES}{CHECKPOINT_LINES}\n"), String::new())
+    );
+    // Two directories, each made once.
+    let two = PlanServices {
+        checkpoint: Some(Path::new("/srv/other/checkpoint.sock")),
+        ..seal
+    };
+    let (lines, _) = added_by(&two);
+    let made: Vec<&str> = lines
+        .lines()
+        .filter(|l| l.starts_with("install -d "))
+        .collect();
+    assert_eq!(
+        made,
+        ["/srv/svc", "/srv/other"].map(|d| format!("install -d -o ccsd-svc -g ccsd -m 0710 {d}"))
+    );
 }
 
 #[test]
@@ -469,4 +628,150 @@ fn a_shipper_program_with_leading_arguments_must_belong_to_root() {
         e.contains("no-writable-executables") && e.contains(MELT),
         "{e}"
     );
+}
+
+// ---- every child program (`ccsd-hardened-install-check-covers-the-melt-program`)
+
+/// The `-bin` flag and the program file of each role the start configures.
+const ROLE_BINS: [(&str, &str); 4] = [
+    ("--pg-broker-bin", "/usr/libexec/ccsd/ccsd-pg-broker"),
+    ("--proxy-bin", "/usr/libexec/ccsd/ccsd-proxy"),
+    ("--monitor-bin", "/usr/libexec/ccsd/ccsd-monitor"),
+    ("--audit-shipper-bin", SHIPPER),
+];
+
+/// The check of a start that runs a child of every role, each from its own
+/// file. The list of programs is the one the hardened start builds.
+fn every_role_spec() -> Spec {
+    let flags: Vec<&str> = ROLE_BINS.iter().flat_map(|(f, p)| [*f, *p]).collect();
+    Spec {
+        programs: programs_checked(&CHILD_ROLES, &flags),
+        ..spec()
+    }
+}
+
+/// A host that meets every control for [`every_role_spec`].
+fn every_role_host() -> Fake {
+    let mut f = good();
+    for (_, p) in ROLE_BINS {
+        f.paths.insert(p.into(), file(0, 0o755));
+    }
+    f
+}
+
+/// Asserts that `no-writable-executables` fails, alone, with `path` in its reason.
+fn only_programs_fail(role: &str, what: &str, f: &Fake, path: &str) {
+    let o = check(&every_role_spec(), f);
+    let failed: Vec<_> = o.iter().filter(|c| c.failed.is_some()).collect();
+    assert_eq!(failed.len(), 1, "{role} {what}: {}", report(&o));
+    assert_eq!(failed[0].name, "no-writable-executables", "{role} {what}");
+    let why = failed[0].failed.as_ref().unwrap();
+    assert!(why.contains(path), "{role} {what}: {why}");
+}
+
+/// Every way a child program fails, for the role whose program is `path`.
+fn a_bad_program_of_a_role_fails(path: &str) {
+    enforce(&every_role_spec(), &every_role_host()).unwrap();
+    for (what, facts) in [
+        ("owned by core at mode 0555", file(CORE, 0o100555)),
+        ("group writable", file(0, 0o100775)),
+        ("other writable", file(0, 0o100757)),
+    ] {
+        let mut f = every_role_host();
+        f.paths.insert(path.into(), facts);
+        only_programs_fail(path, what, &f, path);
+    }
+    let mut f = every_role_host();
+    f.paths.remove(Path::new(path));
+    only_programs_fail(path, "missing", &f, path);
+    // Reached through a symlink, into a directory the service user owns.
+    let mut f = every_role_host();
+    f.real.insert(path.into(), "/home/dev/child".into());
+    f.paths.insert("/home/dev/child".into(), file(0, 0o755));
+    f.paths.insert("/home/dev".into(), dir(SVC, 0o755));
+    f.paths.insert("/home".into(), dir(0, 0o755));
+    only_programs_fail(path, "through a symlink", &f, "/home/dev ");
+}
+
+#[test]
+fn a_bad_postgres_broker_program_fails() {
+    a_bad_program_of_a_role_fails(ROLE_BINS[0].1);
+}
+
+#[test]
+fn a_bad_proxy_program_fails() {
+    a_bad_program_of_a_role_fails(ROLE_BINS[1].1);
+}
+
+#[test]
+fn a_bad_monitor_program_fails() {
+    a_bad_program_of_a_role_fails(ROLE_BINS[2].1);
+}
+
+/// Every role built into the running program, as `melt cred core` starts them:
+/// that one file is inspected, once, and no CCSD file name is looked up.
+#[test]
+fn child_roles_in_the_running_program_are_inspected_once_and_no_sibling_is_asked_for() {
+    let f = good();
+    let me = f.exe_path().unwrap();
+    let s = Spec {
+        programs: vec![me.clone(); 4],
+        ..spec()
+    };
+    enforce(&s, &f).unwrap();
+    let asked = f.asked.borrow();
+    for name in [
+        "ccsd-audit-shipper",
+        "ccsd-pg-broker",
+        "ccsd-proxy",
+        "ccsd-monitor",
+    ] {
+        assert!(
+            !asked.iter().any(|p| p.ends_with(name)),
+            "{name}: {asked:?}"
+        );
+    }
+    // The same questions as for a daemon that runs no child at all.
+    let alone = good();
+    let none = Spec {
+        programs: Vec::new(),
+        ..spec()
+    };
+    enforce(&none, &alone).unwrap();
+    assert!(asked.contains(&me));
+    assert_eq!(*asked, *alone.asked.borrow());
+}
+
+#[test]
+fn check_program_reports_the_one_control_for_the_one_file() {
+    let f = good();
+    let ccsd = Path::new("/usr/libexec/ccsd/ccsd");
+    let o = check_program(&f, ccsd);
+    assert_eq!(report(&[o]), "no-writable-executables: met\n");
+    let o = check_program(&f, Path::new("/usr/libexec/ccsd/absent"));
+    assert_eq!(
+        report(&[o]),
+        "no-writable-executables: FAILED: /usr/libexec/ccsd/absent could not be inspected\n"
+    );
+}
+
+/// A program an operator names is reported beside an earlier failure, and it
+/// changes no other control.
+#[test]
+fn a_named_program_is_added_to_the_reason_of_its_control() {
+    let mut f = every_role_host();
+    let proxy = ROLE_BINS[1].1;
+    let mut o = check(&spec(), &f);
+    also_check_program(&mut o, &f, Path::new(proxy));
+    assert!(o.iter().all(|c| c.failed.is_none()), "{}", report(&o));
+    f.paths.insert(proxy.into(), file(CORE, 0o755));
+    also_check_program(&mut o, &f, Path::new(proxy));
+    let failed: Vec<_> = o.iter().filter(|c| c.failed.is_some()).collect();
+    assert_eq!(failed.len(), 1, "{}", report(&o));
+    assert_eq!(failed[0].name, "no-writable-executables");
+    f.paths.insert(SHIPPER.into(), file(CORE, 0o755));
+    let mut o = check(&spec(), &f);
+    also_check_program(&mut o, &f, Path::new(proxy));
+    let why = o[8].failed.as_ref().unwrap();
+    assert!(why.contains(SHIPPER) && why.contains(proxy), "{why}");
 }

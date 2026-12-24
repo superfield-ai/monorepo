@@ -9,9 +9,13 @@
 //! by that service (ccsd ADR 0022: no software seal is left, feature `ccsd-software-seal-retired`), applies the policy [`policy_for`] derives from the
 //! spec, imports a generated admin password over the daemon's socket, starts one admin broker per admin endpoint,
 //! each with its session renewed, and hands `ccsd` its fastenv watcher token. The admin password is in no file,
-//! argument or environment variable: it is made in memory, sent over the socket and zeroized. This stage does not start
-//! `melt cred` yet, so `ccsd`, `ccsd-ctl`, `ccsd-pg-broker` and `ccsd-seal-service` are programs on `PATH`, and the policy's canonical encoding
-//! stays in `ccsd-ctl`. [`CcsdGuard`] ends every process and removes `<root>/ccsd`, on drop too.
+//! argument or environment variable: it is made in memory, sent over the socket and zeroized.
+//!
+//! Each CCSD program the stage starts is the running `melt` program itself, as `melt cred --no-settings ROLE`
+//! ([`melt_cred_role`]): `ccsd-seal-service` is the role `seal-service`, `ccsd` is `core`, `ccsd-ctl` is `ctl` and
+//! `ccsd-pg-broker` is `pg-broker`. The stage looks for no program on `PATH`. A dev run's socket, store and seal are
+//! under its root, so no `deploy/cred.yaml` of the project reaches it. The policy's canonical encoding stays in
+//! `ccsd-ctl`'s code. [`CcsdGuard`] ends every process and removes `<root>/ccsd`, on drop too.
 //!
 //! With `--first-admin` the stage also imports the first administrator's password ([`FirstAdmin`]), which only the
 //! caller's file holds, and the derived policy releases only its hash. With `--init-host` the guard starts the admin
@@ -22,7 +26,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -44,8 +48,11 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
+use crate::cred::leading_words;
 use crate::deploy::pg_session::{RENEW_EVERY, RENEW_TIMEOUT};
 use crate::deploy::{DbCredentials, Spec, Workload};
+#[cfg(not(test))]
+use crate::dev_run::own_binary;
 use crate::init_host::{
     AdminBrokers, BrokerEndpoint, CcsdTarget, Delivery, InitHost, DEFAULT_PROVIDER as PROVIDER,
 };
@@ -63,10 +70,11 @@ const ADMIN_DATABASE: &str = "postgres";
 /// The socket number of each init broker. It names a file and opens no port, and the shortest one leaves a run's root
 /// the most room in a unix address.
 const INIT_BROKER_SOCKET: u16 = 1;
-/// The programs the stage runs, each found on `PATH`.
-const PROGRAMS: [&str; 4] = ["ccsd", "ccsd-ctl", "ccsd-pg-broker", "ccsd-seal-service"];
 /// The line `ccsd-seal-service` prints with its public key, which core pins as `--seal-service-key`.
 const SEAL_KEY_LINE: &str = "ccsd-seal-service: public key ";
+/// How each of the two says it listens.
+pub(crate) const SEAL_READY: &str = "ccsd-seal-service: listening on ";
+pub(crate) const CCSD_READY: &str = "ccsd: listening on ";
 /// The scope of every session and rule of the admin role.
 const SCOPE: &str = "connect";
 /// A database password is a Tier 1 vault entry (ccsd ADR 0008).
@@ -76,16 +84,16 @@ const SESSION_SECS: u64 = 60;
 /// How long one call on the daemon's socket may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `ccsd` may take to listen, and a broker.
-const START_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const START_WAIT: Duration = Duration::from_secs(60);
 /// How long `ccsd` may take to adopt its watcher token.
 const ADOPT_WAIT: Duration = Duration::from_secs(30);
 /// How long the brokers may take to end after `SIGTERM`.
-const BROKER_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const BROKER_GRACE: Duration = Duration::from_secs(5);
 /// How long `ccsd` may take to close its store after `SIGTERM`.
-const CCSD_GRACE: Duration = Duration::from_secs(30);
+pub(crate) const CCSD_GRACE: Duration = Duration::from_secs(30);
 /// How long a process may take to leave after `SIGKILL`.
-const KILL_GRACE: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(50);
+pub(crate) const KILL_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const POLL: Duration = Duration::from_millis(50);
 /// The line `ccsd` prints once it has closed its store.
 const CLOSED_LINE: &str = "ccsd: store closed cleanly";
 
@@ -401,40 +409,6 @@ fn read_policy(file: &Path) -> Result<String, DevCcsdError> {
     }
 }
 
-/// The programs of [`PROGRAMS`], each the first executable of its name on `search`.
-struct Programs {
-    ccsd: PathBuf,
-    ctl: PathBuf,
-    broker: PathBuf,
-    seal: PathBuf,
-}
-
-fn programs(search: &OsStr) -> Result<Programs, DevCcsdError> {
-    let find = |name: &str| {
-        std::env::split_paths(search)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(name))
-            .find(|p| {
-                fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-            .ok_or_else(|| refused(format!("ccsd: {name} is not on PATH")))
-    };
-    let [ccsd, ctl, broker, seal] = PROGRAMS;
-    Ok(Programs {
-        ccsd: find(ccsd)?,
-        ctl: find(ctl)?,
-        broker: find(broker)?,
-        seal: find(seal)?,
-    })
-}
-
-fn search_path() -> OsString {
-    #[cfg(test)]
-    return tests::search_path();
-    #[cfg(not(test))]
-    std::env::var_os("PATH").unwrap_or_default()
-}
-
 /// What a checked spec asks of the stage.
 pub struct Checked {
     root: PathBuf,
@@ -450,7 +424,6 @@ pub struct Checked {
     rotation: bool,
     /// The `--ccsd-policy` file's text.
     policy: Option<String>,
-    programs: Programs,
 }
 
 /// Every refusal of the stage, in order, before anything is started or written. `None` when the spec names no CCSD
@@ -569,7 +542,6 @@ pub fn check(
             socket.display()
         )));
     }
-    let programs = programs(&search_path())?;
     // The digest of the service that has the pg health check, else of the first scram_verifier job.
     let image = health_brokers(spec)
         .map(|(w, ..)| w)
@@ -588,7 +560,6 @@ pub fn check(
         brokers,
         digest,
         policy,
-        programs,
     }))
 }
 
@@ -678,15 +649,10 @@ impl FirstAdmin {
 /// `ccsd` record the server enrolls, with the key's public half and the watcher principal.
 pub fn receipt_issuer(root: &Path) -> Result<CcsdConfig, DevCcsdError> {
     let part = |why: String| failed("watcher token", why);
-    let programs = programs(&search_path())?;
     let dir = root.join("ccsd");
     make_dir(&dir).map_err(part)?;
     let key = dir.join("receipt.key");
-    let out = ctl(
-        &programs.ctl,
-        &["receipt-key".as_ref(), "create".as_ref(), key.as_os_str()],
-    )
-    .map_err(part)?;
+    let out = ctl(&["receipt-key".as_ref(), "create".as_ref(), key.as_os_str()]).map_err(part)?;
     let public_key = out
         .split_whitespace()
         .skip_while(|word| *word != "public_key")
@@ -755,7 +721,7 @@ pub fn setup_with(
             .map(|p| p.to_string())
             .ok_or_else(|| failed("policy apply", "the spec names no CCSD socket"))?,
     };
-    guard.apply_policy(&checked.programs.ctl, &policy)?;
+    guard.apply_policy(&policy)?;
     guard.import_password(&checked, uid)?;
     if let Some(first) = first_admin {
         guard.import_first_admin(first, uid)?;
@@ -798,7 +764,7 @@ pub struct CcsdGuard {
 impl CcsdGuard {
     /// Start `ccsd-seal-service` under `<root>/ccsd/seal`, with its socket at `<root>/ccsd/seal.sock`, and return the
     /// flags that make `ccsd` keep no KEK and ask it, pinned to `uid` and the service's public key.
-    fn start_seal(&mut self, c: &Checked, uid: u32) -> Result<Vec<OsString>, DevCcsdError> {
+    fn start_seal(&mut self, uid: u32) -> Result<Vec<OsString>, DevCcsdError> {
         let part = |why: String| failed("ccsd-seal-service start", why);
         let (dir, socket, log) = (
             self.dir.join("seal"),
@@ -811,19 +777,16 @@ impl CcsdGuard {
             OsStr::new("--socket"),
             socket.as_os_str(),
         ];
-        let child = daemon(&c.programs.seal, &args, &log, libc::SIGTERM).map_err(part)?;
+        let child = melt_cred_role("seal-service")
+            .and_then(|melt| daemon(melt, &args, &log, Some(libc::SIGTERM)))
+            .map_err(part)?;
         say(format_args!(
             "started ccsd-seal-service (pid {})",
             child.id()
         ));
         let child = self.seal.insert(child);
-        let text =
-            wait_line(child, &log, "ccsd-seal-service: listening on ", START_WAIT).map_err(part)?;
-        let key = text
-            .lines()
-            .find_map(|l| l.strip_prefix(SEAL_KEY_LINE))
-            .map(str::trim)
-            .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+        let text = wait_line(child, &log, SEAL_READY, START_WAIT).map_err(part)?;
+        let key = printed_seal_key(&text)
             .ok_or_else(|| part(format!("it printed no public key: {}", tail(&log))))?;
         Ok(vec![
             "--seal-service".into(),
@@ -849,7 +812,7 @@ impl CcsdGuard {
         }
         // No software seal is left (ccsd ADR 0022, feature `ccsd-software-seal-retired`): the store is thrown away at
         // teardown, and its KEK lives in the run's own seal service.
-        let seal = self.start_seal(c, uid)?;
+        let seal = self.start_seal(uid)?;
         let uid_text = uid.to_string();
         let broker = format!("{uid}={PROVIDER}");
         let store = self.dir.join("store");
@@ -883,21 +846,19 @@ impl CcsdGuard {
             write_private(&enrollment, &file.to_string()).map_err(part)?;
             args.extend([OsStr::new("--fastenv"), enrollment.as_os_str()]);
         }
-        let child = daemon(&c.programs.ccsd, &args, &self.log, libc::SIGTERM).map_err(part)?;
+        let child = melt_cred_role("core")
+            .and_then(|melt| daemon(melt, &args, &self.log, Some(libc::SIGTERM)))
+            .map_err(part)?;
         say(format_args!("started ccsd (pid {})", child.id()));
         let child = self.ccsd.insert(child);
-        let log = wait_line(child, &self.log, "ccsd: listening on ", START_WAIT).map_err(part)?;
-        let id = log
-            .lines()
-            .find(|l| l.contains("created store "))
-            .and_then(|l| l.split_whitespace().next_back())
-            .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        let log = wait_line(child, &self.log, CCSD_READY, START_WAIT).map_err(part)?;
+        let id = printed_store_id(&log)
             .ok_or_else(|| part(format!("ccsd printed no store id: {}", tail(&self.log))))?;
         Ok(id.to_owned())
     }
 
-    /// Write the policy, which holds no secret, and apply it with the shipped `ccsd-ctl`.
-    fn apply_policy(&self, program: &Path, policy: &str) -> Result<(), DevCcsdError> {
+    /// Write the policy, which holds no secret, and apply it with `ccsd-ctl`'s code.
+    fn apply_policy(&self, policy: &str) -> Result<(), DevCcsdError> {
         let part = |why: String| failed("policy apply", why);
         let file = self.dir.join("policy.json");
         write_private(&file, policy).map_err(part)?;
@@ -908,7 +869,7 @@ impl CcsdGuard {
             OsStr::new("apply"),
             file.as_os_str(),
         ];
-        let out = ctl(program, &args).map_err(part)?;
+        let out = ctl(&args).map_err(part)?;
         let applied = out
             .lines()
             .find(|l| l.starts_with("applied policy epoch 1,"))
@@ -1079,7 +1040,9 @@ impl CcsdGuard {
             what.replace(' ', "-"),
             self.brokers.len() + 1
         ));
-        let child = daemon(&c.programs.broker, &args, &log, libc::SIGTERM).map_err(part)?;
+        let child = melt_cred_role("pg-broker")
+            .and_then(|melt| daemon(melt, &args, &log, Some(libc::SIGTERM)))
+            .map_err(part)?;
         let pid = child.id();
         self.brokers.push(Broker {
             child,
@@ -1334,8 +1297,28 @@ impl Drop for Renewer {
 
 // ---- files and processes -------------------------------------------------------------------------
 
-/// Make `dir` and each missing parent, mode 0700.
-fn make_dir(dir: &Path) -> Result<(), String> {
+/// The public key `ccsd-seal-service` printed in `text`.
+pub(crate) fn printed_seal_key(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(SEAL_KEY_LINE))
+        .map(str::trim)
+        .filter(|key| is_hex(key, 64))
+}
+
+/// The id of the store `ccsd` last said in `text` it created.
+pub(crate) fn printed_store_id(text: &str) -> Option<&str> {
+    text.lines()
+        .rfind(|l| l.starts_with("ccsd: created store "))
+        .and_then(|l| l.split_whitespace().next_back())
+        .filter(|id| is_hex(id, 32))
+}
+
+pub(crate) fn is_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Make `dir` and each missing parent, mode 0700. A directory that exists stays as it is.
+pub(crate) fn make_dir(dir: &Path) -> Result<(), String> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1344,7 +1327,7 @@ fn make_dir(dir: &Path) -> Result<(), String> {
 }
 
 /// Write `text` to `path`, mode 0600, replacing an earlier file in one rename.
-fn write_private(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension("new");
     let _ = fs::remove_file(&tmp);
     fs::OpenOptions::new()
@@ -1357,24 +1340,37 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn read(log: &Path) -> String {
+pub(crate) fn read(log: &Path) -> String {
     String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned()
 }
 
 /// The last lines of a log, for an error that would otherwise go with `<root>/ccsd`.
-fn tail(log: &Path) -> String {
+pub(crate) fn tail(log: &Path) -> String {
     let text = read(log);
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(12)..].join("\n")
 }
 
-/// Start a long-running CCSD program with an empty environment and its output in `log`. It runs in a process group of
-/// its own, so a terminal's signal reaches `melt dev` alone, and gets `death` when `melt dev` is gone.
-fn daemon(
-    program: &Path,
+/// The running `melt` program as CCSD's program of `role`: its path and the leading words. The arguments of that
+/// program follow them.
+fn melt_cred_role(role: &'static str) -> Result<Command, String> {
+    #[cfg(test)]
+    let melt = tests::melt_program().to_path_buf();
+    #[cfg(not(test))]
+    let melt = own_binary()?;
+    let mut cmd = Command::new(melt);
+    cmd.args(leading_words(role));
+    Ok(cmd)
+}
+
+/// Start `cmd`, a long-running CCSD program, on `args` with an empty environment and its output in `log`. It runs in a
+/// process group of its own, so a terminal's signal reaches the starter alone. It gets `death`, if any, when its starter
+/// is gone.
+pub(crate) fn daemon(
+    mut cmd: Command,
     args: &[&OsStr],
     log: &Path,
-    death: libc::c_int,
+    death: Option<libc::c_int>,
 ) -> Result<Child, String> {
     let out = fs::OpenOptions::new()
         .create(true)
@@ -1385,43 +1381,44 @@ fn daemon(
     let err = out
         .try_clone()
         .map_err(|e| format!("{}: {e}", log.display()))?;
-    let mut cmd = Command::new(program);
     cmd.args(args)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
         .process_group(0);
-    // SAFETY: prctl is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(move || {
-            libc::prctl(libc::PR_SET_PDEATHSIG, death);
-            Ok(())
-        });
+    if let Some(death) = death {
+        // SAFETY: prctl is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, death);
+                Ok(())
+            });
+        }
     }
+    spawn(&mut cmd)
+}
+
+/// Start `cmd`. A failure names its program.
+fn spawn(cmd: &mut Command) -> Result<Child, String> {
     let child = cmd
         .spawn()
-        .map_err(|e| format!("start {}: {e}", program.display()))?;
+        .map_err(|e| format!("start {}: {e}", Path::new(cmd.get_program()).display()))?;
     #[cfg(test)]
-    tests::spawned(&cmd, child.id());
+    tests::spawned(cmd, child.id());
     Ok(child)
 }
 
-/// Run `ccsd-ctl` with an empty environment and return what it printed.
-fn ctl(program: &Path, args: &[&OsStr]) -> Result<String, String> {
-    let mut cmd = Command::new(program);
+/// Run `ccsd-ctl`'s code with an empty environment and return what it printed.
+fn ctl(args: &[&OsStr]) -> Result<String, String> {
+    let mut cmd = melt_cred_role("ctl")?;
     cmd.args(args)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("start {}: {e}", program.display()))?;
-    #[cfg(test)]
-    tests::spawned(&cmd, child.id());
-    let out = child
+    let out = spawn(&mut cmd)?
         .wait_with_output()
         .map_err(|e| format!("ccsd-ctl: {e}"))?;
     if !out.status.success() {

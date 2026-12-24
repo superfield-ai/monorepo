@@ -1,12 +1,14 @@
 //! `forgectl build-output`: register a feature's build output dir, release it
 //! when the feature is merged or abandoned and nothing has it open, list the
-//! ledger (`build-output-refcount-release`, RM-5). The rules and tests are
+//! ledger (`build-output-refcount-release`, RM-5). A dir of a worktree no
+//! feature owns is freed once the worktree is gone
+//! (`build-output-owned-by-worktree`). The rules and tests are
 //! `forge_core::build_output`. Nothing here frees by age.
 
 use crate::{CommandOutcome, Database};
 use clap::Subcommand;
 use forge_core::build_logs::{self, LOG_CAP_BYTES};
-use forge_core::build_output::{self, FeatureState, Outcome, OwnerRecord};
+use forge_core::build_output::{self, FeatureState, Outcome, OwnerRecord, Probe, Select};
 use std::path::{Path, PathBuf};
 
 #[derive(Subcommand, Debug)]
@@ -15,9 +17,13 @@ pub enum BuildOutputCommands {
     ///
     /// `register <FEATURE> <DIR>` for one feature's dir. `register --batch
     /// <NAME> --feature <ID>... <DIR>` for a batch's dir: it is freed once
-    /// every member feature is merged or abandoned.
+    /// every member feature is merged or abandoned. `register --worktree
+    /// <PATH> <DIR>` for the dir a worktree builds in: the feature of its
+    /// branch owns the dir, or the worktree itself when no feature has the
+    /// branch. It is then freed once the worktree is gone. A dir that has a
+    /// record already keeps it.
     Register {
-        /// `<FEATURE> <DIR>`, or `<DIR>` alone with `--batch`. FEATURE is the
+        /// `<FEATURE> <DIR>`, or `<DIR>` alone with `--batch` or `--worktree`. FEATURE is the
         /// feature the dir was built for. DIR is the absolute path of the dir
         /// (a cargo target dir, for instance).
         #[arg(value_names = ["FEATURE", "DIR"], num_args = 1..=2, required = true)]
@@ -30,15 +36,19 @@ pub enum BuildOutputCommands {
         /// must be in the plan.
         #[arg(long = "feature", value_name = "ID")]
         members: Vec<String>,
+        /// The checkout of this repo that builds in DIR. It is the owner.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["batch", "members", "owner"])]
+        worktree: Option<PathBuf>,
         /// A worktree path, or `ci-user:<name>`.
-        #[arg(long)]
-        owner: String,
+        #[arg(long, required_unless_present = "worktree")]
+        owner: Option<String>,
         /// The ledger file. Default: `<worktrees root>/<repo>/build-outputs.jsonl`.
         #[arg(long)]
         ledger: Option<PathBuf>,
     },
-    /// Free the registered dirs of merged or abandoned features that no
-    /// process has open. A dir with no record is reported as unowned and kept.
+    /// Free the registered dirs of merged or abandoned features, and of
+    /// worktrees that are gone, that no process has open or mounted. A dir
+    /// with no record is reported as unowned and kept.
     Release {
         /// Only this feature's dirs. Default: every feature's.
         feature: Option<String>,
@@ -76,17 +86,23 @@ fn build_root_or_refuse() -> Result<PathBuf, CommandOutcome> {
     })
 }
 
+/// The canonical git common dir of the repo at `checkout`, or of the one this
+/// process runs in.
+fn common_dir(checkout: Option<&str>) -> Option<PathBuf> {
+    let r = forge_git::run_in(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        checkout,
+    );
+    r.exit_ok
+        .then(|| Path::new(r.stdout.trim()).canonicalize().ok())
+        .flatten()
+}
+
 /// The default ledger: `<worktrees root>/<repo>/build-outputs.jsonl`.
 pub(crate) fn default_ledger() -> Option<PathBuf> {
     let root = forge_core::build_cleanup::default_worktrees_root()?;
-    let r = forge_git::run(
-        "git",
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    );
-    if !r.exit_ok {
-        return None;
-    }
-    let scope = forge_core::build_cleanup::Scope::for_repo(&root, Path::new(r.stdout.trim()))?;
+    let scope = forge_core::build_cleanup::Scope::for_repo(&root, &common_dir(None)?)?;
     Some(scope.repo_dir.join(build_output::LEDGER_FILE))
 }
 
@@ -99,12 +115,35 @@ fn state_of(db: &Database, id: &str) -> FeatureState {
     }
 }
 
+/// How many paths a partial release names.
+const LEFT_SHOWN: usize = 20;
+
 fn describe(l: &build_output::Line) -> String {
     match &l.outcome {
         Outcome::Freed => format!("freed {} bytes", l.bytes),
         Outcome::KeptActive => "kept: feature is not merged or abandoned".into(),
         Outcome::KeptUnknownFeature => "kept: feature is not in the plan".into(),
-        Outcome::KeptInUse => "kept: a process has a file open under it".into(),
+        Outcome::KeptWorktree(w) => {
+            format!(
+                "kept: its worktree {} exists or git still lists it",
+                w.display()
+            )
+        }
+        Outcome::KeptInUse => "kept: a process has a file open under it, or has it mounted".into(),
+        Outcome::Partial(left) => {
+            let mut text = format!(
+                "freed {} bytes, kept its record: {} path(s) could not be removed",
+                l.bytes,
+                left.len()
+            );
+            for (path, why) in left.iter().take(LEFT_SHOWN) {
+                text.push_str(&format!("; {} ({why})", path.display()));
+            }
+            if left.len() > LEFT_SHOWN {
+                text.push_str(&format!("; and {} more", left.len() - LEFT_SHOWN));
+            }
+            text
+        }
         Outcome::Unowned => "unowned: no ledger record, left alone".into(),
         Outcome::AlreadyGone => "gone: dir already absent, record dropped".into(),
         Outcome::Refused(why) => format!("refused: {why}"),
@@ -146,21 +185,31 @@ fn adopted_logs_root(db: &Database) -> PathBuf {
         .join("adopted")
 }
 
-/// Release one feature's dirs and print the result. Used when a feature
-/// completes: a batch landing, or the last tick on a recorded pending merge.
-/// A missing ledger is not an error: nothing was registered.
+/// What follows a completed landing: release the dirs of each landed feature
+/// (and of the batch), then every worktree-owned dir whose worktree is gone.
+/// Used by the single and the batch landing, and by the last tick on a
+/// recorded pending merge. Each dir considered prints one line with a reason.
+/// Nothing here fails the landing. A missing ledger is not an error: nothing
+/// was registered.
 ///
 /// Each dir's logs move to the feature's log directory first
 /// (`forge_core::build_logs`). That directory is printed, and a dated note on
 /// the handoff records it. A rerun after a refused save finds the logs there
 /// and still records them.
-pub(crate) fn release_feature(db: &mut Database, feature: &str, now: u64) {
+pub(crate) fn release_landed<'a>(
+    db: &mut Database,
+    ids: impl IntoIterator<Item = &'a String>,
+    now: u64,
+) {
     let logs_root = adopted_logs_root(db);
-    release_dirs(db, feature, &logs_root);
-    record_logs(db, feature, &logs_root, now);
+    for id in ids {
+        release_after_landing(db, Select::Named(id), &logs_root);
+        record_logs(db, id, &logs_root, now);
+    }
+    release_after_landing(db, Select::WorktreeOwned, &logs_root);
 }
 
-fn release_dirs(db: &Database, feature: &str, logs_root: &Path) {
+fn release_after_landing(db: &Database, select: Select, logs_root: &Path) {
     let Some(ledger) = default_ledger() else {
         return;
     };
@@ -168,16 +217,7 @@ fn release_dirs(db: &Database, feature: &str, logs_root: &Path) {
         eprintln!("  build output release skipped: HOME is not set, so there is no build root");
         return;
     };
-    match build_output::release_keeping(
-        &ledger,
-        &root,
-        Some(feature),
-        &[],
-        &|id| state_of(db, id),
-        &build_output::dir_in_use,
-        false,
-        &keeper(logs_root),
-    ) {
+    match release_dirs(db, &ledger, &root, select, &[], logs_root, false) {
         Ok(lines) => {
             for l in lines {
                 println!("  build output {}: {}", l.dir.display(), describe(&l));
@@ -185,6 +225,33 @@ fn release_dirs(db: &Database, feature: &str, logs_root: &Path) {
         }
         Err(e) => eprintln!("  build output release skipped: {e}"),
     }
+}
+
+/// `forge_core::build_output::release` with this repo's plan, git dir and
+/// processes.
+fn release_dirs(
+    db: &Database,
+    ledger: &Path,
+    root: &Path,
+    select: Select,
+    check: &[PathBuf],
+    logs_root: &Path,
+    dry_run: bool,
+) -> Result<Vec<build_output::Line>, String> {
+    let common = common_dir(None);
+    let probe = Probe {
+        state: &|id| state_of(db, id),
+        // With no git dir to ask, a worktree counts as live.
+        worktree_gone: &|worktree, dir| {
+            common
+                .as_deref()
+                .is_some_and(|c| build_output::worktree_gone(worktree, dir, c))
+        },
+        in_use: &build_output::dir_in_use,
+        keep_first: &keeper(logs_root),
+        remove: &build_output::remove_path,
+    };
+    build_output::release(ledger, root, select, check, &probe, dry_run)
 }
 
 /// Note the feature's log directory on its handoff, once.
@@ -271,6 +338,88 @@ fn register_target(
     Ok((name, seen, PathBuf::from(dir)))
 }
 
+/// Who owns the dir `worktree` builds in, as (feature, worktree field): the
+/// plan feature of its branch, or the worktree itself. `worktree` is canonical.
+/// It must be the top of a checkout of the repo this process runs in.
+fn worktree_owner(db: &Database, worktree: &Path) -> Result<(String, Option<PathBuf>), String> {
+    let at = worktree.to_str();
+    let top = forge_git::run_in("git", &["rev-parse", "--show-toplevel"], at);
+    let is_top = top.exit_ok
+        && Path::new(top.stdout.trim()).canonicalize().ok().as_deref() == Some(worktree);
+    let common = common_dir(at);
+    if at.is_none() || !is_top || common.is_none() || common != common_dir(None) {
+        return Err(format!(
+            "{} is not a checkout of this repo",
+            worktree.display()
+        ));
+    }
+    // Empty on a detached head, which no feature has.
+    let head = forge_git::run_in("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], at);
+    let branch = head.stdout.trim();
+    let mut of_branch: Vec<&String> = db
+        .features
+        .iter()
+        .filter(|(_, f)| !branch.is_empty() && f.branch_name == branch)
+        .map(|(id, _)| id)
+        .collect();
+    // Two features on one branch: a live one owns the dir.
+    of_branch.sort_by_key(|id| (state_of(db, id) == FeatureState::Finished, *id));
+    if let Some(id) = of_branch.first() {
+        return Ok((id.to_string(), None));
+    }
+    let name = worktree
+        .file_name()
+        .map(|n| format!("worktree-{}", n.to_string_lossy()))
+        .ok_or_else(|| format!("{} has no name", worktree.display()))?;
+    if db.features.contains_key(&name) {
+        return Err(format!(
+            "{name} is a plan feature id: a forgectl without worktree records would free the dir by that feature"
+        ));
+    }
+    Ok((name, Some(worktree.to_path_buf())))
+}
+
+/// `register --worktree <PATH> <DIR>`.
+fn register_worktree(
+    db: &Database,
+    worktree: &Path,
+    dir: PathBuf,
+    ledger: &Path,
+    root: &Path,
+    now: u64,
+) -> Result<String, String> {
+    let worktree = worktree
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", worktree.display()))?;
+    let (feature, owned) = worktree_owner(db, &worktree)?;
+    let whom = match &owned {
+        Some(w) => format!("the worktree {}", w.display()),
+        None => feature.clone(),
+    };
+    let record = OwnerRecord {
+        feature,
+        members: Vec::new(),
+        worktree: owned,
+        dir: dir.clone(),
+        owner: worktree.display().to_string(),
+        created: now,
+    };
+    Ok(
+        match build_output::register_if_absent(ledger, root, record)? {
+            Some(old) => format!(
+                "{} already has a record, for {}. Nothing changed.",
+                dir.display(),
+                old.feature
+            ),
+            None => format!(
+                "Registered {} for {whom} in {}.",
+                dir.display(),
+                ledger.display()
+            ),
+        },
+    )
+}
+
 fn ledger_or_refuse(given: Option<PathBuf>) -> Result<PathBuf, CommandOutcome> {
     given.or_else(default_ledger).ok_or_else(|| {
         eprintln!("cannot find the ledger: run inside a repo or pass --ledger");
@@ -284,9 +433,36 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
             args,
             batch,
             members,
+            worktree,
             owner,
             ledger,
         } => {
+            if let Some(worktree) = worktree {
+                let [dir] = args.as_slice() else {
+                    eprintln!(
+                        "with --worktree, register takes the dir alone: --worktree <PATH> <DIR>"
+                    );
+                    return CommandOutcome::refused();
+                };
+                let ledger = match ledger_or_refuse(ledger) {
+                    Ok(l) => l,
+                    Err(o) => return o,
+                };
+                let root = match build_root_or_refuse() {
+                    Ok(r) => r,
+                    Err(o) => return o,
+                };
+                return match register_worktree(db, &worktree, dir.into(), &ledger, &root, now) {
+                    Ok(said) => {
+                        println!("{said}");
+                        CommandOutcome::ok()
+                    }
+                    Err(why) => {
+                        eprintln!("{why}");
+                        CommandOutcome::refused()
+                    }
+                };
+            }
             let (feature, members, dir) = match register_target(db, args, batch, members) {
                 Ok(t) => t,
                 Err(why) => {
@@ -313,8 +489,9 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                 OwnerRecord {
                     feature,
                     members,
+                    worktree: None,
                     dir: dir.clone(),
-                    owner,
+                    owner: owner.unwrap_or_default(),
                     created: now,
                 },
             ) {
@@ -353,22 +530,14 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                 Err(o) => return o,
             };
             let logs_root = adopted_logs_root(db);
-            let released = build_output::release_keeping(
-                &ledger,
-                &root,
-                feature.as_deref(),
-                &check,
-                &|id| state_of(db, id),
-                &build_output::dir_in_use,
-                dry_run,
-                &keeper(&logs_root),
-            );
+            let select = feature.as_deref().map_or(Select::All, Select::Named);
+            let released = release_dirs(db, &ledger, &root, select, &check, &logs_root, dry_run);
             let mut noted = false;
             if !dry_run {
                 if let Ok(lines) = &released {
                     let freed: std::collections::BTreeSet<&str> = lines
                         .iter()
-                        .filter(|l| l.outcome == Outcome::Freed)
+                        .filter(|l| matches!(l.outcome, Outcome::Freed | Outcome::Partial(_)))
                         .filter_map(|l| l.feature.as_deref())
                         .collect();
                     for id in freed {
@@ -413,6 +582,9 @@ pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64)
                         );
                         if !r.members.is_empty() {
                             row.push_str(&format!("\tbatch of {}", r.members.join(",")));
+                        }
+                        if let Some(w) = &r.worktree {
+                            row.push_str(&format!("\tworktree {}", w.display()));
                         }
                         println!("{row}");
                     }

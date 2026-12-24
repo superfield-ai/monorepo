@@ -27,6 +27,8 @@ crates/web/src/lib.rs
 crates/worker/Cargo.toml
 crates/worker/src/lib.rs
 deny.toml
+deploy/cred-seal.yaml
+deploy/cred.yaml
 deploy/database.yaml
 deploy/deploy.yaml
 deploy/dev.relay.json

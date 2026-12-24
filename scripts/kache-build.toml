@@ -1,7 +1,7 @@
 # Settings for scripts/kache-build.sh. See docs/technical/shared-build-cache-plan.md.
 [cache]
 local_only = true
-local_max_size = "10GiB"
+local_max_size = "50GiB"
 cache_executables = true
 seed_incremental = false
 seed_new_targets = false
