@@ -12,7 +12,7 @@ pub const READ_ONLY: &str = "FORGE_RUSTC_CACHE_READ_ONLY_DIR";
 pub const COMMIT: &str = "FORGE_RUSTC_CACHE_COMMIT";
 
 pub fn wrapper() -> &'static str {
-    env!("CARGO_BIN_EXE_forge-rustc-cache")
+    &*std::env::var("CARGO_BIN_EXE_forge-rustc-cache").unwrap().leak()
 }
 
 /// Removed when the test ends.

@@ -59,7 +59,7 @@ fn every_verb_is_in_the_default_build() {
 
 #[test]
 fn no_cargo_feature_hides_a_verb() {
-    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+    let manifest = std::fs::read_to_string(std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("Cargo.toml"))
         .expect("read Cargo.toml");
     for line in manifest.lines() {
         assert!(

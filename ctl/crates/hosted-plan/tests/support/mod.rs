@@ -163,7 +163,7 @@ impl World {
     /// The program, not started: its whole environment is this world's.
     pub fn program(&self, listen: &str) -> Command {
         let home = self.root.join("home");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_forgectl-hosted-plan"));
+        let mut command = Command::new(&*std::env::var("CARGO_BIN_EXE_forgectl-hosted-plan").unwrap().leak());
         command
             .env_clear()
             // No flowd and no forgectl of the operator's can be found on it.

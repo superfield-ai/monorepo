@@ -24,7 +24,7 @@ impl CheckRunner for Tsc {
         Box::pin(async move {
             let mut req = req.clone();
             if let Some(argv) = req.command.as_mut().filter(|a| a[0] == "tsc") {
-                let tsc = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                let tsc = PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
                     .join("ts-bridge/node_modules/typescript/lib/tsc.js");
                 assert!(tsc.exists(), "run `bun install` in crates/sharp/ts-bridge");
                 argv.splice(0..1, ["bun".to_string(), tsc.display().to_string()]);

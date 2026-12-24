@@ -31,7 +31,7 @@ fn ask(p: &Pushed, base: &str, head: &str) -> SelectionFromCommit {
 }
 
 fn sharp() -> &'static str {
-    env!("CARGO_BIN_EXE_sharp")
+    &*std::env::var("CARGO_BIN_EXE_sharp").unwrap().leak()
 }
 
 fn reasons(e: ForgeError) -> Vec<String> {

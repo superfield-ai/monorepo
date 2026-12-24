@@ -88,7 +88,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .join("../flowd-client/tests/fixtures")
             .join(name),
     )
