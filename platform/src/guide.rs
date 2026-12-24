@@ -858,8 +858,8 @@ fn ci_selection_how_to(facts: &Facts) -> Value {
             "The map is your statement. A file that changes behaviour and has no entry and is not Rust runs everything, which is safe. A wrong entry point selects too little, and nothing checks that for you.",
             "A change of comments or whitespace only is no change, though it can move a line number that a panic message prints.",
             "A changed public item selects every doc test, not only the ones that reach it.",
-            "The trace is the runner's account. It is not in the receipt, which still says only that the attempt passed. The trace runs in the same sandbox as the commit's own build scripts.",
-            "It costs time on every run: Sharp starts rust-analyzer, which loads the workspace before any test starts. trace.trace_millis says how long. On a small project a full run can be faster than the trace.",
+            "The trace is the runner's account. It is not in the receipt, which still says only that the attempt passed. Sharp runs before the first step, in a sandbox of its own, and compiles and runs nothing of the commit.",
+            "It costs time on every run that walks the graph: Sharp starts rust-analyzer, which loads the workspace before any test starts. trace.trace_millis says how long. On the development host's demo, a workspace of two small crates and 11 tests, the trace took 3 to 8 seconds and the whole test step took about 1 second. So on a small project selection is slower than running everything. It can pay only where the tests it leaves out cost more than the trace.",
         ],
         "calls": calls,
     })

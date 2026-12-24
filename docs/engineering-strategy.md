@@ -612,6 +612,8 @@ How level two chooses (`ci/affected-packages.py`, called by `ci/select-packages.
 
 **The forge plan asks for more, and it is not decided.** `docs/prototypes/forge-prototype-plan.md` section 4.6 proposes that the hosted forge gate its customers' merges on symbol selection. None of the owner's decisions of 22 December 2026 turns that on. This section's rule stands until the owner approves a shadow report.
 
+**A prototype departure, recorded 24 December 2026.** On the forge prototype branch a hosted project's own setting, `prototype_select_checks`, lets a run select its checks by `sharp ci-trace` and lets that run land a candidate. No shadow report was approved for it. It is deduced from owner decision 24 of the forge plan, in which the owner also called the two-week sample "arbitrary". It is off by default and changes nothing in this repository's own CI. The owner may overrule it.
+
 ### Per-check evidence carry-forward
 
 `ci-per-check-evidence-carry-forward`, 28 October 2026. This generalises the docs-only rule above to any trunk delta, one check at a time, as chapter 7 of `docs/technical/agentic-development/` specifies ("Carry evidence forward when trunk advances"). It ships in shadow mode only. It records what reuse would have done and never lets a reused result gate a merge. Reuse of a step on an identical tree is a separate rule. It is on since 11 December 2026 ("Result reuse on an identical tree is on" above).

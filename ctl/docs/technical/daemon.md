@@ -533,6 +533,10 @@ control_plane:
 #     name: ci-step
 #     disk_bytes: 2147483648         # over the checkout and the writable mounts. Observed, not a hard quota
 #     cpu_seconds: 3600              # CPU time of one step
+#   sharp_selection:                 # a run that names a trunk commit gets Sharp's trace before its first step
+#     program: /path/to/sharp        # bound read-only into the trace's own run
+#     toolchain: /path/to/toolchain  # optional: bin/cargo, bin/rust-analyzer and the standard library's source
+#     seconds: 300                   # Sharp gives up after this long, and everything runs
 ```
 
 ## The prototype step runtime over FastEnv
@@ -586,6 +590,21 @@ section 12). It ran once on the forge demo on 23 December 2026 and has no test.
   version 1 server (`redesign-architecture.md`, I-3). `image` and `docker_arg` answer `ci_step_capability_refused`.
   With Docker nothing changes: the operator's grants decide at run time. Both refusals of FastEnv's canon are
   deduced from it, not decided by the owner.
+- `sharp_selection` gives a run Sharp's trace of its change (`ctl/crates/flowd/src/sharp_selection.rs`, forge plan
+  section 4.6 and owner decision 24). ctl links no Sharp crate: flowd runs the `sharp` program. A run of a
+  registered workflow version may name a trunk commit (`ExecutionSpec.selection_base_oid`), and words for a forced
+  full run (`selection_force_full`). Before the attempt's first step flowd then runs `sharp ci-trace` once in the
+  step runtime, with the program and the toolchain bound read-only and the project's own clone as the repository.
+  The trace is kept in the attempt record as the JSON text Sharp printed, and `GetExecution` answers it as
+  `selection_json`. A step whose flow file says `select: rust-tests` runs with `SUPERFIELD_SELECTION=all`, or with
+  `SUPERFIELD_SELECTION=selected` and one `cargo test` argument list a line in `SUPERFIELD_CARGO_TEST_ARGS`. With
+  an empty selection flowd does not start the step: it records exit 0, the runtime `not_reached` and one line of
+  output. Every other step runs as before. When Sharp gives no trace, flowd writes one that runs everything and
+  names the cause (`selection_not_configured`, `base_not_in_repository`, `sharp_did_not_run`,
+  `sharp_gave_no_trace`). The operator's pinned gate never selects. `select:` and `inputs:` on one step are
+  refused when the flow file is registered. The receipt is unchanged: it does not hold the trace, and a step that
+  did not run counts as passed in it. Off by default. It ran on the forge demo on 24 December 2026 and has no
+  test.
 - `build_store` binds a store of compiled crates into every step (`ctl/crates/flowd/src/build_store_mounts.rs`,
   forge plan section 4.7). `<owner>` is the folder that holds the project's registered repository. A host program
   outside every job makes and fills `<root>/<owner>/store` as a trunk-only store of `forge-rustc-cache`. flowd binds
