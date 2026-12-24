@@ -1965,3 +1965,20 @@ Choice:
 - This must not cost one database round trip for each entry. The inserts travel together in one trip, through `melt_pg::Connection::query_pipelined`.
 - All entries are committed before any property is fetched.
 Alternatives: one multi-row insert or one transaction for all entries (not taken: the concerns above). Deferred or asynchronous audit writes (not taken: the entry must exist before the access).
+
+## 2026-12-24: `melt/v0.6.0` is cut after both release gates, for the removed public items since `melt/v0.5.0`
+
+Status: owner decision of 23 December 2026: cut a minor release of melt after `ccsd-install-plan-prints-every-service-step`. Built in feature `melt-release-0-6-0`.
+Choice:
+- Every melt crate moves to 0.6.0, by minor for removed public items (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it, including the exact `=X.Y.Z` pins. `MELT_VERSION`, the lock of the melt-etl no-store probe and the lock of the melt-ui wasm probe move in the same commit. The last two releases missed the wasm probe.
+- `melt/v0.6.0` names `ac1c5e2f39f4bc9c6effe3045d4eb17e9fe8324a`. It is a fix of three tests on top of `1a518faa54ab84d7cec66847e21667e2e3fe9054`, the commit that moves the version and nothing else. "A small fix after the release gate is proven by its package delta" (`docs/engineering-strategy.md`, section 4) covers it. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section.
+- The evidence tier is gated, the first for melt. The changelog head now defines that tier by the two gates and a tag cut by hand, because `ctl/scripts/release-tag.sh` refuses the name `melt/v0.6.0`.
+- The gates: each file is under `~/tmp/superfield-auto-s5/release/`.
+  - The full package job on the version commit: 62 packages, 105 minutes, 8 test threads, 11,992 of 11,995 tests passed (`packages-1.log`, `packages.evidence`). The three failures were `each_binary_answers_as_it_did_before_the_move` and `ccsd_ctl_refuses_an_argument_that_is_not_utf8_without_showing_it` of `ccsd-core::program_surface`, and `every_command_the_shell_lists_returns_to_the_prompt` of `forgectl::docs`. Their expected texts did not follow a changed command line.
+  - The package job of `ccsd-core` and `forgectl` on the release commit: 2,330 tests passed, none failed or flaky (`packages-2.log`).
+  - The sandboxed end-to-end gate on the release commit: 6 tests passed. The receipt is `~/.local/state/forge/sandbox-gate/<release commit>`.
+  - The git round trip on the release commit passed (`git-roundtrip.log`).
+  - Blueprint's own gate passed in the fast gate of both package jobs. `scripts/ci-gates.sh` runs it in every mode, so the `blueprint` mode did not run by itself.
+  - Not run: a repeat of the package job to prove that it reuses passes.
+- Tests that passed only on a retry: five in the full job. `fastenv::runtime_journal` and `fastenv::wire_lifecycle` (one test each) hit the 30 minute limit while another build shared the disk, then passed in 15 and 14 minutes. One test of `melt-cli::deploy_pg_rotation`, `the_broker_serves_past_the_session_bound_and_a_core_restart_rebinds_it`, failed because a renewal call to CCSD got no answer in time (`Resource temporarily unavailable`) in the same period. Both tests of `superfield-platform::key_loss_recovery` failed because the `superfield-platform` program was replaced while they ran, so their git hook found no file.
+Alternatives: 0.5.1 (not taken: public items are removed). The fast gate alone, as for `melt/v0.5.0` (not taken: the code under the version had no green package job).

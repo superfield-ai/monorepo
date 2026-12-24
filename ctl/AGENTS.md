@@ -146,10 +146,13 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   and `forgectl release-tag` is removed, with its flowd request and its
   `release-tag` grant (`forgectl-groups-are-not-releases`, owner concern of
   15 December 2026). Do not cut a tag because a group completed.
+- **A melt tag is cut by hand.** `scripts/release-tag.sh` refuses the name
+  `melt/v<version>`. Run `scripts/sandbox-gate.sh check <commit>`, then
+  `git tag -a melt/v<version> <commit> -m "melt/v<version>"` once the commit is on
+  `main`, then `git push origin melt/v<version>`.
 - **Each repo names and cuts its own releases.** This repo cuts
-  `v<version>` for ctl and `melt/v<version>` for melt, through
-  `scripts/release-tag.sh`. The script refuses a commit the sandboxed gate
-  has not passed on, and it never pushes
+  `v<version>` for ctl, through `scripts/release-tag.sh`. The script
+  refuses a commit the sandboxed gate has not passed on, and it never pushes
   (`docs/technical/sandboxed-run-gate.md`).
 - **`forgectl backup` pushes the repo's own tags.** It pushes trunk and the
   tags reachable from trunk that match `release_tag_patterns` in
