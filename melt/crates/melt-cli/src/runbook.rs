@@ -37,14 +37,15 @@ fn checked(text: String) -> Result<String, String> {
 
 /// `runbooks/deployment-dev.yaml` of the app `name`: the deployment exemplar on `env:dev` with the commands that
 /// bring the app up through `melt dev up` (`docs/design/runbooks.md`, "Runbook kinds"). Every command runs from the
-/// app root. The run root is outside the runbook state, so `melt dev stop` removes no record.
-pub fn emit_deployment_dev(name: &str) -> Result<String, String> {
+/// app root. The dev directory is `<host_dir>/dev`. The run root is outside the runbook state, so `melt dev stop`
+/// removes no record.
+pub fn emit_deployment_dev(name: &str, host_dir: &str) -> Result<String, String> {
     if !valid_name(name) {
         return Err(
             "name must be lowercase letters, digits, and dashes, starting with a letter".into(),
         );
     }
-    let dir = format!("/var/tmp/melt-dev/{name}");
+    let dir = format!("{host_dir}/dev");
     let mut flow = exemplar_of(RunbookKind::Deployment, Env::Dev, "deployment-dev");
     for step in &mut flow.steps {
         let command = match step.id.as_str() {
@@ -150,7 +151,7 @@ mod tests {
 
     #[test]
     fn emit_deployment_dev_sets_every_command() {
-        let text = emit_deployment_dev("demo").unwrap();
+        let text = emit_deployment_dev("demo", "/h/demo").unwrap();
         assert!(!text.contains("melt runbook todo"), "{text}");
         let flow = check(&text).unwrap_or_else(|v| panic!("{v:?}"));
         assert_eq!(flow.name, "deployment-dev");
@@ -168,7 +169,7 @@ mod tests {
             [
                 (
                     "dev:image-provenance",
-                    "melt image verify /var/tmp/melt-dev/demo/layouts/server"
+                    "melt image verify /h/demo/dev/layouts/server"
                 ),
                 (
                     "dev:preflight",
@@ -176,15 +177,15 @@ mod tests {
                 ),
                 (
                     "dev:deploy",
-                    "melt dev up deploy/dev.yaml --root /var/tmp/melt-dev/demo/run --relay deploy/dev.relay.json"
+                    "melt dev up deploy/dev.yaml --root /h/demo/dev/run --relay deploy/dev.relay.json"
                 ),
                 (
                     "dev:verify-postflight",
-                    "melt dev status /var/tmp/melt-dev/demo/run"
+                    "melt dev status /h/demo/dev/run"
                 ),
             ]
         );
-        assert!(emit_deployment_dev("../x").is_err());
+        assert!(emit_deployment_dev("../x", "/h/demo").is_err());
     }
 
     #[test]

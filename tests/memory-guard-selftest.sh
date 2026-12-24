@@ -5,6 +5,7 @@
 # Cases, against a fake cgroup directory:
 #   below    — usage under the trigger evicts nothing;
 #   above    — usage over the trigger evicts the files under the watched directory and reports the count;
+#   no sync  — an eviction never calls os.sync(), which waits for the writes of the whole host;
 #   inactive — usage is memory.current minus inactive_file, as `docker stats` shows it, so a cache that is all inactive
 #              evicts nothing;
 #   oom      — oom_kill above 0 in memory.events prints an infrastructure failure naming memory;
@@ -48,6 +49,15 @@ fake 5000 0 0
 out=$(run)
 echo "$out" | grep -q ' 1 evictions, 2 files, oom_kill 0' || fail "above: $out"
 echo "ok: above"
+
+out=$(MEMORY_GUARD_CGROUP="$TMP/cg" MEMORY_GUARD_TRIGGER_BYTES=1000 python3 -c '
+import os, runpy, sys
+def sync(): raise SystemExit("os.sync() was called")
+os.sync = sync
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "$ROOT/ci/memory-guard.py" --once "$TMP/watched" 2>&1) || true
+echo "$out" | grep -q ' 1 evictions, 2 files, oom_kill 0' || fail "no sync: $out"
+echo "ok: no sync"
 
 fake 5000 4500 0
 out=$(run)

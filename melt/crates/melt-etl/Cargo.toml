@@ -4,51 +4,44 @@
 [package]
 name = "melt-etl"
 description = "Journaled, resumable ingestion: cursor advances only after data is durable, idempotent raw sink, quarantine, reconciliation."
-version = "0.5.0"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# rcgen and libc are named only in melt-http's tests/relay_support, which tests/fetch_redirect.rs includes by `#[path]`,
+# rcgen, libc and rustls are named only in melt-http's tests/relay_support, which tests/fetch_redirect.rs includes by `#[path]`,
 # so melt check's scan of this crate's own files does not see them.
 [package.metadata.melt]
-unused-ok = ["libc", "rcgen"]
+unused-ok = ["libc", "rcgen", "rustls"]
 
 # `store` is the runner, the raw sink, and reconciliation: everything that needs Postgres and the KMS. A
 # database-free worker turns it off (`default-features = false`) and keeps the sources, the source contract, and
 # the runner `Config` (melt/docs/design/etl.md). The probe crate no-store-probe proves the split.
-#
-# `imap` is the IMAP source (`melt_etl::imap`) and its client, async-imap. It is on by default so a consumer that
-# ingests mail keeps it with no change. A consumer that ingests no mail turns it off and then has no async-imap and
-# no pin-utils in its tree (RUSTSEC-2026-0441; melt/docs/decisions.md, 13 November 2026).
 [features]
-default = ["store", "imap"]
+default = ["store"]
 store = ["dep:melt-pg", "dep:melt-cred"]
-imap = ["dep:async-imap"]
 
 [dependencies]
-async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"], optional = true }
 csv = "1.4"
-melt-core = { version = "0.5.0", path = "../melt-core" }
-melt-cred = { version = "0.5.0", path = "../melt-cred", optional = true }
-melt-http = { version = "0.5.0", path = "../melt-http", default-features = false }
-melt-pg = { version = "0.5.0", path = "../melt-pg", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+melt-core = { version = "0.6.0", path = "../melt-core" }
+melt-cred = { version = "0.6.0", path = "../melt-cred", optional = true }
+melt-http = { version = "0.6.0", path = "../melt-http", default-features = false }
+melt-pg = { version = "0.6.0", path = "../melt-pg", optional = true }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11.0"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-melt-data = { version = "0.5.0", path = "../melt-data" }
-melt-runtime = { version = "0.5.0", path = "../melt-runtime" }
+melt-data = { version = "0.6.0", path = "../melt-data" }
+melt-runtime = { version = "0.6.0", path = "../melt-runtime" }
 # tests/fetch_redirect.rs: the one-hop redirect through fastenv's real relay outside class, with melt-http's shared
 # relay support (`#[path]`): fastenv's relay and its agent forked by libc, and rcgen's test authority for the `.test`
 # hosts, the versions melt-http's and melt-quic's tests pin. Melt may link fastenv (scripts/product-deps.toml).
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # These tests drive the runner into Postgres, so they need `store`.
 [[test]]
@@ -66,12 +59,3 @@ required-features = ["store"]
 [[test]]
 name = "http_api"
 required-features = ["store"]
-
-[[test]]
-name = "imap_greenmail"
-required-features = ["store", "imap"]
-
-# The IMAP adapter against a fake server needs only the IMAP source.
-[[test]]
-name = "imap_fake"
-required-features = ["imap"]

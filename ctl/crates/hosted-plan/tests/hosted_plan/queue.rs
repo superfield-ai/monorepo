@@ -173,6 +173,7 @@ fn a_candidate_lands_whole_once_flowd_passed_it() {
         source: FLOWD_SOURCE.into(),
         recorded_at: 1,
         run_id: None,
+        lane: None,
     });
     db.put_batch(record);
     db.save(&world.store).unwrap();

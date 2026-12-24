@@ -4,7 +4,7 @@
 [package]
 name = "melt-inference"
 description = "Provider-neutral model client on melt-http: single calls, batches, a reserve-then-settle spend cap, integer micro-unit accounting, quote grounding, and one span per call."
-version = "0.5.0"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -13,19 +13,14 @@ repository.workspace = true
 # crate is in melt/docs/deps.md.
 [dependencies]
 anomaly = { version = "=0.1.0", path = "../../../anomaly/crates/anomaly" }
-melt-cred = { version = "=0.5.0", path = "../melt-cred" }
+melt-cred = { version = "=0.6.0", path = "../melt-cred" }
 # Default features off: melt-http's default `auth` links melt-auth and through it Postgres. melt-inference uses the
 # client only, so it stays database-free (melt/docs/design/inference.md). scripts/check-melt-inference-deps.sh holds it.
-melt-http = { version = "=0.5.0", path = "../melt-http", default-features = false }
+melt-http = { version = "=0.6.0", path = "../melt-http", default-features = false }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
 tokio = { version = "=1.54.1", features = ["time"] }
 zeroize = "=1.9.0"
-# PDF text extraction for grounding (src/pdf.rs). Untrusted input: src/pdf.rs bounds size, pages, inflated bytes and time.
-# Default features off, and never `font_embedding`: lopdf 0.42 linked ttf-parser (RUSTSEC-2026-0192, unmaintained),
-# 0.45 and later do not. tests/no_ttf_parser.rs holds it (melt/docs/decisions.md, 2026-11-06).
-lopdf = { version = "=0.47.0", default-features = false }
-flate2 = "=1.1.9"
 # The provisional import (option D, melt/docs/decisions.md 2026-11-04). Off by default. Only src/bought.rs names it.
 rig-core = { version = "=0.46.0", default-features = false, optional = true }
 
@@ -36,4 +31,4 @@ bought-adapter = ["dep:rig-core"]
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
 # The model-service double these tests run against, the same copy apps use (melt_test::model).
-melt-test = { version = "=0.5.0", path = "../melt-test" }
+melt-test = { version = "=0.6.0", path = "../melt-test" }

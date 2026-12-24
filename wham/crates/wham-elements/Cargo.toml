@@ -5,6 +5,10 @@ version = "0.1.0"
 edition = "2021"
 description = "HTML spec element layer for the wham GPU-rendered forms library — form model, text editing, validation, and accessibility"
 
+[package.metadata.ci]
+# The property tests in src/text.rs read the PROPTEST_ variables, which set their cases and their seed.
+uncached = ["wham_elements"]
+
 [lib]
 path = "src/lib.rs"
 

@@ -5,6 +5,10 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "How a test that cannot run here says so: by name, with its reason, into the CI report"
 
+[package.metadata.ci]
+# The library reads FORGE_ and CI variables that say what a skipped test does, and both binaries read TMPDIR.
+uncached = ["forge_test_skip", "records"]
+
 [lib]
 name = "forge_test_skip"
 path = "src/lib.rs"

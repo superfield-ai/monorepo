@@ -4,7 +4,7 @@
 //! by themselves, so the broker revokes them at the expiry it reported
 //! ([`Expiry::Broker`]).
 //!
-//! `bin/ccsd-provider-broker.rs` reads its config and calls [`run`]. The body
+//! `programs/ccsd_provider_broker.rs` reads its config and calls [`run`]. The body
 //! lives here so tests and the future real signer reach the same seam: the
 //! App JWT signer is a parameter ([`AppJwtSigner`]), never a field of a config.
 //!

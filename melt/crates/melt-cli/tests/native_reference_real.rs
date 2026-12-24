@@ -1136,7 +1136,7 @@ fn step_build(run: &mut Run) -> Step {
     run.names.worker_image = Some((layouts.join("worker"), worker_d));
     // The shipped binaries this run starts, built into this test's own target directory.
     for (package, bin) in [
-        ("fastenv", "fastenv"),
+        ("fastenv-cli", "fastenv"),
         ("ccsd-core", "ccsd"),
         ("ccsd-core", "ccsd-ctl"),
         ("ccsd-core", "ccsd-pg-broker"),
@@ -1691,8 +1691,6 @@ fn step_database(run: &mut Run) -> Step {
 /// The administrator's broker, then phase two: the whole spec.
 fn step_deploy(run: &mut Run) -> Step {
     let root = run.root();
-    // `melt deploy` looks for ccsd-pg-broker beside itself.
-    assert!(ccsd_bin("ccsd-pg-broker").is_file());
     start_admin_broker(run).map_err(|e| format!("the administrator's broker: {e}"))?;
     let mut spec = deployed(run, run.names.spec())?;
     if run.opts.drop_quic_ingress {

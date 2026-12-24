@@ -484,6 +484,59 @@ fn runbook_proof_is_bound_to_its_gate_and_digest_and_is_a_short_scopeless_user_t
     assert_eq!(o.status.code(), Some(3), "{}", text(&o.stderr));
 }
 
+/// `attest stage:report` by the built binary with the test-only bypass variable set, plus `extra` arguments.
+fn attest_with_bypass(rig: &Rig, extra: &[&str]) -> Output {
+    let mut args = vec!["attest", "stage:report", "--note", "x"];
+    args.extend_from_slice(extra);
+    rig.command("stage", DIGEST_A, &args)
+        .env("MELT_RUNBOOK_DEFEAT_INSECURE_AUTH", "1")
+        .env("MELT_OPERATOR", "mallory")
+        .env("MELT_OPERATOR_SCOPES", "cutover")
+        .output()
+        .unwrap()
+}
+
+fn assert_refused_and_unattested(rig: &Rig, o: &Output) {
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("MELT_RUNBOOK_DEFEAT_INSECURE_AUTH"),
+        "{}",
+        text(&o.stderr)
+    );
+    let status = rig.run("stage", DIGEST_A, &["status"]);
+    assert!(
+        text(&status.stdout)
+            .lines()
+            .any(|l| l.starts_with("stage:report") && l.ends_with("waiting")),
+        "{}",
+        text(&status.stdout)
+    );
+}
+
+#[test]
+fn runbook_attest_of_a_release_build_refuses_the_insecure_auth_variable() {
+    let rig = Rig::new("bypass", |_| {});
+    rig.pass_steps();
+    let o = attest_with_bypass(&rig, &[]);
+    assert_refused_and_unattested(&rig, &o);
+}
+
+#[test]
+fn runbook_attest_refuses_the_insecure_auth_variable_even_with_a_valid_proof() {
+    let rig = Rig::new("bypassproof", |_| {});
+    rig.pass_steps();
+    let proof = proof_line(&rig.proof_on_terminal(
+        "stage",
+        &["proof", "stage:report", "--as", "alice"],
+        "stage:report",
+    ));
+    let o = attest_with_bypass(&rig, &["--proof", &proof]);
+    assert_refused_and_unattested(&rig, &o);
+    // The same proof attests once the variable is unset, so the variable alone refused it.
+    let o = attest(&rig, "stage", DIGEST_A, "stage:report", &proof);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+}
+
 #[test]
 fn runbook_design_doc_lists_the_proof_command_and_its_limits() {
     let doc = std::fs::read_to_string(

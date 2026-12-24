@@ -273,7 +273,12 @@ fn connect(source: &VaultSource, url: &Url) -> Result<Box<dyn Stream>, String> {
             })?;
         }
     }
-    let config = rustls::ClientConfig::builder()
+    // The provider is named here because rustls cannot choose one when a build
+    // links both ring and aws-lc-rs. A library installs no process-level one.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS setup failed: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let server_name = rustls_pki_types::ServerName::try_from(url.host.clone())
@@ -376,9 +381,11 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 pub(crate) mod test_double {
     //! A loopback HTTP/1.1 server speaking just enough of Vault's API for the
     //! tests: AppRole login and a KV v2 read, with configurable refusals.
+    //! `start_tls` serves the same API over TLS. It names its crypto provider
+    //! and installs none, so it cannot hide a client that names none.
 
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     #[derive(Default, Clone)]
@@ -404,16 +411,76 @@ pub(crate) mod test_double {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            for mut stream in listener.incoming().flatten() {
                 let b = behaviour.clone();
                 let seen = Arc::clone(&seen);
-                std::thread::spawn(move || serve(stream, &b, &seen));
+                std::thread::spawn(move || {
+                    serve(&mut stream, &b, &seen);
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                });
             }
         });
         Server { address, requests }
     }
 
-    fn serve(mut stream: TcpStream, b: &Behaviour, seen: &Mutex<Vec<String>>) {
+    /// A certificate authority made for one test.
+    pub struct TestCa {
+        pub pem: String,
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    }
+
+    pub fn test_ca() -> TestCa {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let pem = params.self_signed(&key).unwrap().pem();
+        TestCa {
+            pem,
+            issuer: rcgen::Issuer::new(params, key),
+        }
+    }
+
+    /// `start` over TLS, with a certificate for 127.0.0.1 signed by `ca`.
+    pub fn start_tls(behaviour: Behaviour, ca: &TestCa) -> Server {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca.issuer)
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    rustls_pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                )
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("https://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let b = behaviour.clone();
+                let seen = Arc::clone(&seen);
+                let conn = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                std::thread::spawn(move || {
+                    let mut stream = rustls::StreamOwned::new(conn, tcp);
+                    serve(&mut stream, &b, &seen);
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
+                    let _ = stream.sock.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        Server { address, requests }
+    }
+
+    fn serve(stream: &mut (impl Read + Write), b: &Behaviour, seen: &Mutex<Vec<String>>) {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let (head_end, mut body_len) = loop {
@@ -509,13 +576,12 @@ pub(crate) mod test_double {
             )
         };
         let _ = stream.write_all(response.as_bytes());
-        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_double::{start, Behaviour};
+    use super::test_double::{start, start_tls, test_ca, Behaviour, TestCa};
     use super::*;
 
     fn no_env(_: &str) -> Option<String> {
@@ -661,6 +727,67 @@ mod tests {
         let err = fetch(&gone, &no_env).unwrap_err();
         assert!(err.contains("cannot connect"), "{err}");
         assert!(err.starts_with(&gone.describe()), "{err}");
+    }
+
+    /// Writes the CA to a file of this test's own and returns its path.
+    fn ca_file(tag: &str, ca: &TestCa) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "forge-agent-vault-{tag}-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, &ca.pem).unwrap();
+        path
+    }
+
+    fn https_source(address: &str, ca_file: Option<PathBuf>) -> VaultSource {
+        let auth = VaultAuth::Token {
+            token: Some("s.good".into()),
+            token_env: None,
+        };
+        VaultSource {
+            ca_file,
+            ..source(address, auth)
+        }
+    }
+
+    /// Installs no crypto provider, on purpose: `connect` must name its own.
+    /// A sibling test cannot hide that, because the fetch must leave the
+    /// process with no provider either.
+    #[test]
+    fn an_https_vault_signed_by_the_ca_file_reads_the_field() {
+        let ca = test_ca();
+        let server = start_tls(behaviour(), &ca);
+        assert!(server.address.starts_with("https://"));
+        let pem = ca_file("trusted", &ca);
+        let fetched = fetch(&https_source(&server.address, Some(pem.clone())), &no_env);
+        let _ = std::fs::remove_file(&pem);
+        assert_eq!(
+            String::from_utf8(fetched.unwrap()).unwrap(),
+            "{\"claudeAiOauth\":{\"expiresAt\":99999999999999}}"
+        );
+        assert_eq!(
+            server.requests.lock().unwrap().clone(),
+            vec!["GET /v1/secret/data/agents/claude"]
+        );
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "the fetch installed a process-level crypto provider"
+        );
+    }
+
+    #[test]
+    fn an_https_vault_with_an_untrusted_certificate_is_refused_by_name() {
+        let server = start_tls(behaviour(), &test_ca());
+        let other = ca_file("other", &test_ca());
+        for ca in [Some(other.clone()), None] {
+            let src = https_source(&server.address, ca);
+            let err = fetch(&src, &no_env).unwrap_err();
+            assert!(err.starts_with(&src.describe()), "{err}");
+            assert!(err.contains("invalid peer certificate"), "{err}");
+        }
+        let _ = std::fs::remove_file(&other);
+        // The token was never sent to the server it could not verify.
+        assert!(server.requests.lock().unwrap().is_empty());
     }
 
     #[test]

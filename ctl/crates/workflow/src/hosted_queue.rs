@@ -901,6 +901,7 @@ fn keep_verdict(
         source: FLOWD_SOURCE.into(),
         recorded_at: now,
         run_id: Some(run_id),
+        lane: None,
     });
     db.put_batch(record);
 }

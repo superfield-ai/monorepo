@@ -47,7 +47,7 @@ use melt_worker::transport::{QuicControllerClient, WorkerRow, WorkerScope};
 use melt_worker::ApiError;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The line `melt deploy scheduler` prints once every scaled service is wired and its loops start. A caller that
@@ -870,17 +870,21 @@ pub struct Unretired {
 }
 
 /// Drain, stop and release every replica the authority holds, for the stop request of `melt deploy stop`
-/// ([`Scheduler::retire_tick`]). It returns once none is held. At `bound` the error names each replica still held
-/// and what the last pass observed. It returns at once, naming the reason, when `refused` says the job token can end
+/// ([`Scheduler::retire_tick`]). It returns once none is held. At `bound` past `asked`, when this process saw the
+/// stop request, the error names each replica still held and what the last pass observed. At least one pass runs,
+/// even when the bound has passed before the call. It returns at once, naming the reason, when `refused` says the job token can end
 /// nothing more. Each replica left carries the last observation that named it, such as the provider's answer to its
 /// stop, or else what the last pass observed.
 pub fn retire(
     w: &mut Wired,
     bound: Duration,
+    asked: std::time::Instant,
     mut refused: impl FnMut() -> Option<String>,
     mut observe: impl FnMut(&TickReport, &[OrphanFinding]),
 ) -> Result<(), Unretired> {
-    let until = std::time::Instant::now() + bound;
+    // Counted from the request, as the wait of `melt deploy stop` is: a pass the loop was in used up part of it.
+    let until = asked + bound;
+    let mut passed = false;
     let mut why: Vec<String> = Vec::new();
     // The last observation that named each replica.
     let mut about: BTreeMap<String, String> = BTreeMap::new();
@@ -890,7 +894,7 @@ pub fn retire(
             return Ok(());
         }
         let over = refused();
-        if over.is_some() || std::time::Instant::now() >= until {
+        if over.is_some() || (passed && std::time::Instant::now() >= until) {
             let ran_out = format!(
                 "it was still held when the scheduler's stop bound of {} s ran out, and no pass named a reason",
                 bound.as_secs()
@@ -949,14 +953,16 @@ pub fn retire(
             }
         }
         observe(&report, &findings);
+        passed = true;
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
 /// Wire every scaled service, then run one loop per service until `stop`. A job token the provider refuses ends the
 /// call before a service is set up. Every service is wired before any loop
-/// runs, so a refusal of one starts none. Returns one summary line per service. With `retire_replicas` set when a
-/// loop stops, its replicas are drained, stopped and released before the call returns ([`retire`]), and a replica
+/// runs, so a refusal of one starts none. Returns one summary line per service. With `retire_asked` set when a
+/// loop stops, to the time the stop request was seen, its replicas are drained, stopped and released before the call
+/// returns ([`retire`]), and a replica
 /// that could not be is the error. Without it they are left as they are, for a successor to adopt. Once the loops
 /// ran, each replica left by a failed retire or a refused job token is recorded in [`SCHEDULER_LEFT`] beside the
 /// services' state directories, with its reason, and a run that left none removes the record.
@@ -964,7 +970,7 @@ pub fn run_scaled(
     configs: Vec<WireConfig>,
     deps: &dyn ScaleDeps,
     stop: &AtomicBool,
-    retire_replicas: &AtomicBool,
+    retire_asked: &OnceLock<std::time::Instant>,
     observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
 ) -> Result<Vec<String>, String> {
     let mut wired = Vec::new();
@@ -1061,7 +1067,7 @@ pub fn run_scaled(
                         "{service}: scheduler loop stopped after {ticks} reconcile passes"
                     ));
                 let over = || refused.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                if !retire_replicas.load(Ordering::SeqCst) {
+                let Some(&asked) = retire_asked.get() else {
                     // A refused token ended the loop: what it still holds is left, for that reason.
                     if let (Some(why), Ok(held)) = (over(), w.scheduler.held_replicas()) {
                         unended.lock().unwrap_or_else(|p| p.into_inner()).extend(
@@ -1071,8 +1077,8 @@ pub fn run_scaled(
                         );
                     }
                     return;
-                }
-                match retire(w, bound, over, see) {
+                };
+                match retire(w, bound, asked, over, see) {
                     Ok(()) => lines
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1295,7 +1301,7 @@ pub fn scheduler_with(
     let stop_file = crate::native_deploy::stop_request(spec);
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
-    let retire_replicas = AtomicBool::new(false);
+    let retire_asked = OnceLock::new();
     // DEFEAT HOOK (tests only): the scheduler stops on request and leaves its replicas, as it once did.
     #[cfg(test)]
     let end = !tests::TEST_KEEP_REPLICAS.with(|d| d.get());
@@ -1307,7 +1313,9 @@ pub fn scheduler_with(
             .is_ok_and(|t| t >= run.started);
         if asked {
             // Only this request ends the replicas. Set first: a loop reads it once it sees `stop`.
-            retire_replicas.store(end, Ordering::SeqCst);
+            if end {
+                retire_asked.get_or_init(std::time::Instant::now);
+            }
             stop.store(true, Ordering::SeqCst);
         }
     };
@@ -1324,7 +1332,7 @@ pub fn scheduler_with(
             .map_err(|rs| rs.join("\n"))
             .and_then(|mut configs| {
                 configs.iter_mut().for_each(&tune);
-                run_scaled(configs, deps, &stop, &retire_replicas, observe)
+                run_scaled(configs, deps, &stop, &retire_asked, observe)
             });
         done.store(true, Ordering::SeqCst);
         out
@@ -2965,6 +2973,86 @@ pub(crate) mod tests {
             dbl.running().is_empty(),
             "the exact incarnation was stopped"
         );
+    }
+
+    // ---- the scheduler's stop bound (feature melt-deploy-stop-keeps-dependencies-while-the-scheduler-runs) --
+
+    #[test]
+    fn a_pass_in_progress_at_the_stop_request_uses_up_part_of_the_retire_bound() {
+        // Many retiring passes long, so a bound counted from the end of the pass shows as more than one.
+        const BOUND: Duration = Duration::from_secs(8);
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        // The replica stays held, so only the bound ends the retire.
+        deps.refuse_stop = true;
+        deps.stop_bound = Some(BOUND);
+        let dir = tmp("melt-sched-bound-from-request");
+        let spec = scaled_spec(&dir.0, "    scale: {min: 1, max: 1}\n");
+        let mut configs = crate::native_deploy::wire_configs(&spec)
+            .map_err(|r| r.join("\n"))
+            .unwrap();
+        configs.iter_mut().for_each(fast);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = OnceLock::new();
+        let (in_pass, pass_began) = std::sync::mpsc::channel::<()>();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let finished = Mutex::new(finished);
+        // Passes observed after the one in progress: the loop has seen the request, so each is a retiring pass.
+        let held_one = AtomicBool::new(false);
+        let retiring = AtomicUsize::new(0);
+        let observe = |_: &str, t: &TickReport, _: &[OrphanFinding]| {
+            deps.clock.pass();
+            if held_one.load(Ordering::SeqCst) {
+                retiring.fetch_add(1, Ordering::SeqCst);
+            } else if !t.started.is_empty() {
+                held_one.store(true, Ordering::SeqCst);
+                in_pass.send(()).unwrap();
+                finished.lock().unwrap().recv().unwrap();
+            }
+        };
+        let deadline = Deadline::arm(&stop);
+        let out = std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                crate::scheduler_wiring::run_scaled(configs, &deps, &stop, &asked, &observe)
+            });
+            pass_began.recv_timeout(RUN_DEADLINE).unwrap();
+            asked.set(std::time::Instant::now()).unwrap();
+            stop.store(true, Ordering::SeqCst);
+            // The pass outlasts the bound. A longer sleep changes nothing.
+            std::thread::sleep(BOUND + Duration::from_secs(1));
+            finish.send(()).unwrap();
+            run.join().unwrap()
+        });
+        deadline.check("the retire to give up");
+        let why = out.expect_err("the replica the provider keeps is named");
+        assert!(why.contains("replica/shop/render/1 is still held"), "{why}");
+        assert_eq!(retiring.load(Ordering::SeqCst), 1, "{why}");
+    }
+
+    #[test]
+    fn a_retire_whose_bound_has_passed_still_runs_one_retiring_pass() {
+        let mut s = OneIdleReplica::new();
+        let clock = Arc::clone(&s.clock);
+        clock.advance();
+        let mut passes = 0;
+        let out = retire(
+            &mut s.wired,
+            Duration::ZERO,
+            std::time::Instant::now(),
+            || None,
+            |_, _| {
+                passes += 1;
+                clock.advance();
+            },
+        );
+        assert!(out.is_ok(), "{:?}", out.map_err(|e| e.lines));
+        assert_eq!(passes, 1);
+        assert_eq!(s.held(), 0);
+        assert!(s.dbl.running().is_empty(), "{:?}", s.dbl.running());
     }
 
     // ---- a stop the provider cannot finish (feature melt-replica-stop-retry-uses-fresh-request) ------------
@@ -6891,8 +6979,11 @@ pub(crate) mod tests {
     /// When set, the milliseconds the child idles before it starts, as a loaded host makes its start slow.
     const SCHEDULER_CHILD_DELAY_MS: &str = "MELT_SCHEDULER_CHILD_DELAY_MS";
     /// How long a test waits for an event it means, such as the first replicas running. It is a failure bound only: a
-    /// loaded host starts a process in seconds, and a test that waited for less than that tested the host.
-    const EVENT_BOUND: Duration = Duration::from_secs(60);
+    /// loaded host starts a process in seconds, and a test that waited for less than that tested the host. The slow part
+    /// is the disk. The scheduler syncs its state files one after the other, about 35 times until two replicas run and
+    /// about 28 times to replace one. On 23 December 2026 one sync took up to 1.2 seconds at a load near 20, so 60
+    /// seconds for the first and 20 for the second timed the disk.
+    const EVENT_BOUND: Duration = Duration::from_secs(180);
     /// The renewal interval the lapsed-token run gives the scheduler: the default of a scale block.
     const LAPSED_RENEW_MS: u64 = 5_000;
     /// The lifetime of each token a renewing run is given. The renewer asks for the next token when two thirds of it
@@ -6901,6 +6992,10 @@ pub(crate) mod tests {
     /// starved CPU a renewal the operator issued on time reached the token file 9.1 seconds later (feature
     /// `melt-tests-hold-under-host-load`). At 30 seconds the margin is 10.
     const RENEW_TTL_SECS: u64 = 30;
+    /// The lifetime of each token of the run that stores its tokens in CCSD. `run-enrolled` gives up on a store CCSD has
+    /// not answered in 10 seconds, though CCSD still finishes it, and asks again two thirds of a lifetime later. At 30
+    /// seconds that is the moment the stored token lapses, and the scheduler exits 1. At 45 it is 5 seconds before.
+    const CCSD_RENEW_TTL_SECS: u64 = 45;
     /// The lifetime of the one token a run without renewal is given. The replicas must start under it, after a start
     /// that the slow-start defeat run delays by 8 seconds. At 20 seconds a full melt-cli run pinned to 4 CPUs started
     /// no replica before it lapsed (feature `melt-tests-hold-under-host-load`).
@@ -7078,7 +7173,7 @@ pub(crate) mod tests {
         let mut argv = scheduler_argv(&r);
         // After `env`, so the child idles before it starts, as a loaded host makes it.
         argv.insert(1, format!("{SCHEDULER_CHILD_DELAY_MS}={start_delay_ms}"));
-        replaced_after_15s(&r, &dbl, renew, within, move |first_expiry| {
+        replaced_after_15s(&r, &dbl, renew, within, &|| true, move |first_expiry| {
             let announce = |t: &watcher_token::IssuedToken| {
                 first_expiry.store(t.expires_ms, Ordering::SeqCst);
             };
@@ -7092,15 +7187,7 @@ pub(crate) mod tests {
                     &to,
                     &argv,
                     announce,
-                    // Each renewal and its time go to the test's output, so a token that lapsed under load shows
-                    // whether its renewal failed or came late.
-                    &mut |r| {
-                        let at = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_millis();
-                        eprintln!("{at}: renewal {:?}", r.map(|t| t.expires_ms));
-                    },
+                    &mut print_renewal,
                 )
             } else {
                 watcher_token::run_enrolled(
@@ -7113,6 +7200,16 @@ pub(crate) mod tests {
                 )
             }
         })
+    }
+
+    /// Print each renewal and its time to the test's output, so a token that lapsed under load shows whether its
+    /// renewal failed or came late.
+    fn print_renewal(r: Result<&fastenv::watcher_token::IssuedToken, &str>) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        eprintln!("{at}: renewal {:?}", r.map(|t| t.expires_ms));
     }
 
     /// This test binary as the `melt deploy scheduler` process of `r`'s spec ([`child_scheduler`]).
@@ -7129,14 +7226,15 @@ pub(crate) mod tests {
 
     /// Run the scheduler `run` starts, crash one of its replicas 9 seconds after its first token expires, say whether a
     /// new replica started within `within` of that, and stop it. It exits 0 on request when `renew`, and 1 by itself
-    /// when not. `run` gets the cell that holds the expiry of the first token, in ms since the epoch, which it stores
-    /// when the token is issued. The clock is the token's own: a slow start moves nothing but the first wait, which is
-    /// for the replicas running and not for a number of seconds.
+    /// when not. Once a new replica started, the stop waits for `then` too. `run` gets the cell that holds the expiry of
+    /// the first token, in ms since the epoch, which it stores when the token is issued. The clock is the token's own: a
+    /// slow start moves nothing but the first wait, which is for the replicas running and not for a number of seconds.
     fn replaced_after_15s(
         r: &Returns,
         dbl: &Dbl,
         renew: bool,
         within: Duration,
+        then: &dyn Fn() -> bool,
         run: impl FnOnce(Arc<AtomicU64>) -> Result<i32, String> + Send + 'static,
     ) -> bool {
         use std::time::Instant;
@@ -7179,6 +7277,9 @@ pub(crate) mod tests {
                 .iter()
                 .any(|(_, inc)| before.iter().all(|(_, b)| b != inc))
         });
+        if replaced {
+            wait(EVENT_BOUND, then);
+        }
         // Stop the process before any assertion, so no failure leaves it running.
         let stop_file = crate::native_deploy::stop_request(&r.spec);
         std::fs::create_dir_all(stop_file.parent().unwrap()).unwrap();
@@ -7416,7 +7517,7 @@ pub(crate) mod tests {
     }
 
     /// ADVISORY (fixture): the real `ccsd` on a scratch store, the real operator socket and grant gate, `run-enrolled
-    /// --renew --ttl-secs 30` as a library call, and this binary as the scheduler process. The provider is the double.
+    /// --renew --ttl-secs 45` as a library call, and this binary as the scheduler process. The provider is the double.
     #[test]
     fn the_scheduler_takes_its_fastenv_token_from_ccsd_and_reads_no_token_file() {
         use fastenv::watcher_token::{self, TokenDestination};
@@ -7434,19 +7535,30 @@ pub(crate) mod tests {
             .chain(scheduler_argv(&r))
             .collect();
         let socket = ccsd.socket.clone();
-        let replaced = replaced_after_15s(&r, &dbl, true, Duration::from_secs(20), move |first| {
-            watcher_token::run_enrolled_renewing(
+        // The first token and two renewals are the three versions asserted below.
+        let renewals = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&renewals);
+        let twice = || renewals.load(Ordering::SeqCst) >= 2;
+        let printed = log.clone();
+        let replaced = replaced_after_15s(&r, &dbl, true, EVENT_BOUND, &twice, move |first| {
+            let code = watcher_token::run_enrolled_renewing(
                 &operator,
                 "scheduler",
-                Some(RENEW_TTL_SECS),
+                Some(CCSD_RENEW_TTL_SECS),
                 &TokenDestination::Ccsd {
                     socket: &socket,
                     path: TOKEN_PATH,
                 },
                 &argv,
                 |t| first.store(t.expires_ms, Ordering::SeqCst),
-                &mut |_| {},
-            )
+                &mut |r| {
+                    counted.fetch_add(u64::from(r.is_ok()), Ordering::SeqCst);
+                    print_renewal(r);
+                },
+            );
+            // Printed here, so a failed assertion on the exit code still shows why the scheduler ended.
+            eprintln!("{}", std::fs::read_to_string(&printed).unwrap_or_default());
+            code
         });
         let output = std::fs::read_to_string(&log).unwrap();
         assert!(
@@ -7457,7 +7569,7 @@ pub(crate) mod tests {
         // The repeated token question released nothing: a release follows a refusal of the token held.
         let (stores, releases) = secret_audit(&ccsd);
         println!("ccsd journal: {stores} SecretStore, {releases} SecretRelease records");
-        assert!(stores >= 3, "{stores} versions stored in 15 s: {output}");
+        assert!(stores >= 3, "{stores} versions stored: {output}");
         assert!(releases >= 2, "{releases} releases: {output}");
         assert!(
             releases <= stores + 2,
@@ -7524,12 +7636,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_scheduler_outlives_its_first_token() {
-        assert!(replica_started_after_15s(
-            "outlive",
-            true,
-            Duration::from_secs(20),
-            0
-        ));
+        assert!(replica_started_after_15s("outlive", true, EVENT_BOUND, 0));
     }
 
     #[test]
@@ -7551,7 +7658,7 @@ pub(crate) mod tests {
         assert!(replica_started_after_15s(
             "outlive-slow",
             true,
-            Duration::from_secs(20),
+            EVENT_BOUND,
             (RENEW_TTL_SECS + 2) * 1000
         ));
     }

@@ -591,20 +591,18 @@ checksum = "616ec5685824bcc94416c6d4a7a446eea774a31efd7062c8480ba6fd06d7a6e5"
 
 [[package]]
 name = "melt-core"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "melt-etl"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "csv",
  "melt-core",
  "melt-http",
- "rustls",
  "serde_json",
  "sha2",
  "tokio",
- "tokio-rustls",
  "uuid",
 ]
 
@@ -617,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "melt-http"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anomaly",
  "bytes",

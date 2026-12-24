@@ -745,6 +745,27 @@ impl Host {
         spec
     }
 
+    /// [`Host::spec`] with the declaration and no `broker_bin`.
+    fn spec_with_the_default_broker(&self) -> String {
+        let spec = self.spec("r1", "v1", true);
+        let kept: Vec<&str> = spec
+            .lines()
+            .filter(|l| !l.starts_with("    broker_bin: "))
+            .collect();
+        assert_eq!(kept.len() + 1, spec.lines().count(), "{spec}");
+        kept.join("\n") + "\n"
+    }
+
+    /// The words of the command line of the broker the deploy recorded.
+    fn broker_words(&self) -> Vec<String> {
+        let raw = fs::read(format!("/proc/{}/cmdline", self.broker_pid())).unwrap();
+        String::from_utf8(raw)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn root(&self) -> PathBuf {
         self.dir.join("runtime")
     }
@@ -1005,6 +1026,55 @@ fn deploy_provisions_the_pair_starts_the_rotation_broker_and_the_app_serves_befo
     let planted = "planted-control-value-0042";
     fs::write(h.app_ep.0.join("planted"), planted).unwrap();
     assert_eq!(files_holding(&h.app_ep.0, planted.as_bytes()).len(), 1);
+}
+
+/// An entry with no `broker_bin` starts the broker as the `melt` program itself (feature
+/// `melt-dev-starts-ccsd-from-the-melt-program`). `status` knows it and `stop` ends it.
+#[test]
+fn the_default_broker_is_the_melt_program() {
+    let h = Host::new("own");
+    let run = h.deploy(&h.spec_with_the_default_broker());
+    assert_eq!(run.code, 0, "{}", run.text);
+    // First, so a `status` that does not know this broker fails here. Its supervisor would not know it either, and would
+    // replace the recorded pid.
+    h.status_until("the broker serving", 60, |l| l.contains("broker serving"));
+    let words = h.broker_words();
+    let melt = fs::canonicalize(env!("CARGO_BIN_EXE_melt")).unwrap();
+    assert_eq!(
+        words[..5],
+        [
+            &*melt.to_string_lossy(),
+            "cred",
+            "--no-settings",
+            "pg-broker",
+            "--core-socket"
+        ],
+        "{words:?}"
+    );
+    assert_eq!(h.through_broker(), Ok(h.n.blue.clone()));
+    let pid = h.broker_pid();
+    let stopped = h.melt("stop").output().unwrap();
+    assert!(stopped.status.success(), "{:?}", text(&stopped));
+    assert!(!running(pid), "the broker still runs");
+    assert!(h.rotation_processes().is_empty(), "{:?}", text(&stopped));
+}
+
+/// An entry that names CCSD's own `ccsd-pg-broker` as `broker_bin` starts that program, with no leading word.
+#[test]
+fn a_named_broker_bin_still_starts_that_program() {
+    let h = Host::new("named");
+    let run = h.deploy(&h.spec("r1", "v1", true));
+    assert_eq!(run.code, 0, "{}", run.text);
+    let words = h.broker_words();
+    assert_eq!(
+        words[..2],
+        [
+            &*ccsd_bin("ccsd-pg-broker").to_string_lossy(),
+            "--core-socket"
+        ],
+        "{words:?}"
+    );
+    h.status_until("the broker serving", 60, |l| l.contains("broker serving"));
 }
 
 /// Criterion 3: a spec without `pg_rotation:` is unchanged. It makes no role, starts no broker of its own and leaves

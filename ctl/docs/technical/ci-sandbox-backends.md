@@ -384,9 +384,9 @@ claimed. Nothing here is protected.
   `backend::native_refusal_message` is what `confine_ci` answers a selected `fastenv` with: for `nested_containers` it
   runs `nested_decision` and names the missing piece (or says nested scopes are proven and the fixtures start through
   `run_with_services`). A native job is still not an argv, and nothing falls back to docker or the host.
-- **Monorepo CI profile.** `monorepo_ci_profile` declares `testpg` (`postgres:16`) and `testmail`
-  (`greenmail/standalone:2.1.3`) as loopback child scopes with no further delegation, under `monorepo_job_policy`.
-  The test runs both through `run_with_services` over the wire. Green needs the job exit and an observed-empty
+- **Monorepo CI profile.** `monorepo_ci_profile` declares `testpg` (`postgres:16`) as a loopback child scope with
+  no further delegation, under `monorepo_job_policy`.
+  The test runs it through `run_with_services` over the wire. Green needs the job exit and an observed-empty
   teardown. A failing body and a fixture that is never ready are never green and leave no process.
 - **Three-level hostile launch.** Three nested levels start real processes, each leaving a detached child outside its
   process group. The inventories nest (a level lists every descendant's process), the controller refuses a wider
@@ -418,9 +418,9 @@ listing `barrier map-user nest-scope`, ctl 0.18.0, head recorded in the feature'
 
 Not observed, so unsupported until a follow-on supplies it:
 
-- real Postgres and mail (greenmail) child processes on a native server: this host has no Postgres server binary (the
-  client tools only), no greenmail, and no version 1 server that serves the nested frames or issues a token. The
-  stand-ins prove the lifecycle, not the services.
+- a real Postgres child process on a native server: this host has no Postgres server binary (the
+  client tools only) and no version 1 server that serves the nested frames or issues a token. The
+  stand-ins prove the lifecycle, not the service.
 - the full monorepo CI profile through installed ctl on the native backend: a native job is still not an argv, and no
   version 1 server is installed
 - the nested frames against a real fastenv server, and a three-level launch through real `fastenv-ns` spawners,

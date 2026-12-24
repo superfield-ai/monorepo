@@ -830,7 +830,7 @@ impl Runtime {
         self.store
             .resolve(image)
             .ok()
-            .and_then(|i| i.process().and_then(|p| p.stop_signal().clone()))
+            .and_then(|i| i.process().and_then(|p| p.stop_signal.clone()))
             .and_then(|s| parse_stop_signal(&s))
             .unwrap_or(libc::SIGTERM)
     }

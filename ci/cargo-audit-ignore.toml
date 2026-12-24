@@ -74,19 +74,6 @@ versions = ["0.5.5"]
 # entry when it merges, because an entry that matches no finding fails the gate.
 
 [[ignore]]
-id = "RUSTSEC-2026-0441"
-crate = "pin-utils"
-reason = """pin-utils 0.1.1 is unmaintained, not vulnerable. It comes only through async-imap 0.11.3 \
-under melt-etl, which uses its deprecated unsafe_pinned! macro for four pinned field projections \
-(client.rs:344 and :1396, extensions/idle.rs:68 and :109). Each projected field is Unpin and no \
-projected struct implements Drop or is repr(packed), so the macro's safety conditions hold. No \
-async-imap release drops it: 0.12.0, the newest in the index, still requires pin-utils, checked \
-13 November 2026. async-imap is behind melt-etl's imap feature, so a consumer that turns it off \
-has no pin-utils (melt-etl-pin-utils-rustsec-2026-0441, melt/docs/decisions.md)."""
-review_by = "2027-02-15"
-versions = ["0.1.1"]
-
-[[ignore]]
 id = "RUSTSEC-2026-0543"
 crate = "chrono"
 reason = """chrono is flagged unmaintained, not vulnerable. No fixed version exists: the advisory \

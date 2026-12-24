@@ -18,6 +18,7 @@
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -44,7 +45,10 @@ const PG_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// A Unix socket path holds at most 107 bytes and a NUL.
 const MAX_SOCKET_PATH: usize = 107;
+/// The broker as CCSD's own program, which an entry's `broker_bin` can name and an older `melt` started.
 const BROKER_PROGRAM: &str = "ccsd-pg-broker";
+/// The broker as the `melt` program: the words after its path, before the broker's own arguments.
+const BROKER_WORDS: [&str; 3] = crate::cred::leading_words("pg-broker");
 /// Set to `1` it turns `melt deploy resume` off, for the defeat run.
 pub(super) const NO_RESUME: &str = "MELT_TEST_NO_PG_RESUME";
 
@@ -813,8 +817,8 @@ pub(super) fn admin_connection(d: &PgRotationSpec) -> Result<Connection, String>
 }
 
 /// What `ccsd-pg-broker` answers when it cannot connect to its upstream (`ccsd/crates/core/src/pg_broker.rs`,
-/// `open_upstream`). melt links no ccsd crate, so `tests/deploy_redeploy_after_stop.rs` holds the two together
-/// against the shipped broker.
+/// `open_upstream`). Only `src/cred.rs` uses `ccsd-core`, so `tests/deploy_redeploy_after_stop.rs` holds the two
+/// together against the shipped broker.
 const UPSTREAM_UNREACHABLE: &str = "ccsd broker: upstream unreachable";
 
 /// The refusal when the database itself is not there. Provisioning runs before `melt deploy` starts any service, so a
@@ -1017,15 +1021,15 @@ fn log_file(spec: &Spec, d: &PgRotationSpec) -> PathBuf {
     state_dir(spec).join(format!("{}.log", d.role))
 }
 
-fn broker_program(d: &PgRotationSpec) -> PathBuf {
-    if let Some(p) = &d.broker_bin {
-        return p.clone();
+/// The program that is the broker of `d`, and the words before the broker's own arguments: the entry's `broker_bin`
+/// with none, else the running `melt` program with [`BROKER_WORDS`].
+fn broker_program(d: &PgRotationSpec) -> Result<(PathBuf, &'static [&'static str]), String> {
+    match &d.broker_bin {
+        Some(p) => Ok((p.clone(), &[])),
+        None => crate::dev_run::own_binary()
+            .map(|melt| (melt, &BROKER_WORDS[..]))
+            .map_err(|e| format!("{}: {e}", d.label())),
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|p| p.join(BROKER_PROGRAM)))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(BROKER_PROGRAM))
 }
 
 pub(super) fn hex(b: &[u8]) -> String {
@@ -1167,9 +1171,10 @@ pub(super) fn launch(
         .mode(0o600)
         .open(&log)
         .map_err(|e| format!("{}: {}: {e}", d.label(), log.display()))?;
-    let program = broker_program(d);
+    let (program, words) = broker_program(d)?;
     let mut cmd = Command::new(&program);
-    cmd.arg("--core-socket")
+    cmd.args(words)
+        .arg("--core-socket")
         .arg(&d.ccsd_socket)
         .args(["--broker-uid", &d.broker_uid.to_string()])
         .args(["--session-id", &hex(&session)])
@@ -1282,30 +1287,33 @@ pub(super) fn launch(
     Ok(child)
 }
 
-/// The pid in `file`, when it is a live process whose command line is `program`. A zombie is not live.
-fn live_pid(file: &Path, program_suffix: &str) -> Option<i32> {
-    let pid = fs::read_to_string(file)
-        .ok()
-        .and_then(|t| t.trim().parse::<i32>().ok())
-        .filter(|p| *p > 1)?;
-    let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    cmd.split(|b| *b == 0)
-        .next()
-        .is_some_and(|a| a.ends_with(program_suffix.as_bytes()))
-        .then_some(pid)
+/// Whether the command line `args` starts as a broker's: the `melt` program with [`BROKER_WORDS`], the entry's
+/// `broker_bin`, or CCSD's own program, which an older `melt` started. A zombie's command line is empty, so it is none.
+fn is_broker(args: &[&[u8]], broker_bin: Option<&Path>) -> bool {
+    let Some((program, rest)) = args.split_first() else {
+        return false;
+    };
+    program.ends_with(BROKER_PROGRAM.as_bytes())
+        || broker_bin.is_some_and(|p| *program == p.as_os_str().as_bytes())
+        || rest.starts_with(&BROKER_WORDS.map(str::as_bytes))
 }
 
 /// The pid of the running broker this deploy started for `d`: the broker program, started with the session the
 /// deploy state records. After a reboot the recorded pid may be any process, another declaration's broker included.
 pub(super) fn broker_pid(spec: &Spec, d: &PgRotationSpec) -> Option<i32> {
-    let pid = live_pid(&pid_file(spec, d), BROKER_PROGRAM)?;
+    let pid = fs::read_to_string(pid_file(spec, d))
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .filter(|p| *p > 1)?;
     let record = fs::read_to_string(session_file(spec, d)).ok()?;
     let session = record.split_whitespace().next()?.as_bytes();
     let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let args: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
-    args.windows(2)
-        .any(|w| w[0] == b"--session-id" && w[1] == session)
-        .then_some(pid)
+    (is_broker(&args, d.broker_bin.as_deref())
+        && args
+            .windows(2)
+            .any(|w| w[0] == b"--session-id" && w[1] == session))
+    .then_some(pid)
 }
 
 /// End the broker this deploy started, if one runs, and wait until it is gone so its socket can be reused.
@@ -1448,6 +1456,34 @@ mod tests {
     }
 
     const ENTRY: &str = "pg_rotation:\n  - role: app_rw\n    database: appdb\n    broker: {endpoint: /nonexistent/pgrot-app, socket: 6571}\n    admin: {role: postgres, endpoint: /nonexistent/pgrot-adm, socket: 6571}\n    ccsd_socket: /nonexistent/pgrot-ccsd.sock\n    upstream: '127.0.0.1:6570'\n";
+
+    /// A running broker is known as the `melt` program, as the entry's `broker_bin`, and by the name an older `melt`
+    /// started it under.
+    #[test]
+    fn a_broker_is_known_by_its_leading_words_its_broker_bin_or_its_old_name() {
+        let known = |line: &str, bin: Option<&str>| {
+            let args: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+            super::is_broker(&args, bin.map(std::path::Path::new))
+        };
+        let own = "/opt/melt cred --no-settings pg-broker --core-socket /s";
+        assert!(known(own, None));
+        assert!(known("/opt/ccsd-pg-broker --core-socket /s", None));
+        assert!(known("ccsd-pg-broker --core-socket /s", None));
+        assert!(known(
+            "/opt/my-broker --core-socket /s",
+            Some("/opt/my-broker")
+        ));
+        for other in [
+            "",
+            "/opt/my-broker --core-socket /s",
+            "/opt/melt cred pg-broker --core-socket /s",
+            "/opt/melt cred --no-settings core --socket /s",
+            "/opt/melt deploy pg-supervise /spec app_rw",
+        ] {
+            assert!(!known(other, None), "{other}");
+            assert!(!known(other, Some("/opt/another")), "{other}");
+        }
+    }
 
     #[test]
     fn a_declaration_parses_with_names_derived_from_the_role() {

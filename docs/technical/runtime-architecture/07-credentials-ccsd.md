@@ -17,7 +17,7 @@ Until those features exist, an application may explicitly select today's `melt-c
 
 A read-only file still exposes plaintext to its reader. File mode is unsuitable for CCSD P10 agent secrecy. Unsupported tools needing raw keys are refused in proxy mode. Tier 1 static keys stay inside the trusted broker; ceremonial operations follow CCSD's own policy and are not generic container mounts.
 
-The runtime is trusted with any file it mounts and any workload it can inspect or exec. It does not become a credential issuer, and it never fetches provider roots on a caller's behalf. Owner decision, 21 December 2026, recorded and not built: CCSD is built into the `melt` program, which starts it, and `melt cred` passes through to it (`melt/docs/decisions.md`). CCSD remains the authorization authority; Melt/flowd orchestrate sessions. A dedicated CCSD lifecycle watcher may query fastenv's scoped attestation/snapshot interface without acquiring launch or exec authority.
+The runtime is trusted with any file it mounts and any workload it can inspect or exec. It does not become a credential issuer, and it never fetches provider roots on a caller's behalf. Owner decision, 21 December 2026: CCSD is built into the `melt` program, and `melt cred` passes through to it (`melt/docs/decisions.md`). That Melt starts it is recorded and not built. CCSD remains the authorization authority; Melt/flowd orchestrate sessions. A dedicated CCSD lifecycle watcher may query fastenv's scoped attestation/snapshot interface without acquiring launch or exec authority.
 
 ## Passwords come from CCSD
 
@@ -35,7 +35,7 @@ On that socket-release path the workload still holds the password in memory, bec
 
 ## The Postgres broker, the default
 
-The owner's second decision makes a broker the default. CCSD specifies it in `ccsd/docs/adr/0013-postgres-static-key-broker.md`. Code: `ccsd/crates/core/src/pg_broker.rs`, the `ccsd-pg-broker` binary (`ccsd/crates/core/src/bin/ccsd-pg-broker.rs`) and `ccsd/crates/core/src/db_ops.rs`.
+The owner's second decision makes a broker the default. CCSD specifies it in `ccsd/docs/adr/0013-postgres-static-key-broker.md`. Code: `ccsd/crates/core/src/pg_broker.rs`, the `ccsd-pg-broker` binary (`ccsd/crates/core/src/programs/ccsd_pg_broker.rs`) and `ccsd/crates/core/src/db_ops.rs`.
 
 - **What the workload gets.** A local Unix socket, `<dir>/.s.PGSQL.<n>`, in a directory mounted only into its container. A libpq client connects with `host=<dir> port=<n>`, the role and the database, and no password. The workload receives no password in a file, the environment, argv or any message.
 - **Who sees the password.** Core and the broker only. The broker is its own process, `ccsd-pg-broker`, under the configured broker UID. It asks core over core's socket (wire types 61 to 64), and core refuses the password to any peer whose kernel UID is not that broker UID. One broker UID serves one provider identity. One broker instance serves one session, role, database and upstream.

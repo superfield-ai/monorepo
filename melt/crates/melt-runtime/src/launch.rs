@@ -29,6 +29,7 @@ use crate::sys::{self, cstr, WaitStatus};
 use crate::unpack::{ensure_layer, remove_tree};
 use crate::unpriv::Tier;
 use crate::users;
+use fastenv::oci_image::Config;
 
 /// Which network namespace the container gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -103,20 +104,20 @@ impl From<WaitStatus> for Exit {
 /// else the image's `Cmd`). A spec entrypoint without arguments drops the image's `Cmd`, as `docker run
 /// --entrypoint` does, because that `Cmd` was written for the image's own entrypoint. Every tier uses this.
 pub(crate) fn command_line(
-    process: Option<&oci_spec::image::Config>,
+    process: Option<&Config>,
     entrypoint: Option<&[String]>,
     args: Option<&[String]>,
 ) -> Vec<String> {
     let mut argv: Vec<String> = match entrypoint {
         Some(e) => e.to_vec(),
         None => process
-            .and_then(|p| p.entrypoint().clone())
+            .and_then(|p| p.entrypoint.clone())
             .unwrap_or_default(),
     };
     match args {
         Some(a) => argv.extend(a.iter().cloned()),
         None if entrypoint.is_some() => {}
-        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
+        None => argv.extend(process.and_then(|p| p.cmd.clone()).unwrap_or_default()),
     }
     argv
 }
@@ -430,7 +431,7 @@ fn plan(
         )));
     }
     let mut env: Vec<(String, String)> = Vec::new();
-    for kv in process.and_then(|p| p.env().clone()).unwrap_or_default() {
+    for kv in process.and_then(|p| p.env.clone()).unwrap_or_default() {
         if let Some((k, v)) = kv.split_once('=') {
             set_env(&mut env, k, v);
         }
@@ -454,7 +455,7 @@ fn plan(
         .iter()
         .map(|hex| store.root().join("layers").join(hex))
         .collect();
-    let image_user = process.and_then(|p| p.user().clone());
+    let image_user = process.and_then(|p| p.user.clone());
     let user = users::resolve(
         spec.user.as_deref().or(image_user.as_deref()).unwrap_or(""),
         &layer_dirs,
@@ -463,7 +464,7 @@ fn plan(
         set_env(&mut env, "HOME", &user.home);
     }
     let workdir = process
-        .and_then(|p| p.working_dir().clone())
+        .and_then(|p| p.working_dir.clone())
         .filter(|w| !w.is_empty())
         .unwrap_or_else(|| "/".into());
     if !workdir.starts_with('/') {
@@ -1738,5 +1739,125 @@ mod tests {
     fn default_capabilities_match_docker() {
         // CapEff of a root process in a Docker container with the default set.
         assert_eq!(default_capabilities(), 0x0000_0000_a804_25fb);
+    }
+
+    /// What the root tier hands to `execve`, `setresuid` and `chdir` for an image with this `config` object, and a
+    /// spec that names nothing but `args`. [`plan`] works it out before the first call that needs root.
+    fn planned(tag: &str, config: &str, args: Option<Vec<String>>) -> Planned {
+        let dir = std::env::temp_dir().join(format!("melt-plan-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ImageStore::open(dir.join("store")).unwrap();
+        let etc = store.root().join("layers/l1/etc");
+        fs::create_dir_all(&etc).unwrap();
+        fs::write(
+            etc.join("passwd"),
+            "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1001:App:/home/app:/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(etc.join("group"), "root:x:0:\nstaff:x:50:app\n").unwrap();
+        let digest = crate::Digest::of(tag.as_bytes());
+        let image = ResolvedImage {
+            digest: digest.clone(),
+            manifest: digest.clone(),
+            config_digest: digest,
+            config: serde_json::from_str(&format!(
+                r#"{{"architecture":"amd64","os":"linux","config":{config},"rootfs":{{"type":"layers","diff_ids":[]}}}}"#
+            ))
+            .unwrap(),
+            layers: vec![],
+        };
+        let spec = LaunchSpec {
+            id: tag.into(),
+            hostname: tag.into(),
+            image: &image,
+            args,
+            entrypoint: None,
+            env: vec![],
+            limits: Limits::default(),
+            network: Network::Private,
+            peers: vec![],
+            read_only_root: true,
+            user: None,
+            mounts: vec![],
+        };
+        let p = plan(&store, &dir.join("c"), &["l1".to_string()], &spec, 1).unwrap();
+        // The child reads the pointer arrays, so read those and not the strings they were made from.
+        let strings = |ptrs: &[*const libc::c_char]| -> Vec<String> {
+            let (end, ptrs) = ptrs.split_last().unwrap();
+            assert!(end.is_null());
+            ptrs.iter()
+                // SAFETY: each pointer is into a C string that `p` owns.
+                .map(|c| unsafe { CStr::from_ptr(*c) }.to_str().unwrap().to_string())
+                .collect()
+        };
+        let out = Planned {
+            argv: strings(&p.argv_ptrs),
+            env: strings(&p.envp_ptrs),
+            programs: p
+                .candidates
+                .iter()
+                .map(|c| c.to_str().unwrap().into())
+                .collect(),
+            user: (p.uid, p.gid, p.groups.clone()),
+            workdir: p.workdir.to_str().unwrap().into(),
+        };
+        fs::remove_dir_all(&dir).unwrap();
+        out
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Planned {
+        argv: Vec<String>,
+        env: Vec<String>,
+        programs: Vec<String>,
+        user: (u32, u32, Vec<libc::gid_t>),
+        workdir: String,
+    }
+
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_root_tier_takes_command_environment_user_and_directory_from_the_image() {
+        assert_eq!(
+            planned(
+                "full",
+                r#"{"User":"app","Env":["PATH=/opt/bin:/bin","A=1=2","EMPTY="],"Entrypoint":["serve","--x"],
+                    "Cmd":["a b","c"],"WorkingDir":"/srv/work","Volumes":{"/data":{}}}"#,
+                None
+            ),
+            Planned {
+                argv: list(&["serve", "--x", "a b", "c"]),
+                env: list(&["PATH=/opt/bin:/bin", "A=1=2", "EMPTY=", "HOME=/home/app"]),
+                programs: list(&["/opt/bin/serve", "/bin/serve"]),
+                user: (1000, 1001, vec![50]),
+                workdir: "/srv/work".into(),
+            }
+        );
+        // An image that sets none of them, as null, as absent, and with no config object at all.
+        for (tag, config) in [
+            (
+                "null",
+                r#"{"User":null,"Env":null,"Entrypoint":null,"Cmd":null,"WorkingDir":null}"#,
+            ),
+            ("empty", "{}"),
+            ("none", "null"),
+        ] {
+            assert_eq!(
+                planned(tag, config, Some(list(&["/bin/x"]))),
+                Planned {
+                    argv: list(&["/bin/x"]),
+                    env: list(&[
+                        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                        "HOME=/root"
+                    ]),
+                    programs: list(&["/bin/x"]),
+                    user: (0, 0, vec![]),
+                    workdir: "/".into(),
+                },
+                "{tag}"
+            );
+        }
     }
 }

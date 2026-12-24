@@ -136,11 +136,7 @@ Rates are micro-units per million tokens for input, output, cache reads and cach
 
 `InferenceClient::structured_grounded` returns the output unchanged with its report. A response with an ungrounded quote is `Ok`, with the failing entries visible. The client never drops, rewrites or retries because of a failed quote, and the call's usage is settled either way. The caller decides whether to reject.
 
-### PDF text
-
-A caller that grounds quotes from a PDF needs the PDF's text as the source. `pdf::extract_text(bytes, &PdfLimits)` returns it. The parser is bought, `lopdf` (`docs/decisions.md`, 2026-11-05 and 2026-11-06), and Melt bounds it, because the bytes are untrusted input. In order: input over `max_bytes` (32 MiB by default) is `TooLarge`, before any parsing. Every Flate stream is inflated into one budget of `max_inflated_bytes` (256 MiB) before the parser runs, and a file over it is `TooMuchContent`. An LZW filter, even with `#xx` escapes in its name, is `UnsupportedFilter`, because the parser inflates LZW without a bound. A file with an encryption dictionary is `Encrypted`, even when its user password is empty. Unreadable bytes, no pages, a page that names a content stream the file does not hold, or a parser panic are `Malformed`. More than `max_pages` (600) page objects is `TooManyPages`. Text over `max_text_bytes` (16 MiB) is `TooMuchContent`. Pages with no text, such as a scan, are `ImageOnly`. A font the parser cannot decode drops its own text and keeps the rest. When no text is left and a font failed, the result is `Malformed`. Parsing runs on its own thread, and past `timeout` (60 seconds) the call returns `TimedOut`. No error carries document text.
-
-The text comes back as the parser lays it out, Latin ligatures included. Extraction folds nothing. `check_quotes` folds ligatures and removes whitespace on both sides, so a quote written with plain letters grounds against a ligature in the text, and a quote that runs across a line break grounds whether the model wrote a space there, none, or more than one. The parser writes a break for `T*`, `'`, `"` and the end of a text object. A line placed only by `Td`, `TD` or `Tm` gets no break, and with whitespace removed a quote across it grounds too. Hyphenation at line ends and text drawn out of reading order are not repaired: a quote that crosses one of them is `NotFound`, which is the safe direction.
+The source is plain text the caller supplies. Melt reads no file format, so a caller that grounds quotes from a PDF or another file extracts the text itself (`docs/decisions.md`, 2026-12-17). `check_quotes` folds ligatures and removes whitespace on both sides, so a quote written with plain letters grounds against a ligature in the text, and a quote that runs across a line break grounds whether the model wrote a space there, none, or more than one. Hyphenation at line ends and text out of reading order are not repaired: a quote that crosses one of them is `NotFound`, which is the safe direction.
 
 ### Citations and structured output are separate modes
 
@@ -162,7 +158,7 @@ The ledger and its reservations are in process memory only. A batch can run at t
 
 ```toml
 [dev-dependencies]
-melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.5.0" }
+melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.6.0" }
 ```
 
 ```rust

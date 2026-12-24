@@ -12,7 +12,7 @@
 //!   it resumes from the acknowledged sequence core reports, and the sink takes
 //!   the same bytes twice.
 //! * [`AuditShipArgs`] holds the `ccsd` flags `--audit-shipper`,
-//!   `--audit-shipper-bin` and `--receipt-issuer-key`.
+//!   `--audit-shipper-bin`, `--audit-shipper-arg` and `--receipt-issuer-key`.
 //!
 //! The shipper program lives in `ccsd-audit` (it needs the sink client, and
 //! that crate depends on this one), so its code is not in this crate.
@@ -34,7 +34,7 @@ use ccsd_protocol::audit_wire::{
 use ccsd_protocol::Message;
 use serde::Deserialize;
 
-use crate::broker_supervisor::{launch_path, LaunchPath, LaunchRefusal, Log};
+use crate::broker_supervisor::{launch_path, ChildCommand, LaunchPath, LaunchRefusal, Log};
 use crate::monitor_supervisor::{terminate, RESTART_BACKOFF_MAX, RESTART_BACKOFF_MIN};
 use crate::platform::Profile;
 use crate::receipt::{Health, PinnedKey, Trust};
@@ -249,6 +249,16 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// The audit shipper's program name, looked up next to this executable.
+pub(crate) const SHIPPER_PROGRAM: &str = "ccsd-audit-shipper";
+
+/// The path of `name` next to this executable, whether or not it exists.
+pub(crate) fn sibling_path(name: &str) -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|me| me.with_file_name(name))
+}
+
 /// `ccsd-audit-shipper` or another program next to this executable.
 pub fn sibling_bin(name: &str, flag: &str) -> Result<PathBuf, String> {
     let me =
@@ -260,11 +270,27 @@ pub fn sibling_bin(name: &str, flag: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// One value of a leading argument flag, such as `--pg-broker-arg`. It is
+/// passed to the child as written. Nothing splits it, and no shell runs.
+pub(crate) fn leading_arg(flag: &str, value: String) -> Result<OsString, String> {
+    if value.is_empty() {
+        return Err(format!("{flag} needs an argument that is not empty"));
+    }
+    Ok(value.into())
+}
+
+/// The refusal of a leading argument for the default program, which takes none.
+pub(crate) fn leading_needs_bin(arg_flag: &str, bin_flag: &str) -> String {
+    format!("{arg_flag} needs {bin_flag}: the default program takes no leading argument")
+}
+
 /// The audit shipping flags of `ccsd`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditShipArgs {
     spec: Option<ShipperSpec>,
     bin: Option<PathBuf>,
+    /// Arguments put before the shipper's own. They need `bin`.
+    leading: Vec<OsString>,
     issuers: Vec<PinnedKey>,
     profile: Profile,
     #[cfg(feature = "test-defeat-receipt-trust")]
@@ -281,6 +307,7 @@ impl AuditShipArgs {
             flag,
             "--audit-shipper"
                 | "--audit-shipper-bin"
+                | "--audit-shipper-arg"
                 | "--receipt-issuer-key"
                 | "--test-defeat-receipt-trust"
                 | "--test-defeat-receipt-hash-match"
@@ -308,6 +335,11 @@ impl AuditShipArgs {
                 }
                 self.bin = Some(PathBuf::from(value()?));
                 Ok("--audit-shipper-bin")
+            }
+            "--audit-shipper-arg" => {
+                self.leading
+                    .push(leading_arg("--audit-shipper-arg", value()?)?);
+                Ok("--audit-shipper-arg")
             }
             "--receipt-issuer-key" => {
                 let v = value()?;
@@ -360,6 +392,12 @@ impl AuditShipArgs {
     /// Checks the flags against each other and the profile.
     pub fn check(&mut self, allowed_uids: &BTreeSet<u32>, profile: Profile) -> Result<(), String> {
         self.profile = profile;
+        if !self.leading.is_empty() && self.bin.is_none() {
+            return Err(leading_needs_bin(
+                "--audit-shipper-arg",
+                "--audit-shipper-bin",
+            ));
+        }
         match &self.spec {
             None => {
                 if !self.issuers.is_empty() || self.bin.is_some() {
@@ -422,34 +460,35 @@ impl AuditShipArgs {
     /// The program the daemon will run as the shipper, when one is set: the
     /// `--audit-shipper-bin` path, or `ccsd-audit-shipper` next to this
     /// executable. The hardened install check requires it to belong to root
-    /// (review finding I2). It is not checked to exist here.
+    /// (review finding I2). It is not checked to exist here. A leading argument
+    /// (`--audit-shipper-arg`) is not a path and is never in it.
     pub fn program(&self) -> Option<PathBuf> {
         self.spec.as_ref()?;
-        self.bin.clone().or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|me| me.with_file_name("ccsd-audit-shipper"))
-        })
+        self.bin.clone().or_else(|| sibling_path(SHIPPER_PROGRAM))
     }
 
-    /// The shipper to start and its program, checked startable under its UID
+    /// The shipper to start and its command, checked startable under its UID
     /// before the store is touched.
-    pub fn plan(&self) -> Result<Option<(ShipperSpec, PathBuf)>, String> {
+    pub fn plan(&self) -> Result<Option<(ShipperSpec, ChildCommand)>, String> {
         let Some(s) = &self.spec else {
             return Ok(None);
         };
         launch_path(s.uid, s.gid).map_err(|why| format!("--audit-shipper: {why}"))?;
-        let bin = match &self.bin {
+        let program = match &self.bin {
             Some(b) => b.clone(),
-            None => sibling_bin("ccsd-audit-shipper", "--audit-shipper-bin")?,
+            None => sibling_bin(SHIPPER_PROGRAM, "--audit-shipper-bin")?,
         };
-        Ok(Some((s.clone(), bin)))
+        let command = ChildCommand {
+            program,
+            leading: self.leading.clone(),
+        };
+        Ok(Some((s.clone(), command)))
     }
 }
 
 struct Shared {
     core_socket: PathBuf,
-    program: PathBuf,
+    command: ChildCommand,
     spec: ShipperSpec,
     path: LaunchPath,
     log: Log,
@@ -467,7 +506,7 @@ pub struct ShipperSupervisor {
 impl ShipperSupervisor {
     pub fn start(
         core_socket: PathBuf,
-        program: PathBuf,
+        command: ChildCommand,
         spec: ShipperSpec,
         runtime: Arc<Runtime>,
         log: Log,
@@ -475,7 +514,7 @@ impl ShipperSupervisor {
         let path = launch_path(spec.uid, spec.gid)?;
         let shared = Arc::new(Shared {
             core_socket,
-            program,
+            command,
             spec,
             path,
             log,
@@ -541,8 +580,9 @@ fn nap(s: &Shared, d: Duration) {
 }
 
 fn spawn(s: &Shared) -> std::io::Result<Child> {
-    let mut cmd = Command::new(&s.program);
-    cmd.args(s.spec.args(&s.core_socket))
+    let mut cmd = Command::new(&s.command.program);
+    cmd.args(&s.command.leading)
+        .args(s.spec.args(&s.core_socket))
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())

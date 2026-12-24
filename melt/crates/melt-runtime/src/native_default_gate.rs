@@ -98,7 +98,6 @@ pub struct Consumer {
 pub const REQUIRED_CONSUMERS: &[&str] = &[
     "testpg",
     "testpg-pgvector",
-    "testmail",
     "melt-deploy-apps",
     "compose-ramp",
     "scheduler-agent-flow",
@@ -446,12 +445,6 @@ pub fn inventory_for(declared: &DeliveryDeclared) -> Vec<Consumer> {
         "image starts as root and drops to `postgres`",
         "image file tree as the root; a writable data volume",
     ));
-    v.push(helper(
-        "testmail",
-        &crate::testmail::TestMail::profile(),
-        "the image's own user",
-        "image file tree as the root; no volume",
-    ));
     v.push(Consumer {
         id: "melt-deploy-apps".into(),
         what: "`melt deploy` specs (Platform itself, Postgres, edge): jobs and services".into(),
@@ -726,7 +719,6 @@ mod tests {
         for id in [
             "testpg",
             "testpg-pgvector",
-            "testmail",
             "melt-deploy-apps",
             "scheduler-agent-flow",
             "platform-task-executor",
@@ -954,8 +946,6 @@ mod tests {
         for want in ["user", "image", "volumes", "ingress", "health"] {
             assert!(f.contains(&want), "{f:?}");
         }
-        let mail = v.iter().find(|c| c.id == "testmail").unwrap();
-        assert!(mail.gaps.iter().any(|g| g.field == "ingress"));
     }
 
     #[test]
@@ -990,7 +980,7 @@ mod tests {
     #[test]
     fn defeat_run_a_weaker_tier_proof_is_refused() {
         let mut i = passing();
-        for p in &mut row(&mut i, "testmail").proofs {
+        for p in &mut row(&mut i, "testpg-pgvector").proofs {
             if p.provider == Provider::Native && p.kind == ProofKind::UsefulWork {
                 p.tier = Tier::Fixture;
             }
@@ -999,7 +989,7 @@ mod tests {
         assert_eq!(
             v.refusals,
             vec![Refusal::WeakerTier {
-                consumer: "testmail".into(),
+                consumer: "testpg-pgvector".into(),
                 kind: ProofKind::UsefulWork,
                 best: Tier::Fixture,
                 need: MIN_TIER

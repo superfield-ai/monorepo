@@ -426,34 +426,34 @@ rules:
 - {hash: 2e3f4a5b6c7d, id: ETL-X-006, kind: antipattern, status: framework, note: "page numbers are refused: Source cursors are position and tie, and the runner refuses a source that breaks ordering; a provider token (OData nextLink or deltaLink) is an allowed item-level cursor under ETL-P-002, held beside the journal's own commit sequence (graph::GraphDeltaSource, Runner::run_tokens; decisions.md 2026-11-13); tested"}
 - {hash: 3f4a5b6c7d8f, id: ETL-X-007, kind: antipattern, status: framework, note: "max_items, max_duration, and max_bytes budgets end a run cleanly after a commit; a 100 item source drains in about ten runs of ten; tested"}
 - {hash: bb33cc44dd55, id: IMAP-A-001, kind: architecture, status: pending, note: ""}
-- {hash: cc44dd55ee66, id: IMAP-C-001, kind: checklist, status: framework, note: "melt-etl::imap sends only UID SEARCH and UID FETCH (tested from both the client log and the server log); the cursor is a UID"}
-- {hash: dd55ee66ff77, id: IMAP-C-002, kind: checklist, status: framework, note: "the adapter's identity is UIDVALIDITY and a change mid-run is a contract break; the runner opens a new epoch and keeps old data (tested in the ETL suite)"}
+- {hash: cc44dd55ee66, id: IMAP-C-001, kind: checklist, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: dd55ee66ff77, id: IMAP-C-002, kind: checklist, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
 - {hash: ee66ff77aa88, id: IMAP-C-003, kind: checklist, status: pending, note: ""}
-- {hash: ff77aa88bb99, id: IMAP-C-004, kind: checklist, status: framework, note: "a message is landed as raw bytes and never parsed; a malformed one lands and the cursor moves past it; tested against a fake and a real Greenmail server"}
-- {hash: aa88bb99cc00, id: IMAP-C-005, kind: checklist, status: framework, note: "the adapter is arrival-oriented: it opens the mailbox with EXAMINE and fetches with BODY.PEEK, so it cannot change flags; only polling exists so a lost IDLE notice cannot stall it"}
+- {hash: ff77aa88bb99, id: IMAP-C-004, kind: checklist, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: aa88bb99cc00, id: IMAP-C-005, kind: checklist, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
 - {hash: bb99cc00dd11, id: IMAP-C-006, kind: checklist, status: pending, note: ""}
 - {hash: cc00dd11ee22, id: IMAP-C-007, kind: checklist, status: pending, note: ""}
-- {hash: dd11ee22ff44, id: IMAP-C-008, kind: checklist, status: framework, note: "the item id is epoch:uid and the Message-ID is never read; two messages with one Message-ID land as two items"}
-- {hash: ee88ff99aa00, id: IMAP-C-009, kind: checklist, status: framework, note: "a dropped connection fails the batch and the next call reconnects, re-examines, and returns everything after the committed cursor"}
-- {hash: ff99aa00bb11, id: IMAP-C-010, kind: checklist, status: framework, note: "a 10,000 message backlog with batch 100 sends only searches of at most 100 UIDs bounded by UIDNEXT; sparse mailboxes are crossed by doubling windows"}
-- {hash: aa00bb11cc22, id: IMAP-C-011, kind: checklist, status: framework, note: "raw messages land in etl_raw as ciphertext (tested end to end from Greenmail through the runner)"}
-- {hash: aa55bb66cc77, id: IMAP-D-001, kind: design_pattern, status: framework, note: "the runner advances the UID cursor only after the raw bytes are persisted, in one transaction"}
+- {hash: dd11ee22ff44, id: IMAP-C-008, kind: checklist, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: ee88ff99aa00, id: IMAP-C-009, kind: checklist, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: ff99aa00bb11, id: IMAP-C-010, kind: checklist, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: aa00bb11cc22, id: IMAP-C-011, kind: checklist, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: aa55bb66cc77, id: IMAP-D-001, kind: design_pattern, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
 - {hash: bb66cc77dd88, id: IMAP-D-002, kind: design_pattern, status: pending, note: ""}
-- {hash: cc77dd88ee99, id: IMAP-D-003, kind: design_pattern, status: framework, note: "melt-etl::imap sends only UID SEARCH and UID FETCH (tested from both the client log and the server log); the cursor is a UID"}
-- {hash: dd88ee99ff00, id: IMAP-D-004, kind: design_pattern, status: framework, note: "the runner advances the UID cursor only after the raw bytes are persisted, in one transaction"}
+- {hash: cc77dd88ee99, id: IMAP-D-003, kind: design_pattern, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: dd88ee99ff00, id: IMAP-D-004, kind: design_pattern, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
 - {hash: ee99ff00aa11, id: IMAP-D-005, kind: design_pattern, status: pending, note: ""}
 - {hash: ff00aa11bb22, id: IMAP-D-006, kind: design_pattern, status: pending, note: ""}
 - {hash: aa22bb33cc44, id: IMAP-D-007, kind: design_pattern, status: pending, note: ""}
-- {hash: bb44cc55dd66, id: IMAP-D-008, kind: design_pattern, status: framework, note: "a 10,000 message backlog with batch 100 sends only searches of at most 100 UIDs bounded by UIDNEXT; sparse mailboxes are crossed by doubling windows"}
-- {hash: cc55dd66ee77, id: IMAP-D-009, kind: design_pattern, status: framework, note: "a dropped connection fails the batch and the next call reconnects, re-examines, and returns everything after the committed cursor"}
+- {hash: bb44cc55dd66, id: IMAP-D-008, kind: design_pattern, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: cc55dd66ee77, id: IMAP-D-009, kind: design_pattern, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
 - {hash: dd66ee77ff88, id: IMAP-D-010, kind: design_pattern, status: pending, note: ""}
-- {hash: dd11ee22ff33, id: IMAP-P-001, kind: principle, status: framework, note: "melt-etl::imap sends only UID SEARCH and UID FETCH (tested from both the client log and the server log); the cursor is a UID"}
-- {hash: ee22ff33aa44, id: IMAP-P-002, kind: principle, status: framework, note: "the adapter's identity is UIDVALIDITY and a change mid-run is a contract break; the runner opens a new epoch and keeps old data (tested in the ETL suite)"}
-- {hash: bb55cc66dd77, id: IMAP-P-003, kind: principle, status: framework, note: "a message is landed as raw bytes and never parsed; a malformed one lands and the cursor moves past it; tested against a fake and a real Greenmail server"}
-- {hash: ff33aa44bb55, id: IMAP-P-004, kind: principle, status: framework, note: "the item id is epoch:uid and the Message-ID is never read; two messages with one Message-ID land as two items"}
-- {hash: cc66dd77ee88, id: IMAP-P-005, kind: principle, status: framework, note: "the adapter is arrival-oriented: it opens the mailbox with EXAMINE and fetches with BODY.PEEK, so it cannot change flags; only polling exists so a lost IDLE notice cannot stall it"}
-- {hash: aa44bb55cc66, id: IMAP-P-006, kind: principle, status: framework, note: "the adapter is arrival-oriented: it opens the mailbox with EXAMINE and fetches with BODY.PEEK, so it cannot change flags; only polling exists so a lost IDLE notice cannot stall it"}
-- {hash: dd77ee88ff99, id: IMAP-P-007, kind: principle, status: framework, note: "the runner advances the UID cursor only after the raw bytes are persisted, in one transaction"}
+- {hash: dd11ee22ff33, id: IMAP-P-001, kind: principle, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: ee22ff33aa44, id: IMAP-P-002, kind: principle, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: bb55cc66dd77, id: IMAP-P-003, kind: principle, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: ff33aa44bb55, id: IMAP-P-004, kind: principle, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: cc66dd77ee88, id: IMAP-P-005, kind: principle, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: aa44bb55cc66, id: IMAP-P-006, kind: principle, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
+- {hash: dd77ee88ff99, id: IMAP-P-007, kind: principle, status: n/a, note: "IMAP is downstream of melt: the adapter left melt-etl (owner decision, 17 December 2026; docs/decisions.md, 2026-12-22)"}
 - {hash: aa11bb22cc33, id: IMAP-T-001, kind: threat, status: pending, note: ""}
 - {hash: bb22cc33dd44, id: IMAP-T-002, kind: threat, status: pending, note: ""}
 - {hash: cc33dd44ee55, id: IMAP-T-003, kind: threat, status: pending, note: ""}

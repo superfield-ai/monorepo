@@ -68,8 +68,8 @@ pub struct BatchMember {
     pub merge_commit: String,
 }
 
-/// The verdict recorded for a batch tip: one `gate-packages` line from
-/// `batch-record`, or the result of a flowd run from `run-ci --batch`
+/// The verdict recorded for a batch tip: one `gate-packages` or `gate-lane`
+/// line from `batch-record`, or the result of a flowd run from `run-ci --batch`
 /// (`forgectl-batch-ci-through-flowd`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BatchEvidence {
@@ -86,6 +86,10 @@ pub struct BatchEvidence {
     /// The run log id of a `flowd` run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The lane of a `gate-lane` line (`forgectl-landing-accepts-lane-proof`),
+    /// `docs` or `code`. Such a record names no packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 /// [`BatchEvidence::source`] of a `run-ci --batch` run.
@@ -160,4 +164,25 @@ impl BatchRecord {
 /// `integration/<name>`.
 pub fn batch_branch(name: &str) -> String {
     format!("integration/{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record forgectl 0.25.0 wrote has no `lane`: it loads, and it is
+    /// written back as it was.
+    #[test]
+    fn evidence_with_no_lane_loads_and_keeps_its_bytes() {
+        let old = r#"{"verdict":"pass","sha":"a","tree":"b","packages":["x"],"source":"hand-run","recorded_at":1}"#;
+        let mut evidence: BatchEvidence = serde_json::from_str(old).unwrap();
+        assert_eq!(evidence.lane, None);
+        assert_eq!(serde_json::to_string(&evidence).unwrap(), old);
+        evidence.lane = Some("code".to_string());
+        let new = serde_json::to_string(&evidence).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BatchEvidence>(&new).unwrap(),
+            evidence
+        );
+    }
 }

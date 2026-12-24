@@ -1,6 +1,6 @@
 # The full deploy spec of __NAME__: `melt deploy deploy/deploy.yaml`. The first deploy is in docs/deploy.md.
 #
-# Order, by `after`: the initdb job, then the postgres service, then the seed job, then the server, then the worker.
+# Order, by `after`: the initdb job, then the postgres service, then the schema job, then the server, then the worker.
 # Limits of melt deploy today: every workload is on the host network, every address is 127.0.0.1, and the whole
 # release runs on one host. No secret value is in this file. A secret is a host file, mounted at /run/secrets/<name>.
 # A database password is never a file: it is held by CCSD, and each workload with a `database` block reaches Postgres
@@ -11,7 +11,8 @@
 # The postgres digest is the image melt's own Postgres tests pin.
 release: __NAME__-1
 runtime:
-  root: /var/lib/melt/__NAME__
+  root: __HOST_DIR__/melt
+  # Only the root tier reads the cgroup line.
   cgroup: /sys/fs/cgroup/melt/__NAME__
 jobs:
   - name: initdb
@@ -25,22 +26,22 @@ jobs:
       ]
     # destination is the server the verifier is for. CCSD's policy limits it (docs/deploy.md, step 3).
     scram_verifier:
-      { ccsd_socket: /var/lib/ccsd/__NAME__/core.sock, path: /melt/db/postgres, destination: '127.0.0.1:5432' }
+      { ccsd_socket: __HOST_DIR__/ccsd/core.sock, path: /melt/db/postgres, destination: '127.0.0.1:5432' }
     network: host
     volumes_of: postgres
     volumes: { data: /var/lib/postgresql/data }
     skip_if_exists: /var/lib/postgresql/data/PG_VERSION
-  - name: seed
+  - name: schema
     after: postgres
     image: registry.example/__NAME__-migrate:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
-    layout: /srv/images/__NAME__-migrate
+    layout: __HOST_DIR__/images/__NAME__-migrate
     entrypoint: [/app/melt]
-    args: [migrate, seed, --file, /app/web/seed.json]
+    args: [migrate, schema, --file, /app/web/schema.json]
     user: "65532:65532"
     network: host
     timeout_secs: 300
     # The admin role, through its own CCSD Postgres broker. melt deploy sets MELT_DB_* from this block.
-    database: { role: postgres, name: superfield_app, endpoint: /var/lib/ccsd/__NAME__/pg/seed, socket: 5432 }
+    database: { role: postgres, name: superfield_app, endpoint: __HOST_DIR__/ccsd/pg/schema, socket: 5432 }
 services:
   - name: postgres
     after: initdb
@@ -68,13 +69,13 @@ services:
         port: 5432,
         user: postgres,
         database: postgres,
-        broker: { endpoint: /var/lib/ccsd/__NAME__/pg/health, socket: 5432 },
+        broker: { endpoint: __HOST_DIR__/ccsd/pg/health, socket: 5432 },
         deadline_secs: 120,
       }
   - name: server
-    after: seed
+    after: schema
     image: registry.example/__NAME__-server:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
-    layout: /srv/images/__NAME__-server
+    layout: __HOST_DIR__/images/__NAME__-server
     entrypoint: [/app/__NAME__-server]
     user: "65532:65532"
     network: host
@@ -82,14 +83,14 @@ services:
       LISTEN_ADDR: 127.0.0.1:8080
       MELT_KMS_KEYS_FILE: /run/secrets/kms-keys
     secrets:
-      kms-keys: /etc/__NAME__/host/kms/master.keys
+      kms-keys: __HOST_DIR__/host/kms/master.keys
     # The app_rw role, through its own CCSD Postgres broker. melt deploy sets MELT_DB_* from this block.
-    database: { role: app_rw, name: superfield_app, endpoint: /var/lib/ccsd/__NAME__/pg/server, socket: 5432 }
+    database: { role: app_rw, name: superfield_app, endpoint: __HOST_DIR__/ccsd/pg/server, socket: 5432 }
     health: { kind: http, port: 8080, path: /health, deadline_secs: 60 }
   - name: worker
     after: server
     image: registry.example/__NAME__-worker:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
-    layout: /srv/images/__NAME__-worker
+    layout: __HOST_DIR__/images/__NAME__-worker
     entrypoint: [/app/__NAME__-worker]
     user: "65532:65532"
     network: host
@@ -98,5 +99,5 @@ services:
       LISTEN_ADDR: 127.0.0.1:8081
       APP_API_URL: http://127.0.0.1:8080
       APP_API_CRED_FILE: /run/secrets/api-cred
-    secrets: { api-cred: /etc/__NAME__/worker.cred }
+    secrets: { api-cred: __HOST_DIR__/secrets/worker.cred }
     health: { kind: http, port: 8081, path: /health, deadline_secs: 60 }

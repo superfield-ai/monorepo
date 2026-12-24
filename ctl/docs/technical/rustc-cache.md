@@ -208,6 +208,58 @@ a reflink (`FICLONE`, its own inode), else a hardlink to the store file
 `stats` reports `rustc_cache_restored_reflink`, `_hardlink` and `_copy`.
 `FORGE_RUSTC_CACHE_RESTORE=copy` turns linking off.
 
+### One output carries the restore's time (`rustc-cache-restore-changes-files-a-linker-reads`)
+
+A hardlink shares one inode with the store and with every other build dir
+that restored the file. A restore therefore never sets the time of a
+hardlinked file. It used to, and that broke two things on 23 December 2026:
+
+- The wild linker compares each input's modification time at open with its
+  time at the end of the link. A restore in another build dir moved it, and
+  the link stopped with "was changed while we were running". Wild 0.11.0
+  compares that time only, not size or ctime (`verify_unchanged` in
+  `libwild/src/fs.rs`), so the link count and ctime changes a hardlink makes
+  do not matter.
+- The other build dir's executable became older than its libraries, so its
+  next `cargo build` linked again.
+
+Cargo still needs a new time. Its freshness check takes the newest `.rlib`,
+`.rmeta` or `.so` of a unit and compares it with the outputs of the unit's
+dependencies (`check_filesystem` in cargo 1.98.1). A build script's output is
+one of those, and it is written new in every build dir. Source files are
+compared with a file in cargo's own fingerprint directory instead.
+
+One new output per unit is enough. The restore gives the unit's smallest
+output its own inode and the time now, and links the rest. For a library
+that is the `.rmeta`, which no linker reads. A unit with one output
+(`cargo check` metadata, a proc macro) is copied whole.
+
+A library that depends on a library is compared with the `.rmeta` alone
+(`only_requires_rmeta`). Everything else is compared with the newest output.
+Both hold when the private file is the only new one.
+
+Bytes written by a restore, measured 23 December 2026 with `forge-agent`
+(debug, a temporary store on ext4, every library a hit):
+
+| build | restored | before | now | copy only when needed (computed) |
+| --- | --- | --- | --- | --- |
+| `cargo build` | 294.6 MB | 0.4 MB | 75.3 MB | 63.8 MB |
+| `cargo check` | 86.7 MB | 0.4 MB | 59.9 MB | 59.3 MB |
+
+Two cheaper choices were rejected:
+
+- Give the new time to the dep-info file. Cargo does not count the `.d` file
+  as an output, so its time changes nothing.
+- Copy only when the stored time is older than a dependency's. Most crates
+  are downstream of a build script, so this saves 11.5 MB of 75.3 MB in a
+  build and almost nothing in a check. The wrapper would have to repeat
+  cargo's dependency rules, and an error there makes a crate stale in every
+  build. `cargo check` also sets the time of each `.rmeta` it asked for
+  (`rustc` in cargo's `compiler/mod.rs`), so a linked one would change in
+  every other build dir even if the wrapper never touched it.
+
+### Compression
+
 Compression and linking exclude each other, so `FORGE_RUSTC_CACHE_COMPRESS`
 is now three-valued. Unset, an entry is stored raw when the store and the
 target dir share a filesystem (links are possible) and compressed when they
@@ -239,8 +291,9 @@ The repair (`rustc-cache-writable-store-files-never-heal`):
   `writable_entries <n>`.
 
 Measured on the scratch workspace in `tests/real_cargo.rs`: the
-second worktree adds under 10 percent of the first, and copy mode adds about
-the full size again.
+second worktree adds 15 percent of the first (69,719 of 453,729 bytes, 23
+December 2026), the private `.rmeta` files, and copy mode adds the full size
+again.
 
 ## Paths that differ on two machines (`ci-host-store-keys-match-paths`)
 

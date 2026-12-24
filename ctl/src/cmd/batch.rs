@@ -24,10 +24,10 @@ pub enum BatchCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Record a hand-run `gate-packages` line for the batch tip.
+    /// Record a hand-run `gate-packages` or `gate-lane` line for the batch tip.
     BatchRecord {
         name: String,
-        /// The evidence file `scripts/gate-packages.sh --evidence` wrote; its last line counts.
+        /// The evidence file the gate wrote; its last `gate-packages` or `gate-lane` line counts.
         #[arg(long)]
         evidence: PathBuf,
     },
@@ -93,12 +93,15 @@ pub(crate) fn execute(db: &mut Database, command: BatchCommands, now: u64) -> Co
             println!("  Tip: {} tree {}", record.tip_commit, record.tip_tree);
             match &record.evidence {
                 Some(e) => println!(
-                    "  Evidence: {} ({}) {} sha={} packages={}",
+                    "  Evidence: {} ({}) {} sha={} {}",
                     record.verdict_label(),
                     e.source,
                     e.verdict,
                     e.sha,
-                    e.packages.join(",")
+                    match &e.lane {
+                        Some(lane) => format!("lane={lane}"),
+                        None => format!("packages={}", e.packages.join(",")),
+                    }
                 ),
                 None => println!("  Evidence: untested"),
             }
@@ -204,6 +207,11 @@ pub(super) fn check_batch(db: &Database, name: &str) -> CommandOutcome {
     for line in lines {
         println!("{line}");
     }
+    if let Some(e) = db.batch(name).and_then(|b| b.evidence.as_ref()) {
+        if let Some(lane) = &e.lane {
+            println!("{name}: evidence: {} lane={lane}", e.verdict);
+        }
+    }
     CommandOutcome::ok()
 }
 
@@ -286,9 +294,8 @@ pub(super) fn merge_batch(
     for (id, admission) in &admissions {
         super::completion::flake_audits_after_merge(db, id, admission, now);
     }
-    for id in members.iter().chain(std::iter::once(&record.name)) {
-        super::build_output::release_feature(db, id, now);
-    }
+    let named = members.iter().chain(std::iter::once(&record.name));
+    super::build_output::release_landed(db, named, now);
     db.save_features_with_flake_audits(&members);
     println!(
         "Landed batch {name} on {trunk}: {} ({} member(s)), trunk now {new_trunk}",

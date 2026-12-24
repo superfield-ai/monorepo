@@ -19,6 +19,9 @@
 // - `defeat_run_a_launcher_with_no_capture_pipe_serves_no_output`
 // - `defeat_run_a_config_with_no_capture_section_serves_no_logs`
 
+#[path = "support/fastenv_bin.rs"]
+mod fastenv_bin;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -107,6 +110,8 @@ fn controller(images: &[&str], job_prefix: &str) -> Value {
 /// A real `fastenv serve` with the installed launcher. `capture` is the spool byte bound, or `None` for a
 /// config with no capture section. `defeat_pipe` runs the daemon with the capture pipe removed.
 fn start(tag: &str, capture: Option<u64>, defeat_pipe: bool) -> Harness {
+    // Build the program before anything here starts a clock or a short-lived process.
+    fastenv_bin::path();
     let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
     std::fs::create_dir_all(&base).unwrap();
     let dir = base.join(format!("nc-{tag}-{}", std::process::id()));
@@ -138,7 +143,7 @@ fn start(tag: &str, capture: Option<u64>, defeat_pipe: bool) -> Harness {
     }
     let cfg = dir.join("operator.json");
     std::fs::write(&cfg, config.to_string()).unwrap();
-    let fastenv = env!("CARGO_BIN_EXE_fastenv");
+    let fastenv = fastenv_bin::path();
     let watchdog = Command::new(fastenv)
         .arg("watchdog")
         .arg("--wire-config")

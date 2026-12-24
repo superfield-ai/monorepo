@@ -4,7 +4,7 @@ use crate::args::{self, Parsed, Verdict};
 use crate::depinfo;
 use crate::key;
 use crate::paths::{self, Rewrites};
-use crate::store::{self, Meta, Store, OUT_MARK};
+use crate::store::{self, Meta, Store, DEP_INFO, OUT_MARK};
 use crate::{uses, warm};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -19,10 +19,6 @@ pub const STORE_ENV: &str = "FORGE_RUSTC_CACHE_DIR";
 pub const READ_ONLY_ENV: &str = "FORGE_RUSTC_CACHE_READ_ONLY_DIR";
 /// The fifth field of a `hit` event served from the read-only store.
 pub const READ_ONLY_SOURCE: &str = "read-only";
-/// The dep-info output. Cargo reads it the moment this process exits, so a
-/// stored one is turned back into the restoring side's paths
-/// (`ci-host-store-keys-match-paths`).
-const DEP_INFO: &str = ".d";
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
@@ -350,8 +346,9 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
             let _ = uses::record_use(&store_dir, &key, commit.as_deref());
         }
         let mut how = store::RestoreCounts::default();
+        let carrier = store::time_carrier(&entry, &meta.outputs);
         let restored = meta.outputs.iter().try_for_each(|name| {
-            let r = if from_read_only {
+            let r = if from_read_only || carrier == Some(name.as_str()) {
                 store::restore_copy(&entry, name, &out_dir)
             } else {
                 store::restore(&entry, name, &out_dir)

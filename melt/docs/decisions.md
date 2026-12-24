@@ -4,6 +4,60 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-12-22: IMAP is downstream of melt, so the adapter, async-imap and testmail are deleted
+
+Status: owner decision of 17 December 2026, for feature `melt-etl-delete-imap`. It changes direction. The owner's words: "imap is a concern downstream of melt". It supersedes the 2026-10-09 entry "melt-etl buys async-imap for its IMAP client" and the 2026-11-13 entry "the IMAP source moves behind an `imap` feature, and async-imap stays imported".
+Choice:
+- `melt-etl` has no IMAP adapter and no `imap` feature. Its features are `default` and `store`. A product that ingests mail implements the `Source` trait itself.
+- `melt_runtime::testmail` and its Greenmail pin are deleted. No gate, seed run or scaffolded app asks for the image.
+- The RUSTSEC-2026-0441 ignore entry is deleted, because pin-utils left the lockfile with async-imap.
+- The IMAP conformance rules the adapter met are `n/a`.
+Alternatives: keeping the `imap` feature off by default, an example crate, or a deprecation period (not taken: IMAP is not Melt's concern, and the adapter had no caller in the repository).
+
+## 2026-12-22: a melt-flow batch reply names stop reasons, and a refused submission is typed text with no provider message
+
+Status: engineering choice inside the strategy, for feature `melt-flow-reply-names-stop-reason-and-batch-refusal`. It changes no direction. Source: a carbonext report of 16 December 2026. The rules are in [design/flow.md](design/flow.md).
+Choice:
+- Each succeeded and refused entry of a many-item reply has `stop_reason`, written from the typed `StopReason`.
+- A batch submission that ends `Failed` answers `BatchRefused`: the code `batch_refused: `, the step id, the error kind, the HTTP status and the client's own description. `BatchRefused::parse` reads it back.
+- A response that does not decode is not `BatchRefused`, because the provider may hold the batch and single calls would pay twice.
+- The host passes no provider error message to the app, in a refusal or in an errored item. A provider message can echo document text, prompts or credentials. Passing a bounded and sanitized diagnostic is an open owner question.
+Alternatives: a new `PortReply` variant in `forge-flow` (out of scope: the driver logs a failed step's text); passing the raw message (not done without an owner decision).
+
+## 2026-12-21: the schema migration compares the wanted schema with the live catalog
+
+Status: the owner ruled on 16 December 2026 that there is one schema operation, it assumes no prior state, it is never destructive, its SQL holds only what the current schema needs, and no outside tool is required. The choices below are engineering choices for feature `melt-schema-migration-converges-by-catalog-compare`. They supersede the file, the command and the drop rules of the 2026-10-01 master seed entry and the 2026-10-02 `melt migrate` entry.
+Choice: `melt_data::converge` builds the wanted schema in a scratch schema inside the transaction, compares the two catalogs, and applies the difference (`docs/design/data.md`, "The schema migration"). The file is `db/schema.json` and the command `melt migrate schema`. The framework DDL of `melt-data`, `melt-auth` and `melt-queue` holds wanted tables only, with no `ALTER`.
+Alternatives: numbered files; hand-written idempotent statements; versioned object names with a sweep; a schema model that writes the SQL; an outside diff tool (refused by the owner).
+Choices inside it:
+- A grant is removed only from a role the file grants to, now or before. The table `schema_grantees` remembers those roles. Removing every grant the file does not name would take away the runtime role's rights that `melt init-host` grants.
+- A dump is compared object by object, not by column order. Postgres can only append a column.
+- `melt_data::seed` stays as the compiled statement program, for Platform, whose statements create roles and move ownership. It no longer reads files. Platform carries the `task_queue` catch-up statements itself until it moves.
+- A file with a drop object or an `ALTER` is refused under the old names too.
+- Provisioning (`melt_data::provision`) keeps the statement program. A comparison there with only the framework tables would remove an application's empty tables.
+
+## 2026-12-17: fastenv reads OCI image documents itself, and `oci-spec` is dropped
+
+Status: owner decision of 17 December 2026, for feature `fastenv-oci-image-types-replace-oci-spec`. The owner's words: "cut oci-spec". It reverses one choice of the 2026-10-09 entry on melt-runtime's launcher: buying `oci-spec`. The rest of that entry stands as the later entries left it.
+Choice:
+- `fastenv::oci_image` holds plain serde structs for the fields read of the image index, the image manifest and the image configuration, and a checked `Digest` type. `melt-runtime` and fastenv's node registry both parse with them. `serde` and `serde_json` do the parsing and stay imported.
+- The refusals are those of `oci-spec` 0.10.0 for every field that is read, and the digest grammar is the same.
+- Two differences are intended. A wrong type or a repeated key in an optional field that neither crate reads is ignored, where `oci-spec` refused the document. The value is never used. An error message names the architecture `armbe` as written, where `oci-spec` printed `arm64be` by mistake. No host selects either name.
+- `Cargo.lock` keeps `oci-spec` for `libcontainer` and `libcgroups`, which only fastenv's optional `youki` feature builds. That feature is off by default.
+Deciding rule: the buy-versus-build rule of `docs/engineering-strategy.md` section 3 refuses tooling whose main value is macros. For about a dozen fields, `oci-spec` brought builder, getter, enum and const-format macro crates into every build that links `melt-runtime`.
+Alternatives: keep buying `oci-spec` (refused by the owner); a new shared crate (not needed: `melt-runtime` already links fastenv).
+
+## 2026-12-17: Melt reads no PDF files, and a consumer extracts its own text
+
+Status: owner decision of 17 December 2026, for feature `melt-inference-delete-pdf-text`. It changes direction. It reverses the two entries "2026-11-05: melt-inference buys `pdf-extract` on `lopdf`" and "2026-11-06: melt-inference drops `pdf-extract`". The owner's words: "think this is the category of thing a consumer of melt would implement in their flow", then "delete the pdf libs, force downstream to reimplement". On the one consumer that calls it: "carbonext will reimplement pdf".
+Choice:
+- `melt-inference` deletes its `pdf` module, `extract_pdf_text`, `PdfError` and `PdfLimits`, and no crate links `lopdf`. `scripts/check-melt-inference-deps.sh` refuses `lopdf` and `pdf-extract` in `Cargo.lock`.
+- `grounding::check_quotes` is unchanged and takes plain text from the caller.
+- Base64 PDF document blocks sent to a model, and their page count, stay.
+- No example crate, shim, re-export or deprecation period. Carbonext stays on its Melt pin until its own reader is ready.
+Alternatives: keep the parser behind a feature or in a separate crate (refused: the owner asked for the libraries to be deleted, and reading a file format is the consumer's work).
+Tests: `tests/melt-inference-deps-selftest.sh` fails a lock copy that gains `lopdf` or `pdf-extract`. `crates/melt-inference/tests/grounding.rs` passes unchanged.
+
 ## 2026-12-15: fastenv provides the main isolation between workloads, and separate Unix accounts are an opt-in
 
 Status: owner decision of 15 December 2026, for feature `docs-fastenv-isolation-not-separate-accounts`. It changes direction. The owner's words, relayed by the carbonext session with the owner's approval: "Drop separate accounts permanently from the carbonext design, and ensure we are not actively recommending it in ~/superfield/monorepo in blueprint or in melt. I think this is overzealous. There is a case for a certain amount of user separation, but not on every named service by default. Fastenv should be providing the majority of the isolation benefits, not the Linux OS." The rules are in [design/deploy.md](design/deploy.md), "Isolation between workloads", "The one-account model" and "Separate accounts".
@@ -353,6 +407,8 @@ Consequence: `docs/design/consumer-ci.md` describes tooling that is not used. Re
 
 ## 2026-11-06: melt-inference drops `pdf-extract` and reads PDF text with `lopdf` 0.47, so `ttf-parser` leaves the lock
 
+Reversed by the 2026-12-17 entry, "Melt reads no PDF files". This entry is history.
+
 Status: engineering choice decided from canon, for feature `melt-inference-pdf-drops-ttf-parser`. It amends the 2026-11-05 entry below. It changes no direction.
 Problem: `pdf-extract` 0.12.1, the newest release, requires `lopdf` ^0.42. `lopdf` 0.38 to 0.43 link `ttf-parser` unconditionally, so default features off could not remove it. `ttf-parser` is unmaintained with no fixed release (RUSTSEC-2026-0192). wham-font's guard (`wham/crates/wham-font/tests/no_ttf_parser.rs`) failed on main, and `ci/cargo-audit-ignore.toml` carried an ignore for it.
 Choice: melt-inference drops `pdf-extract` and pins `lopdf` `=0.47.0` with default features off. `lopdf` 0.45 and later have no `ttf-parser`. Font embedding moved to `skrifa` behind the `font_embedding` feature, which stays off. `pdf::extract_text` calls `Document::extract_text_chunks_with_limit` on every page, with `max_inflated_bytes` as lopdf's own per-page decompression limit. A chunk over that limit is `TooMuchContent`. A font lopdf cannot decode drops its own text. When no text is left, the first such error is `Malformed`. lopdf 0.47 repairs a damaged cross-reference table and skips a content stream it cannot find, so a page that names a content stream the file does not hold is refused as `Malformed` before extraction. Without that check a truncated file reads as `ImageOnly`. Every other bound in the 2026-11-05 entry is unchanged. The audit ignore is deleted. `crates/melt-inference/tests/no_ttf_parser.rs` reads the whole `Cargo.lock`, so it guards every melt crate.
@@ -362,6 +418,8 @@ Cost: `pdf-extract` placed text by position. `lopdf` breaks lines only at `T*`, 
 Tests: `crates/melt-inference/tests/pdf_text.rs` unchanged, and `crates/melt-inference/tests/no_ttf_parser.rs` with its defeat run `defeat_run_a_lock_with_lopdf_0_42_is_refused`. Setting `lopdf` back to `=0.42.0` fails `lock_file_has_no_ttf_parser_or_fontdue`.
 
 ## 2026-11-05: melt-inference buys `pdf-extract` on `lopdf` for PDF text, and bounds it as untrusted input
+
+Reversed by the 2026-12-17 entry, "Melt reads no PDF files". This entry is history.
 
 Status: engineering choice decided from canon, for feature `melt-pdf-text-extraction`. It changes no direction.
 Choice: `melt_inference::pdf::extract_text` turns PDF bytes into the source text `grounding::check_quotes` takes. The parser is bought: `pdf-extract` 0.12.1 lays out each page's text through the font encodings and ToUnicode maps, over `lopdf` 0.42.0 with default features off. Melt writes only the bounds and refusals around it (`docs/design/inference.md`, "PDF text"): a size limit before parsing, a Flate inflation budget checked before the parser inflates, LZW refused by name, encryption refused even with an empty user password, a page limit, a text limit, a timeout, and the parser run on its own thread so a panic becomes `PdfError::Malformed`. A PDF with pages and no text is refused as `ImageOnly`. It lives in melt-inference, unfeatured, beside the grounding check it serves.
@@ -1018,7 +1076,9 @@ Alternatives: `ureq`, which `melt-runtime` and `anomaly` already use. reqwest. A
 Reason: melt-http's server already runs `hyper` on `tokio`, so its own client is the same library on the same runtime, with HTTP/2 over ALPN. `ureq` blocks a thread per call, has no HTTP/2, and would need a blocking bridge inside every async handler. It stays the right client for blocking callers such as `melt-runtime`. reqwest is dropped by `docs/plan.md`: it is a large client framework with its own redirect, cookie, proxy, and root store policy, and it adds nothing melt-http needs above `hyper-util`. `hyper-rustls` is the rustls project's connector for `hyper-util`, so writing one would copy it. Its root store features stay off.
 Tests: `crates/melt-http/tests/client.rs` runs the client against melt-http's own server over plain HTTP and TLS with a test authority. It checks trace and request id propagation through two servers, a bearer token, HTTP/2 over TLS, refusal by another authority, the deadline on the head and on the body, and the body cap. Defeat run: with the `traceparent` header removed, the trace test and the TLS test fail.
 
-## 2026-10-09: melt-etl buys async-imap for its IMAP client
+## 2026-10-09: melt-etl buys async-imap for its IMAP client (SUPERSEDED, see 2026-12-22 IMAP is downstream of melt)
+
+Superseded: the adapter, async-imap and testmail are deleted (the 2026-12-22 entry, owner decision of 17 December 2026).
 
 Choice: `melt-etl::imap` uses `async-imap` 0.11.3 (the `runtime-tokio` feature, default features off) with `imap-proto` for framing and parsing. The hand-written client is removed: the line reader, the literal reader, the quoting, and the response parsers. TLS is implicit TLS through `tokio-rustls` with the `ring` provider. Trust is the authority the caller passes as PEM to `ImapTls::from_ca_pem`, with no system roots and no switch that turns verification off. There is no STARTTLS, so nothing can strip TLS and fall back to plain text. `ImapSource::new` and `ImapConfig` are unchanged: a plain connection still refuses any host, or any resolved address, that is not loopback. `ImapSource::with_tls` is the new constructor, and it accepts any host because the handshake finishes before the password is sent. This is the same split `melt-pg` made between `connect` and `connect_tls`. The `Source` trait, the stream key, the UID cursor, and the UIDVALIDITY epoch are unchanged. This is not a new owner decision and changes no direction. It follows the 1 October 2026 rule, from the owner's ruling of 30 September 2026, that melt buys mature protocol libraries and owns the products, not the protocol plumbing (the 2026-10-01 entry, melt buys hyper, quinn, rustls, and tokio) and the owner decision of 9 October 2026 that melt buys well-known utilities (the 2026-10-09 entry above). The 2026-10-09 PostgreSQL entry names only the Postgres client as a protocol client melt writes.
 Alternatives: the `imap` crate, whose last stable release is 2.4.1 from January 2021, with 3.0 still in alpha. `async-imap` 0.12.0, released 30 September 2026, which needs Rust 1.88 against the workspace's declared 1.82, and adds `nom` 8 and `base64` 0.23 where 0.11.3 reuses `nom` 7 and `base64` 0.22 already in the lockfile. `imap-next` and `imap-client`, which are younger and much less used. Keeping the written client.
@@ -1564,7 +1624,9 @@ Consequence: built and tested over the double and the stub in `crates/melt-cli/s
 
 Amended 2026-11-14 by feature `melt-replica-process-binding-from-fastenv-root-pid`: the fastenv provider now supplies the binding from `ServiceView.root_pid` (`ProviderProcessBinding`), so `with_secrets` no longer refuses it and the queue-worker certificate is served only to the replica's process tree. A provider that does not declare `incarnation-root-pid` still gets no binding and the refusal stands.
 
-## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported
+## 2026-11-13: the IMAP source moves behind an `imap` feature, and async-imap stays imported (SUPERSEDED, see 2026-12-22 IMAP is downstream of melt)
+
+Superseded: the adapter, async-imap and testmail are deleted (the 2026-12-22 entry, owner decision of 17 December 2026).
 
 Status: engineering choice for feature `melt-etl-pin-utils-rustsec-2026-0441`, decided from canon with no owner question. Source: upstream findings from a Melt product, batches 6 and 7.
 
@@ -1856,19 +1918,71 @@ Choice:
 Alternatives: CCSD vaults at any path depth, so `/melt/...` paths could be shared in place (not taken: the owner chose that Melt conforms, and CCSD keeps the simpler rule).
 ## 2026-12-21: `melt-cred` is a pass-through of CCSD, and Melt ships CCSD
 
-Status: owner decision of 21 December 2026: "`melt cred` in my view is just a pass through of ccsd. it instantiates it with project settings, but otherwise it is unchanged ccsd. We should not require the user to compile ccsd separately, and be responsible for version compatibility changes." Recorded, not built. It settles "one hard part built twice" in `docs/engineering-strategy.md`, section 3.
+Status: owner decision of 21 December 2026: "`melt cred` in my view is just a pass through of ccsd. it instantiates it with project settings, but otherwise it is unchanged ccsd. We should not require the user to compile ccsd separately, and be responsible for version compatibility changes." Built in part, as the line under step 1 says. It settles "one hard part built twice" in `docs/engineering-strategy.md`, section 3.
 What is built today, for contrast: `melt-cred` holds its own key service, key files, key splitting, leases and lease socket, written from CCSD's patterns. Its `ccsd` module is a client on `ccsd-protocol`. The operator builds and starts `ccsd` apart from Melt, and Melt takes a socket path. Nothing ties a Melt version to a CCSD version.
 Choice:
 - CCSD is the one credential manager of a Melt project. Melt adds project settings and nothing else: CCSD's behaviour, protocol, policy and store are unchanged.
 - The user manages one program, `melt`. There is no CCSD binary to build, install, place or keep in step. The owner's words on a first draft that shipped the CCSD programs beside Melt: "this sounds like it still requires the user to manage the ccsd binary".
 - Step 1, CCSD's programs become library entry points. Each `main` under `ccsd/crates/*/src/bin/` (core, control tool, approver, seal service, brokers, proxy, monitor, audit shipper, sink, verifier and checkpoint store) moves into a public function of its crate that takes the argument list. CCSD's own binaries stay as one-line callers of those functions, for a user of CCSD without Melt.
 - Step 1, `melt cred` is that code, unchanged. `melt cred ROLE ARGS` calls the same entry point with the arguments unchanged, after it fills in the project's settings: socket, directories, users, profile and seal. `melt cred ctl ...` is `ccsd-ctl ...`, `melt cred core ...` is `ccsd ...`, and so on for each role. Every CCSD command is reachable that way, the delegated store commands among them. Melt keeps no second spelling of a CCSD command. One Melt version is one CCSD version, because they are one build.
+- Built, 22 December 2026 (feature `melt-cred-command-passes-through-to-ccsd`): `melt cred ROLE ARGS` for all thirteen programs, with the arguments unchanged (`design/deploy.md`, "The `melt cred` command"). Melt started no CCSD role in that feature.
+- Built, 23 December 2026 (feature `melt-cred-fills-project-settings`): `melt cred` fills in the settings of `deploy/cred.yaml` that the arguments leave out, and core starts each child role as `melt cred` (`design/deploy.md`, "Project settings for `melt cred`").
+- Built, 23 December 2026 (feature `melt-dev-starts-ccsd-from-the-melt-program`): `melt dev` starts every CCSD role of a dev run as the running `melt` program, and `melt deploy` its Postgres brokers, unless the entry names `broker_bin` (`design/deploy.md`, "The CCSD stage of a dev run"). The entry's rule that the user manages one program covers the dev run.
+- Built, 23 December 2026 (feature `melt-init-host-starts-ccsd-roles`): `melt init-host` sets up, starts and keeps the CCSD roles the settings file lists, each as a process of the `melt` program under the calling user, and takes core's socket from the settings (`design/deploy.md`, "The CCSD roles `melt init-host` starts").
+- Built, 23 December 2026 (feature `melt-init-host-starts-ccsd-roles-as-their-own-users`): the settings can give each of those roles a user of its own, and Melt starts it as that user or refuses by name. It is an opt-in per role, because one account is the default of every host (`design/deploy.md`, "The CCSD roles under their own users"). The hand run with three real accounts passed on 23 December 2026 (`ccsd/docs/hand-runs/init-host-cred-users-2026-12-23.log`).
+- Built, 23 December 2026 (feature `melt-new-deploy-guide-uses-melt-cred`): `melt new` writes the settings files of the serving host and the control host, and the app's deploy guide installs `melt` alone (`design/new.md`, "The deploy spec").
 - Step 1, Melt starts CCSD. `melt init-host` sets up and starts the CCSD roles from the project's settings. Each role is its own process of the `melt` program, started as `melt cred ROLE`, under the user CCSD's design gives that role. The `--ccsd-socket` flag a user passes today becomes a setting Melt fills.
 - The process and user boundary is unchanged. CCSD core is its own process under its own user. Only the `melt` program links `ccsd-core`. No application built on Melt's libraries links it, and `melt-cred`, the library an application links, keeps only the client on `ccsd-protocol`. A workload that linked core would hold the keys CCSD keeps from it.
 - The cost, accepted with the decision: the program that runs as CCSD core also contains Melt's other code, which that role never runs. CCSD's reproducible build, signed manifest and SBOM (ccsd ADR 0028) then cover the `melt` program and its whole dependency closure, and the hardened install check (ccsd ADR 0030) checks that one file. Both records are amended when step 1 is built. The seal host runs the same `melt` program for `melt cred seal-service`.
 - Step 2, Melt's own key code is retired onto CCSD: the key service, key files, key splitting, leases and the lease socket. It is staged and not scheduled. Field encryption (`melt-data`), chunked content and replica credentials use that code today, so each moves only when CCSD serves its need, with its own decision entry. Until then that code stays as built.
 - What changes with step 1, in the same features: the `ccsd` row and comments of `scripts/product-deps.toml` (`melt-cli` links the CCSD crates, and no other Melt crate links `ccsd-core`), `design/deploy.md` ("The CCSD socket pattern", "Storing the passwords"), `architecture.md` (the `melt-cred` rows) and the `melt-cred` row of the buy-versus-build table.
 Alternatives: linking `ccsd-core` into Melt processes (not taken: it removes the process and user boundary CCSD's design rests on). Keeping two separately built products with a version table (not taken: the owner's words). Shipping the CCSD programs as files beside `melt` (not taken: the user would still place and manage them). Retiring Melt's key code in the same step (not taken: three built consumers depend on it).
+
+## 2026-12-22: fastenv's programs build from `fastenv-cli`, so the library links no clap
+
+Status: owner decision of 17 December 2026: the owner said "file clap" after being shown this design. Built by `fastenv-cli-own-package-no-clap-in-library`.
+Choice:
+- `melt-runtime` and `melt-cli` link the fastenv library. Cargo has no per-target dependencies, so a package with a library and clap-using bins passes clap to every dependent.
+- A new package, `crates/fastenv-cli`, builds the default `fastenv` program from `crates/fastenv/src/main.rs`, and `fastenv-throwaway`. clap is optional in `crates/fastenv` under the existing `redesign-pending` feature, which also builds the full `fastenv` program. No feature is added. The programs' arguments, help, errors and exit codes do not change.
+- A consumer that builds the fastenv program runs `cargo build -p fastenv-cli --bin fastenv` (was `-p fastenv`). `fastenv-ns` still builds from package `fastenv` (`scripts/build-fastenv-ns.sh`).
+- The tests that start the program stay in `crates/fastenv/tests` and build it through one helper, `tests/support/fastenv_bin.rs`, because moving them would move about 14,400 lines.
+Alternatives: one package that parses by hand or with a lighter parser (not taken: it must reproduce clap's help and errors for the live and gated verbs, with groups, requires and conflicts, and the output must not change).
+
+## 2026-12-22: a release build of `melt runbook attest` refuses `MELT_RUNBOOK_DEFEAT_INSECURE_AUTH` by name
+
+Status: built, from a security finding on the carbonext staging release runbook (feature `melt-runbook-attest-refuses-insecure-auth-bypass`). The variable skipped the operator proof in every build, production gates included. That contradicted `design/runbooks.md`, Attestation.
+Choice:
+- With the variable set to `1`, a release build exits 3 and names it, in every environment, even with a valid proof. Nothing is attested.
+- `MELT_ENV=prod` refuses it in every build.
+- A test build off prod keeps the bypass, for the defeat tests.
+Alternatives: a release build ignoring the variable (not taken: a stale export of a security setting would stay hidden). Removing the bypass from test builds (not taken: the defeat tests show what the proof guards against).
+
+## 2026-12-21: Many reads keep one audit transaction for each entry
+
+Status: owner decision of 21 December 2026, after security and confidentiality concerns about batched audit entries. Built in feature `melt-data-registry-reads-many-entities-in-one-call`.
+Choice:
+- Blueprint DATA-D-010 is followed as written, with no exception. Each audit entry is saved on its own, in its own transaction. No two entries share a transaction.
+- This must not cost one database round trip for each entry. The inserts travel together in one trip, through `melt_pg::Connection::query_pipelined`.
+- All entries are committed before any property is fetched.
+Alternatives: one multi-row insert or one transaction for all entries (not taken: the concerns above). Deferred or asynchronous audit writes (not taken: the entry must exist before the access).
+
+## 2026-12-24: `melt/v0.6.0` is cut after both release gates, for the removed public items since `melt/v0.5.0`
+
+Status: owner decision of 23 December 2026: cut a minor release of melt after `ccsd-install-plan-prints-every-service-step`. Built in feature `melt-release-0-6-0`.
+Choice:
+- Every melt crate moves to 0.6.0, by minor for removed public items (`design/new.md`, "How the melt version moves"). Melt-to-melt dependency lines move with it, including the exact `=X.Y.Z` pins. `MELT_VERSION`, the lock of the melt-etl no-store probe and the lock of the melt-ui wasm probe move in the same commit. The last two releases missed the wasm probe.
+- `melt/v0.6.0` names `ac1c5e2f39f4bc9c6effe3045d4eb17e9fe8324a`. It is a fix of three tests on top of `1a518faa54ab84d7cec66847e21667e2e3fe9054`, the commit that moves the version and nothing else. "A small fix after the release gate is proven by its package delta" (`docs/engineering-strategy.md`, section 4) covers it. `DEFAULT_MELT_TAG` moves to it in the next commit, with its changelog section.
+- The evidence tier is gated, the first for melt. The changelog head now defines that tier by the two gates and a tag cut by hand, because `ctl/scripts/release-tag.sh` refuses the name `melt/v0.6.0`.
+- The gates: each file is under `~/tmp/superfield-auto-s5/release/`.
+  - The full package job on the version commit: 62 packages, 105 minutes, 8 test threads, 11,992 of 11,995 tests passed (`packages-1.log`, `packages.evidence`). The three failures were `each_binary_answers_as_it_did_before_the_move` and `ccsd_ctl_refuses_an_argument_that_is_not_utf8_without_showing_it` of `ccsd-core::program_surface`, and `every_command_the_shell_lists_returns_to_the_prompt` of `forgectl::docs`. Their expected texts did not follow a changed command line.
+  - The package job of `ccsd-core` and `forgectl` on the release commit: 2,330 tests passed, none failed or flaky (`packages-2.log`).
+  - The sandboxed end-to-end gate on the release commit: 6 tests passed. The receipt is `~/.local/state/forge/sandbox-gate/<release commit>`.
+  - The git round trip on the release commit passed (`git-roundtrip.log`).
+  - Blueprint's own gate passed in the fast gate of both package jobs. `scripts/ci-gates.sh` runs it in every mode, so the `blueprint` mode did not run by itself.
+  - Not run: a repeat of the package job to prove that it reuses passes.
+- Tests that passed only on a retry: five in the full job. `fastenv::runtime_journal` and `fastenv::wire_lifecycle` (one test each) hit the 30 minute limit while another build shared the disk, then passed in 15 and 14 minutes. One test of `melt-cli::deploy_pg_rotation`, `the_broker_serves_past_the_session_bound_and_a_core_restart_rebinds_it`, failed because a renewal call to CCSD got no answer in time (`Resource temporarily unavailable`) in the same period. Both tests of `superfield-platform::key_loss_recovery` failed because the `superfield-platform` program was replaced while they ran, so their git hook found no file.
+Alternatives: 0.5.1 (not taken: public items are removed). The fast gate alone, as for `melt/v0.5.0` (not taken: the code under the version had no green package job).
+
 ## 2026-12-24: the read-only board is in `melt-ui`, next to the read-only page
 
 Status: deduced from canon, not an owner decision. Built on the forge prototype branch, compile only, run on the development host's demo with no test. The requirement is owner decision 22 of `docs/prototypes/forge-prototype-plan.md` (23 December 2026): "include the ability for the agent to style the pages and extend components for the human to view and follow along."

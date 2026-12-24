@@ -86,14 +86,7 @@ fn layout_import_follows_the_digest_and_ignores_index_tags() {
             .collect::<Vec<_>>(),
         a.layers
     );
-    let env = resolved
-        .config
-        .config()
-        .as_ref()
-        .unwrap()
-        .env()
-        .clone()
-        .unwrap();
+    let env = resolved.config.config.unwrap().env.unwrap();
     assert!(env.contains(&"HELLO_VERSION=a".to_string()), "{env:?}");
     assert!(!store.has_blob(&b.digest), "B was never asked for");
 }

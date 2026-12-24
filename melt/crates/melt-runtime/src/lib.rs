@@ -14,7 +14,7 @@
 //! off by default. `docs/design/runtime.md` ("Provider contract") has the rest. `melt-runtime` keeps deploys, health checks, rollback, and
 //! service records.
 //!
-//! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
+//! `testpg` is a test helper that starts Postgres through this launcher, with a
 //! published loopback port and a named user. No Docker CLI is involved (`docs/decisions.md`, 2026-10-12).
 //! `testchild` runs one test again in a child process with its own environment, so no test changes its own.
 //! `testreap` ties the processes a test starts, which are not its children, to the test process's life.
@@ -69,7 +69,6 @@ pub mod scheduler_launcher;
 
 pub mod testchild;
 pub mod testimages;
-pub mod testmail;
 pub mod testpg;
 pub mod testreap;
 pub mod testregistry;

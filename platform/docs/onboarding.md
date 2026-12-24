@@ -40,7 +40,7 @@ The fingerprint is a high-entropy **pairing address**, not authorization after e
 
 **Release defaults.** These are the current defaults. The owner may revisit them.
 
-- A CLI release comes from a monorepo tag `platform/vX.Y.Z`, made by `forgectl release-tag platform X.Y.Z`. The release tool `superfield-platform release --version X.Y.Z --key <pem> --out <dir>` refuses unless HEAD is exactly at that tag and the working tree is clean.
+- A CLI release comes from a monorepo tag `platform/vX.Y.Z`, made by `git tag -a platform/vX.Y.Z <commit> -m "platform X.Y.Z"` and pushed by `git push origin platform/vX.Y.Z`. The release tool `superfield-platform release --version X.Y.Z --key <pem> --out <dir>` refuses unless HEAD is exactly at that tag and the working tree is clean.
 - The tool clones the tagged commit into a fresh directory. It builds `sf` there with `cargo build --release --locked`, for the host target only, into a fresh target directory. It names the artifact `sf-<target triple>`. An ignored file, a local Cargo config, or an old build in the operator's checkout never reaches the build.
 - The toolchain is the one `rustc` names inside the clone. A `rust-toolchain.toml` at the tag therefore decides it. The tool clears Cargo and `RUSTFLAGS` settings from its environment before it builds. The user's own Cargo config files still apply.
 - The tool refuses `--artifact`. A binary built elsewhere is never signed as a release. A signed manifest therefore proves its artifact was built from the tagged commit.

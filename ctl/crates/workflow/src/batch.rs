@@ -2,7 +2,8 @@
 //!
 //! `batch-compose` merges an ordered list of finished features onto trunk as
 //! one chain of `merge: <id>` commits and points `integration/<name>` at the
-//! tip. `batch-record` binds one hand-run `gate-packages` line to that tip.
+//! tip. `batch-record` binds one hand-run `gate-packages` or `gate-lane` line
+//! to that tip.
 //! `merge-feature --batch <name> --no-push` lands the whole batch: trunk moves
 //! once, by compare-and-swap, to the tested commit, and every member is marked
 //! merged in the same save. No member lands alone on the batch's evidence.
@@ -22,6 +23,8 @@ use forge_core::batches::{
 };
 use forge_core::lanes::{AdmissionRecord, TrunkRef};
 use forge_core::{Database, FeatureStatus};
+
+mod lane;
 
 /// The checkout git commands run in: the project root.
 pub fn repo_dir(db: &Database) -> Option<String> {
@@ -174,7 +177,7 @@ pub fn compose_batch(
     })
 }
 
-/// One `gate-packages` line: its verdict and keys.
+/// One `gate-packages` or `gate-lane` line: its verdict and keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateLine {
     pub verdict: String,
@@ -182,6 +185,8 @@ pub struct GateLine {
     pub tree: String,
     pub packages: Vec<String>,
     pub not_run: Vec<String>,
+    /// The lane of a `gate-lane` line.
+    pub lane: Option<String>,
 }
 
 fn list(value: &str) -> Vec<String> {
@@ -209,6 +214,7 @@ pub fn last_gate_line(text: &str) -> Option<GateLine> {
         tree: String::new(),
         packages: Vec::new(),
         not_run: Vec::new(),
+        lane: None,
     };
     for word in words {
         match word.split_once('=') {
@@ -293,7 +299,7 @@ fn check_packages(db: &Database, record: &BatchRecord, packages: &[String]) -> R
     forge_core::package_selection::verify_package_selection(&expected, &recorded)
 }
 
-/// Record the last `gate-packages` line of `text` for the tip of batch `name`.
+/// Record the last `gate-packages` or `gate-lane` line of `text` for the tip of batch `name`.
 pub fn record_batch_evidence(db: &mut Database, name: &str, text: &str, now: u64) -> RecordOutcome {
     let Some(record) = db.batch(name).cloned() else {
         return refuse(format!(
@@ -303,9 +309,13 @@ pub fn record_batch_evidence(db: &mut Database, name: &str, text: &str, now: u64
     if record.state == BatchState::Landed {
         return refuse(format!("{name}: already landed"));
     }
-    let Some(line) = last_gate_line(text) else {
+    let lane_line = match lane::last_lane_line(text) {
+        Ok(line) => line,
+        Err(why) => return refuse(format!("{name}: {why}")),
+    };
+    let Some(line) = lane_line.or_else(|| last_gate_line(text)) else {
         return refuse(format!(
-            "{name}: the evidence holds no `gate-packages` line"
+            "{name}: the evidence holds no `gate-packages` or `gate-lane` line"
         ));
     };
     if line.sha != record.tip_commit {
@@ -344,6 +354,7 @@ pub fn record_batch_evidence(db: &mut Database, name: &str, text: &str, now: u64
         source: "hand-run".to_string(),
         recorded_at: now,
         run_id: None,
+        lane: line.lane.clone(),
     };
     if line.verdict != "pass" {
         let why = match line.verdict.as_str() {
@@ -365,7 +376,11 @@ pub fn record_batch_evidence(db: &mut Database, name: &str, text: &str, now: u64
             result: Err(why),
         };
     }
-    if let Err(why) = check_packages(db, &record, &line.packages) {
+    if let Some(lane) = &line.lane {
+        if let Err(why) = lane::check_lane(db, &record, lane) {
+            return refuse(format!("{name}: {why}"));
+        }
+    } else if let Err(why) = check_packages(db, &record, &line.packages) {
         return refuse(format!("{name}: package selection mismatch: {why}"));
     }
     let mut stored = record;
@@ -600,6 +615,7 @@ pub(crate) fn store_run_verdict(
         source: FLOWD_SOURCE.to_string(),
         recorded_at: now,
         run_id,
+        lane: None,
     });
     db.put_batch(record);
 }

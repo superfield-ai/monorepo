@@ -1,0 +1,65 @@
+status 2
+stdout 0
+stderr 4647
+ccsd-ctl: argument 1 is not UTF-8 (not shown)
+usage:
+  ccsd-ctl policy check FILE
+  ccsd-ctl release-key create FILE
+  ccsd-ctl artifacts sbom --lock Cargo.lock [--packages LIST] [--name NAME --version VERSION] --out FILE
+  ccsd-ctl artifacts sign --dir DIR --key KEYFILE
+  ccsd-ctl verify-artifacts --dir DIR --public-key HEX64
+  ccsd-ctl install plan --core-user NAME --service-user NAME --store-dir DIR --socket PATH [--ccsd PATH]
+           [--ccsd-arg ARG ...] [--audit-shipper-bin PATH] [--ctl PATH] [--ctl-arg ARG ...]
+           [--seal-socket PATH] [--audit-sink-socket PATH [--audit-shipper-arg ARG ...]]
+           [--audit-verifier-socket PATH] [--checkpoint-socket PATH]
+  ccsd-ctl install check --service-uid UID --store-dir DIR --socket PATH [--audit-shipper-bin PATH]
+           [--pg-broker-bin PATH] [--proxy-bin PATH] [--monitor-bin PATH]
+  ccsd-ctl install check-program [--program PATH]
+  ccsd-ctl journal compact --store DIR
+      (offline: the store must be stopped; keeps the vault, roster and policy; keeps the old journal as journal.log.old)
+  ccsd-ctl --socket PATH policy apply FILE
+  ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+  ccsd-ctl --socket PATH session keep (the flags of session bind, and --run-as UID) -- BROKER_COMMAND [ARG ...]
+      (runs the broker on the session and renews it until stopped; --uid is this UID)
+  ccsd-ctl --socket PATH vault import --path VAULT_PATH --owner-uid UID --tier N --provider NAME [--replace]
+      (the value is read once from standard input or a terminal prompt, never an argument)
+  ccsd-ctl --socket PATH secret store --path SECRET_PATH --owner-uid UID
+  ccsd-ctl --socket PATH secret retire --path SECRET_PATH
+  ccsd-ctl secret sync --from-socket SRC --to-socket DST --prefix PREFIX --owner-uid UID
+           [--check] [--adopt] [--accept-source-incarnation N] [--revive PATH]...
+           [--request-out DIR | --bundle FILE]
+      (the value is read once, up to 65536 bytes: standard input to its end, or at a terminal everything
+       typed up to Ctrl-D, never an argument; a second store of the same path makes a new version and core
+       crypto-erases the old one)
+  ccsd-ctl --socket PATH signing-key create|import --name NAME --owner-uid UID [--tier 1]
+      (import reads one PKCS#8 DER P-256 private key from standard input, never an argument)
+  ccsd-ctl --socket PATH signing-key public --name NAME --out FILE
+  ccsd-ctl --socket PATH signing-key delete --name NAME
+  ccsd-ctl --socket PATH provider leases
+  ccsd-ctl --socket PATH provider revoke OPERATION_ID_HEX32
+  ccsd-ctl --socket PATH rotation start PATH [--lease HEX32] --deadline-secs N --overlap-secs N
+  ccsd-ctl --socket PATH rotation advance JOB_HEX32 stage|canary|activate|retire
+  ccsd-ctl --socket PATH rotation abort JOB_HEX32
+  ccsd-ctl --socket PATH rotation exhausted
+  ccsd-ctl --socket PATH rotation clear JOB_HEX32
+  ccsd-ctl --socket PATH rotation reconcile JOB_HEX32
+  ccsd-ctl --socket PATH rotation show [JOB_HEX32]
+  ccsd-ctl --socket PATH rotation schedules
+  ccsd-ctl --socket PATH incidents request --out-dir DIR [--validity-secs N]
+  ccsd-ctl --socket PATH incidents clear [--bundle FILE]
+  ccsd-ctl --socket PATH team request policy|roster FILE --out-dir DIR [--validity-secs N]
+  ccsd-ctl --socket PATH team pending --out-dir DIR
+  ccsd-ctl --socket PATH team execute BUNDLE_FILE
+  ccsd-ctl --socket PATH team roster [--out FILE]
+  ccsd-ctl --socket PATH fence status
+  ccsd-ctl --socket PATH fence item1|expiry-wait|activate
+  ccsd-ctl --socket PATH fence infrastructure|manual|unfenced EVIDENCE_FILE
+  ccsd-ctl --socket PATH audit rotate-key
+  ccsd-ctl --socket PATH reconcile confirm
+      (as a --responder UID, after a power loss or crash left the store ReconcileRequired)
+  ccsd-ctl --socket PATH seal migrate SEAL_SOCKET|rotate-kek|erase-retired [--bundle FILE]
+  ccsd-ctl seal-service SERVICE_SOCKET stage|status|promote|erase-retired [--service-uid UID] [--service-key HEX64] [--hardened]
+  ccsd-ctl --socket PATH seal request migrate SEAL_SOCKET|rotate-kek|erase-retired --out-dir DIR [--validity-secs N]
+  ccsd-ctl restore --backup FILE --store DIR --store-id HEX32 [--kek-dir DIR] [--checkpoint-socket SOCKET --checkpoint-key HEX64] [--checkpoint-publisher-seed-file FILE] [--checkpoint-hardened] [--development-reset] [--profile development|hardened] [--fencing-config FILE] [--seal-socket SOCKET] [--prior-seal-instance HEX32] [--development-unfenced]
+  ccsd-ctl receipt-key create FILE
+  ccsd-ctl verifier-key create FILE

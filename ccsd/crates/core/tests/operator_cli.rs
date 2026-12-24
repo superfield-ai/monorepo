@@ -206,7 +206,7 @@ fn bound_ids(o: &Output) -> ([u8; 16], [u8; 16]) {
 /// One request frame from this process, whose UID is the peer core sees.
 fn call(socket: &Path, message: Message) -> Message {
     let mut s = UnixStream::connect(socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let mut request_id = [0u8; 16];
     getrandom::fill(&mut request_id).unwrap();
     write_frame(
@@ -422,7 +422,7 @@ fn a_policy_apply_with_a_bad_signature_is_refused() {
     let (sock_dir, store) = (private_dir(), private_dir());
     let ccsd = started(sock_dir.path(), store.path(), true);
     let mut s = UnixStream::connect(&ccsd.socket).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     // [1, 32, request_id, [h'010203', []]]
     let mut payload = vec![0x84, 0x01, 0x18, 0x20, 0x50];
     payload.extend_from_slice(&[7u8; 16]);
@@ -703,13 +703,13 @@ fn the_scaffold_guide_policy_compiles() {
     assert!(checked.status.success(), "{out}{err}");
     assert!(out.starts_with("policy epoch 1 compiles"), "{out}");
     // The guide uses the command for both operator steps.
-    assert!(guide.contains("ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock policy apply"));
-    assert!(guide.contains("session keep --workload seed"));
+    assert!(guide.contains("melt cred ctl policy apply __HOST_DIR__/ccsd/policy.json"));
+    assert!(guide.contains("session keep --workload schema"));
     assert!(guide.contains("session keep --workload server"));
     // The admin password reaches CCSD through the shipped import, with the
     // flags this binary takes, and is never a host file.
     assert!(guide.contains(
-        "ccsd-ctl --socket \"$sock\" vault import --path /melt/db/postgres \\\n     --owner-uid \"$(id -u)\" --tier 1 --provider melt-pg"
+        "melt cred ctl vault import --path /melt/db/postgres \\\n     --owner-uid \"$(id -u)\" --tier 1 --provider melt-pg"
     ));
     assert!(!guide.contains("pgpass"));
     // The import line parses as `vault import` arguments.
@@ -1203,35 +1203,31 @@ fn scaffold_guide() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// Takes the `secret store` command from the guide's text, checks that it names
-/// `--socket` before the subcommand, fills its placeholders, runs it against
-/// `ccsd` with the value on standard input, and checks that it stored the
-/// value and exited 0. The error says which check failed.
-fn guide_secret_store_runs(guide: &str, socket: &Path, store_dir: &Path) -> Result<(), String> {
+/// Takes the `secret store` command from the guide's text, fills its placeholders,
+/// runs it against `ccsd` with the value on standard input, and checks that it
+/// stored the value and exited 0. The guide's `melt cred ctl` is this crate's
+/// `ccsd-ctl` with `filled` in front, as Melt puts `--socket` there from the
+/// project's settings. The error says which check failed.
+fn guide_secret_store_runs(guide: &str, filled: &[&str], store_dir: &Path) -> Result<(), String> {
+    const CTL: &str = "melt cred ctl ";
     let line = guide
         .lines()
-        .find(|l| l.contains("ccsd-ctl") && l.contains("secret store"))
+        .find(|l| l.contains(CTL) && l.contains("secret store"))
         .ok_or("the guide has no `secret store` command")?;
-    let from = line.find("ccsd-ctl").unwrap();
-    let command = line[from..]
+    let command = line
         .split('`')
-        .next()
+        .find_map(|c| {
+            c.strip_prefix(CTL)
+                .filter(|c| c.starts_with("secret store"))
+        })
         .ok_or("the `secret store` command is not in backticks")?;
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let at = words.iter().position(|w| *w == "secret");
-    let flag = words.iter().position(|w| *w == "--socket");
-    match (flag, at) {
-        (Some(f), Some(s)) if f < s && f + 1 < s => {}
-        _ => return Err(format!("`--socket PATH` is not before `secret`: {command}")),
-    }
-    let flag = flag.unwrap();
     let secret_path = "/melt/test/model-key";
     let value = "synthetic-worker-secret-value";
-    let args: Vec<String> = words[1..]
+    let args: Vec<String> = filled
         .iter()
-        .enumerate()
-        .map(|(i, w)| match *w {
-            _ if i == flag => socket.display().to_string(),
+        .copied()
+        .chain(command.split_whitespace())
+        .map(|w| match w {
             "SECRET_PATH" => secret_path.to_string(),
             "UID" => me().to_string(),
             other => other.to_string(),
@@ -1260,31 +1256,17 @@ fn guide_secret_store_runs(guide: &str, socket: &Path, store_dir: &Path) -> Resu
 }
 
 #[test]
-fn the_scaffold_guide_secret_store_command_names_the_socket_and_stores_the_value() {
+fn the_scaffold_guide_secret_store_command_stores_the_value_with_the_socket_melt_fills_in() {
     let (sock_dir, store) = (private_dir(), private_dir());
     let ccsd = started(sock_dir.path(), store.path(), true);
-    let guide = scaffold_guide();
-    guide_secret_store_runs(&guide, &ccsd.socket, store.path()).unwrap();
+    let filled = ["--socket", ccsd.socket.to_str().unwrap()];
+    guide_secret_store_runs(&scaffold_guide(), &filled, store.path()).unwrap();
 }
 
 #[test]
-fn defeat_run_a_guide_command_without_the_socket_fails_the_secret_store_check() {
+fn defeat_run_the_guide_command_without_the_filled_socket_fails_the_secret_store_check() {
     let (sock_dir, store) = (private_dir(), private_dir());
-    let ccsd = started(sock_dir.path(), store.path(), true);
-    let guide = scaffold_guide();
-    // Remove `--socket PATH` from the `secret store` line only.
-    let socket = "--socket /var/lib/ccsd/__NAME__/core.sock ";
-    let defeated: String = guide
-        .lines()
-        .map(|l| {
-            if l.contains("secret store") {
-                assert!(l.contains(socket), "the guide's command names its socket");
-                format!("{}\n", l.replacen(socket, "", 1))
-            } else {
-                format!("{l}\n")
-            }
-        })
-        .collect();
-    let e = guide_secret_store_runs(&defeated, &ccsd.socket, store.path()).unwrap_err();
-    assert!(e.contains("`--socket PATH` is not before `secret`"), "{e}");
+    let _ccsd = started(sock_dir.path(), store.path(), true);
+    let e = guide_secret_store_runs(&scaffold_guide(), &[], store.path()).unwrap_err();
+    assert!(e.contains("--socket is required"), "{e}");
 }

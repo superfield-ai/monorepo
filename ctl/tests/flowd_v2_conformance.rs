@@ -128,6 +128,7 @@ fn test_absence_of_superseded_security_and_operational_assumptions() {
     .is_err());
 
     let cfg = FlowdConfig {
+        step_runtime: Default::default(),
         docker_api: Default::default(),
         oci_registry: None,
         build_contexts: Default::default(),

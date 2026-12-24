@@ -228,6 +228,16 @@ const PROJECTS_DDL: &[&str] = &[
     "alter table repos add column if not exists project_id uuid references projects (project_id)",
 ];
 
+/// melt-queue states the wanted `task_queue` (`melt_data::converge` compares it with the live table). This compiled
+/// program does not compare, so it carries what a database seeded by an earlier release still needs.
+const QUEUE_CATCH_UP_DDL: &[&str] = &[
+    "ALTER TABLE task_queue DROP CONSTRAINT IF EXISTS task_queue_idempotency_key_key",
+    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS created_by TEXT",
+    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS traceparent TEXT",
+    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS parks INTEGER NOT NULL DEFAULT 0 CHECK (parks >= 0)",
+    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0)",
+];
+
 /// The two roles that split the audit log's authority (docs/architecture.md, "Git audit records"). Neither can log
 /// in. `platform_audit_owner` owns `audit_log`. `platform_app` is the role the application's login is a member of,
 /// and it holds INSERT and SELECT on the log only. The seed's runner is the admin, never the application. It is made
@@ -353,6 +363,7 @@ pub fn seed() -> &'static Seed {
             .chain(crate::telemetry::DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
+            .chain(QUEUE_CATCH_UP_DDL)
             // melt-data's audit log, which melt-queue's sweep writes before it resets a claim, and which
             // records every Git push and fetch (`git_audit`). It lives in the app database for now. Its owner is
             // a role the application cannot assume, and the application holds INSERT and SELECT only.

@@ -1,8 +1,10 @@
 //! `melt` command line. Today: `melt --version`, `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check|record`, `melt web-bundle sign|verify`, and `melt telemetry top|findings|search|trace|explain|changes|metrics` (the agent reading surface), `melt deploy` (a release as OCI images on `melt-runtime`), `melt registry serve` (the node registry on loopback), and `melt dev run|hold|up|stop` (a whole native deployment on a private fastenv server, removed afterwards).
+//! `melt cred ROLE` is CCSD's program of that role, run in this process with the project's settings filled in (`cred`).
 //! `melt dev scan|private-keys|check-clean` check what a dev run left (the library: `dev_leak`, `dev_clean`).
 
 mod arch;
 mod compose;
+mod cred;
 mod deploy;
 mod dev_ccsd;
 mod dev_plan;
@@ -70,6 +72,12 @@ fn version_line() -> String {
 }
 
 fn main() -> ExitCode {
+    // First, and on the raw arguments: a CCSD program owns the whole process, standard input included, and gives its
+    // own answer to an argument that is not UTF-8.
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|word| word == "cred") {
+        return cred::run(raw);
+    }
     if let Some(code) = dev_run::line_client() {
         return code;
     }
@@ -167,13 +175,11 @@ fn main() -> ExitCode {
             }
         },
         Some("init-host") => {
-            use std::io::Read;
-            let mut input = String::new();
-            if std::io::stdin().read_to_string(&mut input).is_err() {
-                eprintln!("error: could not read standard input");
-                return ExitCode::from(2);
+            // The words of the CCSD roles read nothing from standard input.
+            if let Some(code) = init_host::cred_stage::cli(&args[1..]) {
+                return code;
             }
-            match init_host::cli(&args[1..], &input) {
+            match init_host::cli(&args[1..], || std::io::read_to_string(std::io::stdin())) {
                 Ok(text) => {
                     print!("{text}");
                     ExitCode::SUCCESS
@@ -224,7 +230,8 @@ fn main() -> ExitCode {
             let env = |k: &str| std::env::var(k).ok();
             let read =
                 |p: &str| std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"));
-            match migrate_cmd::cli(&args[1..], &env, &read) {
+            let warn = |w: &str| eprintln!("{w}");
+            match migrate_cmd::cli(&args[1..], &env, &read, &warn) {
                 Ok(text) => {
                     print!("{text}");
                     ExitCode::SUCCESS
@@ -345,7 +352,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host (--out DIR | --kms-ccsd-path PATH) --ccsd-socket PATH --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|resume|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt dev scan --root <dir> --secrets <dir> [--keep <path>]... | melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]... | melt dev check-clean --base <dir> | melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev status <root> | melt image build [flags] | melt image extend [flags] | melt image verify <layout-dir> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|proof|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
+        "usage: melt new <name> [--backend-only] [--ci github|forgectl] [--host-dir <dir>] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] [--host-dir <dir>] | melt check [--strict] | melt cred [--settings FILE | --no-settings] [--show] ROLE [ARGS...] | melt init-host --cred-only|--cred-status|--cred-stop [--settings FILE] | melt init-host [--settings FILE] (--out DIR | --kms-ccsd-path PATH) [--ccsd-socket PATH] --owner-uid UID --admin-broker DB=ENDPOINT:SOCKET... [flags] | melt deploy [plan|status|stop|resume|backup|backup-worker|scheduler] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt registry serve --listen ADDR --store DIR [--max-bytes N] | melt dev scan --root <dir> --secrets <dir> [--keep <path>]... | melt dev private-keys --root <dir> [--allow <file>] [--keep <path>]... | melt dev check-clean --base <dir> | melt dev run <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] -- CHECK... | melt dev hold <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev up <spec.yaml> --root <dir> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev stop <root> | melt dev check <spec.yaml> --relay <file> [--ccsd-policy <file>] [--init-host <dir>] [--first-admin <ccsd-path>=<file>] | melt dev status <root> | melt image build [flags] | melt image extend [flags] | melt image verify <layout-dir> | melt native-default-gate [--base SHA] | melt migrate schema|check|status [--file db/schema.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt fixtures record <name> --url URL --credential-file PATH [flags] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|proof|status | melt web-bundle verify --bundle <dir> --trusted-key <file>... --env <name> --name <name> [--served-version <n>] | melt web-bundle sign --dist <dir> --out <dir> --env <name> --name <name> --version <n> --build-id <id> --git-sha <sha> --ccsd-socket <path> --key <signing key name> | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }
@@ -428,10 +435,11 @@ struct NewArgs {
     adopt: Option<String>,
     app_name: Option<String>,
     backend_only: bool,
+    host_dir: Option<String>,
     source: Vec<String>,
 }
 
-/// Reads `[<name>] [--adopt <dir>] [--name <name>] [--backend-only]` and keeps the rest for `new_source`. A
+/// Reads `[<name>] [--adopt <dir>] [--name <name>] [--backend-only] [--host-dir <dir>]` and keeps the rest for `new_source`. A
 /// positional name with `--adopt`, `--name` without `--adopt`, and neither a name nor `--adopt` are usage errors.
 fn new_args(rest: &[String]) -> Result<NewArgs, String> {
     let mut out = NewArgs::default();
@@ -444,12 +452,12 @@ fn new_args(rest: &[String]) -> Result<NewArgs, String> {
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--backend-only" => out.backend_only = true,
-            "--adopt" | "--name" => {
+            "--adopt" | "--name" | "--host-dir" => {
                 let value = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
-                if flag == "--adopt" {
-                    out.adopt = Some(value);
-                } else {
-                    out.app_name = Some(value);
+                match flag.as_str() {
+                    "--adopt" => out.adopt = Some(value),
+                    "--name" => out.app_name = Some(value),
+                    _ => out.host_dir = Some(value),
                 }
             }
             _ => {
@@ -501,7 +509,18 @@ fn run_new(rest: &[String]) -> ExitCode {
                 eprintln!("error: {NAME_RULE}");
                 return ExitCode::from(2);
             }
-            match new::generate_with(Path::new(name), name, &melt, parsed.backend_only, ci) {
+            let host_dir = match new_host_dir(parsed.host_dir.as_deref(), name) {
+                Ok(d) => d,
+                Err(code) => return code,
+            };
+            match new::generate_with(
+                Path::new(name),
+                name,
+                &melt,
+                parsed.backend_only,
+                ci,
+                &host_dir,
+            ) {
                 Ok(()) => {
                     println!("created {name}");
                     lock_new_app(Path::new(name));
@@ -519,9 +538,19 @@ fn run_new(rest: &[String]) -> ExitCode {
             &melt,
             parsed.backend_only,
             ci,
+            parsed.host_dir.as_deref(),
         ),
         (None, None) => usage(),
     }
+}
+
+/// The host dir of the app `name` (`new::host_dir`), with `HOME` from the environment. A refusal is printed and
+/// ends `melt new` with exit 2 before it writes any file.
+fn new_host_dir(flag: Option<&str>, name: &str) -> Result<String, ExitCode> {
+    new::host_dir(flag, std::env::var("HOME").ok().as_deref(), name).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(2)
+    })
 }
 
 /// `melt new --adopt <dir>`: the name is `--name` or the directory's own name (`.` and a trailing slash resolve).
@@ -532,6 +561,7 @@ fn adopt(
     melt: &new::MeltSource,
     backend_only: bool,
     ci: new::CiMode,
+    host_dir: Option<&str>,
 ) -> ExitCode {
     let root = Path::new(dir);
     if !root.is_dir() {
@@ -555,7 +585,11 @@ fn adopt(
         eprintln!("error: app name `{name}` is invalid: {NAME_RULE}; pass --name <name>");
         return ExitCode::from(2);
     }
-    match new::adopt(root, &name, melt, backend_only, ci) {
+    let host_dir = match new_host_dir(host_dir, &name) {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    match new::adopt(root, &name, melt, backend_only, ci, &host_dir) {
         Ok(skipped) => {
             println!("adopted {dir} as {name}");
             if !skipped.is_empty() {
@@ -609,7 +643,15 @@ mod tests {
                 std::env::temp_dir().join(format!("melt-new-flags-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let (melt, ci) = new_source(&args(flags)).unwrap();
-            new::generate_with(&dir.join("demo"), "demo", &melt, false, ci).unwrap();
+            new::generate_with(
+                &dir.join("demo"),
+                "demo",
+                &melt,
+                false,
+                ci,
+                new::TEST_HOST_DIR,
+            )
+            .unwrap();
             dir
         }
 

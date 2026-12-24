@@ -50,6 +50,7 @@ at the repository root.
   `scripts/ci-gates.sh`.
 - A diff under `blueprint/` only runs the `blueprint` CI profile ("The
   Blueprint lane" in section 4 of the root's `docs/engineering-strategy.md`).
+- For a docs-only change, follow the root [AGENTS.md](../AGENTS.md).
 
 ## Licensing
 

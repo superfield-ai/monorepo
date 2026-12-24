@@ -1802,8 +1802,20 @@ fn copy_into(from: Option<impl Read + Send + 'static>, log: &fs::File) {
     }
 }
 
-fn own_binary() -> Result<PathBuf, String> {
-    std::env::current_exe().map_err(|e| format!("cannot name this executable: {e}"))
+/// The running `melt` program, which starts itself again for its other roles.
+pub fn own_binary() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map(installed)
+        .map_err(|e| format!("cannot name this executable: {e}"))
+}
+
+/// The path to start `exe` from. The kernel ends the name of a program whose file was replaced since it started with
+/// ` (deleted)`. The new `melt` is at the name without it, and a process that outlives an upgrade starts that one.
+fn installed(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|e| e.strip_suffix(" (deleted)")) {
+        Some(name) if !exe.exists() => name.into(),
+        _ => exe,
+    }
 }
 
 /// Enroll this process as the deploy principal and write its token.
@@ -1969,6 +1981,15 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    /// A process that outlives an upgrade starts the `melt` that took its file's place.
+    #[test]
+    fn a_replaced_program_is_started_from_its_own_path() {
+        let gone = PathBuf::from("/srv/no-such-dir/melt");
+        let marked = PathBuf::from("/srv/no-such-dir/melt (deleted)");
+        assert_eq!(super::installed(marked), gone);
+        assert_eq!(super::installed(gone.clone()), gone);
+    }
 
     /// Feature `fastenv-deploy-token-from-ccsd`: a dev run keeps its own token file.
     #[test]

@@ -46,12 +46,11 @@ fn err(o: &Output) -> String {
 }
 
 const V1: &str = r#"{"version": 1, "statements": [
-  "CREATE TABLE IF NOT EXISTS ledger (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL)"
+  "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL)"
 ]}"#;
 
 const V2: &str = r#"{"version": 2, "statements": [
-  "CREATE TABLE IF NOT EXISTS ledger (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL)",
-  "ALTER TABLE ledger ADD COLUMN IF NOT EXISTS note TEXT"
+  "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL, note TEXT)"
 ]}"#;
 
 #[test]
@@ -60,20 +59,20 @@ fn migrate_seeds_checks_reports_and_refuses_a_version_mismatch() {
     pg.psql("create database appdb").unwrap();
     let cwd = dir();
     std::fs::create_dir_all(cwd.join("db")).unwrap();
-    std::fs::write(cwd.join("db/seed.json"), V1).unwrap();
+    std::fs::write(cwd.join("db/schema.json"), V1).unwrap();
 
     // Not seeded yet: check fails, status says so.
     let o = melt(&pg, "appdb", &["migrate", "check"], &cwd);
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(err(&o).contains("does not match"), "{}", err(&o));
     let o = melt(&pg, "appdb", &["migrate", "status"], &cwd);
-    assert!(out(&o).contains("not seeded"), "{}", out(&o));
+    assert!(out(&o).contains("not migrated"), "{}", out(&o));
 
     // Seed, and again: the second run has nothing to do.
-    let o = melt(&pg, "appdb", &["migrate", "seed"], &cwd);
+    let o = melt(&pg, "appdb", &["migrate", "schema"], &cwd);
     assert!(o.status.success(), "{}", err(&o));
-    assert_eq!(out(&o), "schema: seeded to version 1\n");
-    let o = melt(&pg, "appdb", &["migrate", "seed"], &cwd);
+    assert_eq!(out(&o), "schema: migrated to version 1\n");
+    let o = melt(&pg, "appdb", &["migrate", "schema"], &cwd);
     assert_eq!(out(&o), "schema: up to date at version 1\n");
     let o = melt(&pg, "appdb", &["migrate", "check"], &cwd);
     assert!(o.status.success(), "{}", err(&o));
@@ -111,15 +110,15 @@ fn migrate_seeds_checks_reports_and_refuses_a_version_mismatch() {
     );
 
     // A newer seed file moves the database forward, and the older file is then refused.
-    std::fs::write(cwd.join("db/seed2.json"), V2).unwrap();
+    std::fs::write(cwd.join("db/schema2.json"), V2).unwrap();
     let o = melt(
         &pg,
         "appdb",
-        &["migrate", "seed", "--file", "db/seed2.json"],
+        &["migrate", "schema", "--file", "db/schema2.json"],
         &cwd,
     );
-    assert_eq!(out(&o), "schema: seeded to version 2\n", "{}", err(&o));
-    let o = melt(&pg, "appdb", &["migrate", "seed"], &cwd);
+    assert_eq!(out(&o), "schema: migrated to version 2\n", "{}", err(&o));
+    let o = melt(&pg, "appdb", &["migrate", "schema"], &cwd);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("newer"), "{}", err(&o));
     let o = melt(&pg, "appdb", &["migrate", "check"], &cwd);
@@ -136,13 +135,13 @@ fn migrate_refuses_a_bad_seed_file_and_missing_settings_without_touching_the_dat
     let cwd = dir();
     std::fs::create_dir_all(cwd.join("db")).unwrap();
     std::fs::write(
-        cwd.join("db/seed.json"),
+        cwd.join("db/schema.json"),
         r#"{"version": 1, "statements": ["DROP TABLE users"]}"#,
     )
     .unwrap();
-    let o = melt(&pg, "appdb2", &["migrate", "seed"], &cwd);
+    let o = melt(&pg, "appdb2", &["migrate", "schema"], &cwd);
     assert_eq!(o.status.code(), Some(2));
-    assert!(err(&o).contains("DropTableIfEmpty"), "{}", err(&o));
+    assert!(err(&o).contains("DROP is refused"), "{}", err(&o));
     // Nothing was created.
     let created = pg
         .psql("select count(*) from pg_database where datname = 'appdb2'")
@@ -151,14 +150,14 @@ fn migrate_refuses_a_bad_seed_file_and_missing_settings_without_touching_the_dat
 
     // No file.
     let empty = dir();
-    let o = melt(&pg, "appdb2", &["migrate", "seed"], &empty);
+    let o = melt(&pg, "appdb2", &["migrate", "schema"], &empty);
     assert_eq!(o.status.code(), Some(2));
     assert!(err(&o).contains("cannot read"), "{}", err(&o));
 
     // No connection settings.
-    std::fs::write(cwd.join("db/seed.json"), V1).unwrap();
+    std::fs::write(cwd.join("db/schema.json"), V1).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_melt"))
-        .args(["migrate", "seed"])
+        .args(["migrate", "schema"])
         .current_dir(&cwd)
         .env_remove("MELT_DB_HOST")
         .output()
@@ -178,16 +177,16 @@ fn migrate_applies_the_layer_two_ddl_a_seed_includes() {
     let cwd = dir();
     std::fs::create_dir_all(cwd.join("db")).unwrap();
     std::fs::write(
-        cwd.join("db/seed.json"),
+        cwd.join("db/schema.json"),
         r#"{"version": 1,
             "include": ["melt-auth/authenticator", "melt-auth/password", "melt-auth/passkey", "melt-queue"],
-            "statements": ["CREATE TABLE IF NOT EXISTS ledger (id BIGINT PRIMARY KEY)"]}"#,
+            "statements": ["CREATE TABLE ledger (id BIGINT PRIMARY KEY)"]}"#,
     )
     .unwrap();
-    let o = melt(&pg, "appdb3", &["migrate", "seed"], &cwd);
+    let o = melt(&pg, "appdb3", &["migrate", "schema"], &cwd);
     assert!(o.status.success(), "{}", err(&o));
-    assert_eq!(out(&o), "schema: seeded to version 1\n");
-    let o = melt(&pg, "appdb3", &["migrate", "seed"], &cwd);
+    assert_eq!(out(&o), "schema: migrated to version 1\n");
+    let o = melt(&pg, "appdb3", &["migrate", "schema"], &cwd);
     assert_eq!(out(&o), "schema: up to date at version 1\n", "{}", err(&o));
 
     let mut admin = melt_pg::Connection::connect(&melt_pg::ConnectOptions {
@@ -223,10 +222,69 @@ fn migrate_applies_the_layer_two_ddl_a_seed_includes() {
     let o = melt(
         &pg,
         "appdb3",
-        &["migrate", "seed", "--file", "db/unknown.json"],
+        &["migrate", "schema", "--file", "db/unknown.json"],
         &cwd,
     );
     assert_eq!(o.status.code(), Some(2));
     assert!(err(&o).contains("unknown include"), "{}", err(&o));
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// The old command and file name still work for one release and say they are renamed. `status` prints what a run
+/// left, and changes nothing.
+#[test]
+fn migrate_accepts_the_old_names_with_a_warning_and_status_reports_what_was_left() {
+    let pg = start();
+    pg.psql("create database appdb4").unwrap();
+    let cwd = dir();
+    std::fs::create_dir_all(cwd.join("db")).unwrap();
+    std::fs::write(cwd.join("db/seed.json"), V2).unwrap();
+
+    let o = melt(&pg, "appdb4", &["migrate", "seed"], &cwd);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o), "schema: migrated to version 2\n");
+    assert!(
+        err(&o).contains("`melt migrate seed` is renamed `melt migrate schema`"),
+        "{}",
+        err(&o)
+    );
+    assert!(
+        err(&o).contains("db/seed.json is renamed db/schema.json"),
+        "{}",
+        err(&o)
+    );
+    melt_pg::Connection::connect(&melt_pg::ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: melt_core::Redacted::new(pg.password.clone()),
+        database: "appdb4".into(),
+        timeout: Some(std::time::Duration::from_secs(30)),
+        statement_timeout: None,
+    })
+    .unwrap()
+    .batch_execute("insert into ledger values (1, 5, 'kept')")
+    .unwrap();
+
+    // The new names, with a schema that no longer holds the column: it is left, and both commands say so.
+    std::fs::write(
+        cwd.join("db/schema.json"),
+        r#"{"version": 3, "statements": ["CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL)"]}"#,
+    )
+    .unwrap();
+    let left = "left: column ledger.note: not in the file and holds data: left in place\n";
+    let o = melt(&pg, "appdb4", &["migrate", "status"], &cwd);
+    assert!(
+        out(&o).contains("schema version: 2 (file: 3)"),
+        "{}",
+        out(&o)
+    );
+    assert!(out(&o).contains(left), "{}", out(&o));
+    let o = melt(&pg, "appdb4", &["migrate", "schema"], &cwd);
+    assert_eq!(out(&o), format!("{left}schema: migrated to version 3\n"));
+    assert_eq!(err(&o), "");
+    let o = melt(&pg, "appdb4", &["migrate", "status"], &cwd);
+    assert!(out(&o).contains(left), "{}", out(&o));
+    assert!(!out(&o).contains("pending:"), "{}", out(&o));
     let _ = std::fs::remove_dir_all(&cwd);
 }

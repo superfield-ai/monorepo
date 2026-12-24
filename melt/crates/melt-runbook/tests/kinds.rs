@@ -164,7 +164,7 @@ steps:
     run: [\"melt runbook step dev:seed-demo-data\"]
     needs: [dev:verify-postflight]
     runs-on: [env:dev]
-    env: {MELT_STEP_KIND: run, MELT_CMD: \"melt migrate seed --file db/demo.json\"}
+    env: {MELT_STEP_KIND: run, MELT_CMD: \"melt migrate schema --file db/demo.json\"}
 ";
     let flow = check(yaml).unwrap_or_else(|v| panic!("{v:?}"));
     assert_eq!(RunbookKind::of_runbook(&flow.name), RunbookKind::Deployment);
