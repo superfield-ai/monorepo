@@ -269,7 +269,7 @@ impl Drop for Serve {
 
 /// The shipped `fastenv` binary, built into this test's own target directory.
 fn fastenv_binary() -> PathBuf {
-    let melt = Path::new(env!("CARGO_BIN_EXE_melt"));
+    let melt = Path::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     let target = melt.ancestors().nth(2).unwrap();
     let built = Command::new(env!("CARGO"))
         .args([
@@ -281,7 +281,7 @@ fn fastenv_binary() -> PathBuf {
             "--target-dir",
         ])
         .arg(target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .status()
         .unwrap();
     assert!(built.success(), "building fastenv failed");
@@ -357,7 +357,7 @@ impl Host {
     /// paths name a directory that does not exist. Returns the layout and its digest.
     fn image(&self, name: &str, points: bool, extra: &[&str]) -> (PathBuf, String) {
         let layout = self.build.0.join(name);
-        let mut c = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         c.args(["image", "build", "--binary"])
             .arg(&self.probe)
             .arg("--out")
@@ -497,7 +497,7 @@ impl Host {
             .args(["--principal", PRINCIPAL, "--out"])
             .arg(r.join("token"))
             .arg("--")
-            .arg(env!("CARGO_BIN_EXE_melt"))
+            .arg(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("deploy")
             .arg(&spec)
             .envs(env.iter().copied())

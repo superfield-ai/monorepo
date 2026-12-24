@@ -32,7 +32,7 @@ fn me() -> u32 {
 }
 
 fn fixture(name: &str) -> Fixture {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let base = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("binds-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);

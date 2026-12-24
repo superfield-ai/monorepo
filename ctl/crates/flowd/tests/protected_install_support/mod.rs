@@ -36,7 +36,7 @@ pub fn repo_root() -> PathBuf {
     // ctl's own root. A crate under ctl/crates reaches it with `../..`. A test of the shared
     // `crates/contextctl` includes this file too (`contextctl-library-for-products`), and there
     // `../..` is the monorepo root, so ctl's root is `../../ctl`.
-    let up = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let up = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../..");
     let ctl = up.join("ctl");
     let root = if ctl.join("scripts/install-flowd.sh").exists() {
         ctl
@@ -52,7 +52,7 @@ pub fn repo_root() -> PathBuf {
 /// the directory its own executable sits beside — every workspace binary of
 /// one `cargo test` lands in the same `target/<profile>` directory.
 pub fn flowd_bin() -> PathBuf {
-    match option_env!("CARGO_BIN_EXE_flowd") {
+    match std::env::var("CARGO_BIN_EXE_flowd").ok() {
         Some(path) => PathBuf::from(path),
         None => target_bin_dir().join("flowd"),
     }

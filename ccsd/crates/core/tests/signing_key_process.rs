@@ -103,7 +103,7 @@ impl Site {
 
     /// The `ccsd` command: a new store the first time, then the same store.
     fn command(&self, socket: &Path) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         if self.unopenable.get() {
             c.env("CCSD_TEST_UNOPENABLE_SIGNING_KEY", "1");
         }
@@ -173,7 +173,7 @@ impl Daemon {
     }
 
     fn ctl_command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak());
         c.arg("--socket")
             .arg(&self.socket)
             .arg("signing-key")

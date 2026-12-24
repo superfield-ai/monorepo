@@ -25,7 +25,7 @@ const CLASSES: [&str; 4] = [
 ];
 
 fn root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
 }
 
 /// Whether `rel` is one of the dated records the gate does not read.

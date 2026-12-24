@@ -252,7 +252,7 @@ fn it_is_ungated_and_runs_for_any_caller() {
 #[test]
 fn a_real_github_workflow_and_the_repositorys_flows_convert_through_the_binary() {
     let root = scratch("repo");
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let before = snapshot(&root);
     // The workflow is a fixture, not a live workflow: the repository's former
     // .github/workflows/ci.yml, kept unchanged after `ctl-remove-gh-actions`.

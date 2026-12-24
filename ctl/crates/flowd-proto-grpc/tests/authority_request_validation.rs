@@ -326,7 +326,8 @@ async fn clean_request_still_admits() {
 #[test]
 fn grpc_adapter_owns_no_authorization_rule() {
     let lib = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+        std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("src/lib.rs"),
     )
     .unwrap();
     let forbidden = [

@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     fn chord_json(name: &str) -> Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .parent()
             .expect("under studio/")
             .join("chord")

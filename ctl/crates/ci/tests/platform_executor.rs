@@ -30,7 +30,7 @@ const PROJECT: &str = "platform-proj";
 const POLICY: &str = "ci-policy/1";
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../flowd-client/tests/fixtures")
         .join(name)
 }

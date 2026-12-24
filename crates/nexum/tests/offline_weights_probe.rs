@@ -37,10 +37,14 @@ fn governed_weights_are_pinned() {
 /// and the CI action check.
 #[test]
 fn compiled_manifest_matches_repo_file() {
-    let on_disk = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../models/embedding.sha256"
-    ))
+    let on_disk = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/../../models/embedding.sha256"
+        )
+        .leak(),
+    )
     .expect("read models/embedding.sha256");
     assert_eq!(on_disk, WEIGHTS_MANIFEST);
 }

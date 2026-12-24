@@ -25,7 +25,7 @@ impl Daemon {
     fn start(allowed_uids: &[u32], extra_args: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("ccsd.sock");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket").arg(&socket);
         for uid in allowed_uids {
             cmd.arg("--allow-uid").arg(uid.to_string());
@@ -298,7 +298,7 @@ fn incomplete_frame_hits_the_assembly_deadline() {
 fn daemon_refuses_to_start_without_an_allowed_uid() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ccsd.sock");
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(&socket)
         .output()
@@ -311,7 +311,7 @@ fn daemon_refuses_to_start_without_an_allowed_uid() {
 #[test]
 fn daemon_refuses_to_replace_an_existing_socket_path() {
     let first = Daemon::start(&[own_uid()], &[]);
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(&first.socket)
         .args(["--allow-uid", &own_uid().to_string()])

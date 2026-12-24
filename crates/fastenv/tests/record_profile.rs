@@ -111,7 +111,7 @@ fn grant_host_record_profile_from_a_copy_outside_the_checkout_records_a_run_serv
         panic!("{name}: missing grant-host prerequisite: {reason}");
     }
     let dir = home_dir("copy");
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let checkout = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .ancestors()
         .nth(2)
         .unwrap();
@@ -165,7 +165,8 @@ struct Load(Child);
 
 impl Load {
     fn start(dir: &Path) -> Load {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/io-pressure-load.sh");
+        let script = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("scripts/io-pressure-load.sh");
         Load(
             Command::new("bash")
                 .arg(script)

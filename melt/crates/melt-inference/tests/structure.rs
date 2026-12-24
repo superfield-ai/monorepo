@@ -31,7 +31,7 @@ fn names(text: &str, ident: &str) -> bool {
 
 #[test]
 fn only_the_adapter_module_names_the_bought_crate() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
     rust_files(&root.join("tests"), &mut files);
@@ -47,7 +47,7 @@ fn only_the_adapter_module_names_the_bought_crate() {
 
 #[test]
 fn the_adapter_module_is_gated_on_the_feature() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let lib = fs::read_to_string(root.join("src/lib.rs")).unwrap();
     let lines: Vec<&str> = lib.lines().map(str::trim).collect();
     let at = lines
@@ -59,7 +59,7 @@ fn the_adapter_module_is_gated_on_the_feature() {
 
 #[test]
 fn the_feature_is_off_by_default_and_rig_core_is_optional_without_defaults() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let dep = manifest
         .lines()

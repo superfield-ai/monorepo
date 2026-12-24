@@ -889,7 +889,8 @@ impl Drop for Engine {
 
 fn start_engine(fake: &FakeProvider, key_file: &Path, port: u16) -> Engine {
     use std::io::BufRead as _;
-    let blueprint = Path::new(env!("CARGO_MANIFEST_DIR")).join("../blueprint");
+    let blueprint =
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../blueprint");
     // The engine refuses to start without the pin, so pin the release index it will build.
     let pin = Command::new("bun")
         .arg("--no-install")
@@ -1067,7 +1068,7 @@ fn dave_keeps_its_api_billing_and_grants_with_the_blueprint_engine_as_provider()
 const PROMOTED_PROVIDER: &str = "blueprint";
 
 fn blueprint_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../blueprint")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../blueprint")
 }
 
 /// The revision the harness records for the engine on `index` (`blueprint/engine/decide.ts`).

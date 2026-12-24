@@ -136,7 +136,19 @@ fn fixture(dir: &Path, integration: bool) {
 }
 
 fn target_dir() -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("scaffold-tests-run-once-target")
+    Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("scaffold-tests-run-once-target")
 }
 
 fn cargo(dir: &Path) -> Command {
@@ -199,7 +211,19 @@ fn twice(seen: &BTreeMap<String, Vec<&'static str>>) -> Vec<String> {
 
 #[test]
 fn each_scaffold_test_runs_exactly_once_and_in_its_own_step() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scaffold-tests-run-once");
+    let dir = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("scaffold-tests-run-once");
     fixture(&dir, true);
     for steps in [gate_steps(), workflow_steps()] {
         let unit = run_step(&dir, &steps.unit);
@@ -236,7 +260,19 @@ fn each_scaffold_test_runs_exactly_once_and_in_its_own_step() {
 /// integration step must pass with nothing run. Defeat run: the bare command fails on the same fixture.
 #[test]
 fn an_app_with_no_integration_target_passes_the_integration_step() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scaffold-tests-run-once-none");
+    let dir = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("scaffold-tests-run-once-none");
     fixture(&dir, false);
     for steps in [gate_steps(), workflow_steps()] {
         let ran = run_step(&dir, &steps.integration);

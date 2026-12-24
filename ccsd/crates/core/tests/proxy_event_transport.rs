@@ -278,7 +278,7 @@ impl Monitor {
                 .unwrap();
             std::io::Write::write_all(&mut f, "ab".repeat(32).as_bytes()).unwrap();
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-monitor"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-monitor").unwrap().leak())
             .arg("--core-socket")
             .arg(&core.socket)
             .args(["--monitor-uid", &me().to_string()])
@@ -370,7 +370,7 @@ fn start_proxy(core: &Core, up: &Upstream, up_ca: &PerRunCa, sock: &Path, extra:
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("upstream-ca.pem"), up_ca.cert_pem()).unwrap();
     let ca_out = dir.path().join("child-ca.pem");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-proxy"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-proxy").unwrap().leak())
         .arg("--core-socket")
         .arg(&core.socket)
         .args(["--broker-uid", &me().to_string()])

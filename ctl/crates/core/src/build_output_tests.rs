@@ -3,7 +3,7 @@ use super::*;
 /// A fresh, canonical scratch dir. The tests use it as the build root they
 /// pass to register and release.
 fn scratch(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let d = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("build-output-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

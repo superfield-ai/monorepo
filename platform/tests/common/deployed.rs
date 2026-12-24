@@ -101,12 +101,16 @@ pub fn melt_binary() -> PathBuf {
     if let Some(p) = std::env::var_os("MELT_BIN") {
         return PathBuf::from(p);
     }
-    let platform = PathBuf::from(env!("CARGO_BIN_EXE_superfield-platform"));
+    let platform = PathBuf::from(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     let profile_dir = platform.parent().unwrap().to_path_buf();
     let mut cargo = Command::new(env!("CARGO"));
     cargo
         .args(["build", "--quiet", "-p", "melt-cli", "--bin", "melt"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     if profile_dir.file_name().is_some_and(|n| n == "release") {
         cargo.arg("--release");
     }
@@ -238,7 +242,11 @@ pub fn leak(s: String) -> &'static str {
 /// The image of Platform: the server binary, the Git it runs, a shell, the libraries they load, and a passwd file
 /// for the service account. `release` goes into a file of its own layer, so each release has its own digest.
 pub fn platform_image(release: &str) -> Image {
-    let platform = PathBuf::from(env!("CARGO_BIN_EXE_superfield-platform"));
+    let platform = PathBuf::from(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     let git = fs::canonicalize(which("git")).unwrap();
     let exec_path = String::from_utf8(
         Command::new(&git)

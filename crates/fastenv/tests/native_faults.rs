@@ -1071,7 +1071,8 @@ fn a_native_faults_test_whose_server_cannot_start_says_not_run_and_is_declared()
         ran.contains(&format!("{} passed; 0 failed; 0 ignored", names.len())),
         "not every listed test ran: {ran}"
     );
-    let list = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/not-run-in-ci.tsv");
+    let list = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../ci/not-run-in-ci.tsv");
     let list = std::fs::read_to_string(&list).expect("ci/not-run-in-ci.tsv");
     let broken = silent_or_undeclared(&names, &said, &list);
     assert!(broken.is_empty(), "{broken:#?}\n{said}");

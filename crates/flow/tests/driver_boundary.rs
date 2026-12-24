@@ -15,7 +15,7 @@ fn forge_core_violations(text: &str) -> Vec<String> {
 
 #[test]
 fn the_driver_ports_and_file_log_name_no_forge_core_path() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src");
     for file in ["driver.rs", "ports.rs", "file_log.rs"] {
         let text = std::fs::read_to_string(src.join(file)).unwrap();
         let found = forge_core_violations(&text);

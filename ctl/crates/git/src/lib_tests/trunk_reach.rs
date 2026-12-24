@@ -28,7 +28,7 @@ fn commit(dir: &Path, file: &str) {
 /// and an untracked file, and the ledger records a worktree path.
 #[test]
 fn worktree_dirty_and_the_worktree_ledger() {
-    let base: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let base: PathBuf = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("wt-dirty-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -59,7 +59,7 @@ fn worktree_dirty_and_the_worktree_ledger() {
 #[test]
 fn trunk_reach_tells_merged_live_and_first_parent_branches_apart() {
     // Under this crate's build tree in $HOME, not the system temp dir.
-    let base: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let base: PathBuf = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("trunk-reach-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);

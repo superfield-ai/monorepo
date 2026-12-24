@@ -213,7 +213,7 @@ fn two_services(a: Accounts) -> String {
 }
 
 fn melt(args: &[&str], spec: &Path, env: &[(&str, &str)]) -> (i32, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     cmd.arg("deploy").args(args).arg(spec);
     for (k, v) in env {
         cmd.env(k, v);
@@ -467,7 +467,7 @@ fn hex(b: &[u8]) -> String {
 
 /// A binary built next to `melt`: `ccsd`, `ccsd-ctl`, `ccsd-pg-broker`, `ccsd-seal-service`.
 fn bin(name: &str) -> PathBuf {
-    let p = Path::new(env!("CARGO_BIN_EXE_melt"))
+    let p = Path::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .parent()
         .unwrap()
         .join(name);

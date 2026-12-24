@@ -55,7 +55,10 @@ fn write(root: &Path, rel: &str, text: &str) {
 
 /// The monorepo's root.
 fn monorepo() -> PathBuf {
-    flowd_inputs::workspace_root(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap()
+    flowd_inputs::workspace_root(Path::new(
+        &*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak(),
+    ))
+    .unwrap()
 }
 
 /// A committed copy of the monorepo's real `Cargo.lock`, root manifest and

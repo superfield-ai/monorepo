@@ -137,14 +137,18 @@ impl Api {
         let ip = host_ip();
         let pki = pki(&dir, ip);
         let (child, port) = common::spawn_ready_on(
-            Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-                .env("PLATFORM_TOKEN", TOKEN)
-                .env("PLATFORM_DATA_DIR", dir.path("data"))
-                .env("PLATFORM_TLS_CERT", &pki.cert)
-                .env("PLATFORM_TLS_KEY", &pki.key)
-                .env_remove("PLATFORM_PUBLIC_ORIGIN")
-                .env_remove("MELT_DB_HOST")
-                .stderr(Stdio::null()),
+            Command::new(
+                &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                    .unwrap()
+                    .leak(),
+            )
+            .env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", dir.path("data"))
+            .env("PLATFORM_TLS_CERT", &pki.cert)
+            .env("PLATFORM_TLS_KEY", &pki.key)
+            .env_remove("PLATFORM_PUBLIC_ORIGIN")
+            .env_remove("MELT_DB_HOST")
+            .stderr(Stdio::null()),
             "0.0.0.0:0",
         );
         Api {
@@ -397,17 +401,21 @@ fn plain_http_to_the_network_address_gets_no_answer() {
 fn a_network_bind_without_tls_refuses_to_start() {
     let dir = Dir::new("plain-bind");
     for bind in ["0.0.0.0:0", "[::]:0"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-            .env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", dir.path("data"))
-            .env("PLATFORM_BIND", bind)
-            .env_remove("PLATFORM_TLS_CERT")
-            .env_remove("PLATFORM_TLS_KEY")
-            .env_remove("MELT_DB_HOST")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        )
+        .env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", dir.path("data"))
+        .env("PLATFORM_BIND", bind)
+        .env_remove("PLATFORM_TLS_CERT")
+        .env_remove("PLATFORM_TLS_KEY")
+        .env_remove("MELT_DB_HOST")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {

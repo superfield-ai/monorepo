@@ -81,7 +81,11 @@ impl Service {
     fn start(dir: &Path, socket: &Path, defeat: bool) -> Service {
         // A killed service leaves its socket file: wait for the new one.
         let _ = std::fs::remove_file(socket);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        );
         cmd.arg("--dir").arg(dir).arg("--socket").arg(socket);
         if defeat {
             cmd.arg("--test-defeat-binding-check");
@@ -112,7 +116,7 @@ struct Ccsd {
 impl Ccsd {
     fn start(socket: &Path, store: &Path, seal_socket: &Path, id: Option<[u8; 16]>) -> Ccsd {
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--store"])

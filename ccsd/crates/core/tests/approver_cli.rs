@@ -21,7 +21,7 @@ const STORE: [u8; 16] = [7; 16];
 const ADMIN: u32 = 4242;
 
 fn approver() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_ccsd-approver"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-approver").unwrap().leak())
 }
 
 fn ok(mut c: Command) -> String {

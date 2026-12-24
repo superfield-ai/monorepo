@@ -59,7 +59,11 @@ fn new_user_journey_runs_on_one_platform() {
     .unwrap();
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        );
         cmd.env("PLATFORM_TOKEN", TOKEN)
             .env("PLATFORM_DATA_DIR", dir.join("data"))
             .env_remove("PLATFORM_PUBLIC_ORIGIN")

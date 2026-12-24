@@ -93,7 +93,7 @@ fn ccsd_bin(name: &'static str) -> PathBuf {
             let out = Command::new(cargo)
                 .args(["build", "-q", "-p", "ccsd-core", "--bin", name])
                 .arg("--message-format=json")
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
                 .stderr(Stdio::inherit())
                 .output()
                 .expect("run cargo build for a ccsd binary");
@@ -345,7 +345,11 @@ impl Platform {
     fn start(endpoint: &Path, logical: &str, db: &str) -> Platform {
         let dir = Dir::new("plat");
         let log = dir.0.join("platform.stderr");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        );
         cmd.env("PLATFORM_TOKEN", TOKEN)
             .env("PLATFORM_DATA_DIR", dir.0.join("data"))
             .env("PLATFORM_GIT_PUSH_BURST", "100000")
@@ -511,17 +515,21 @@ impl Host {
 
         // The database is created and seeded as the database owner, with Platform's own `seed` command.
         su(&format!("create database {}", n.db));
-        let seed = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-            .arg("seed")
-            .env("MELT_DB_HOST", pg().host)
-            .env("MELT_DB_PORT", pg().port.to_string())
-            .env("MELT_DB_USER", USER)
-            .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
-            .env("MELT_DB_PASSWORD", &pg().password)
-            .env("MELT_DB_NAME", &n.db)
-            .env("PLATFORM_DB_TIMEOUT_SECS", "60")
-            .output()
-            .expect("seed runs");
+        let seed = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        )
+        .arg("seed")
+        .env("MELT_DB_HOST", pg().host)
+        .env("MELT_DB_PORT", pg().port.to_string())
+        .env("MELT_DB_USER", USER)
+        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
+        .env("MELT_DB_PASSWORD", &pg().password)
+        .env("MELT_DB_NAME", &n.db)
+        .env("PLATFORM_DB_TIMEOUT_SECS", "60")
+        .output()
+        .expect("seed runs");
         assert!(
             seed.status.success(),
             "seed: {}",

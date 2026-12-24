@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 use crate::support::lib_helpers::start_scratch_flowd_granting;
 
 fn selftest() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .expect("ctl sits in the monorepo")
         .join("tests/integration-batch-selftest.sh")
@@ -41,7 +41,10 @@ fn said(o: &Output) -> String {
 #[test]
 fn the_batch_script_composes_records_and_lands_through_the_built_forgectl() {
     let (socket, _log) = start_scratch_flowd_granting(&["merge-feature"], None);
-    let o = run_real(Path::new(env!("CARGO_BIN_EXE_forgectl")), &socket);
+    let o = run_real(
+        Path::new(&*std::env::var("CARGO_BIN_EXE_forgectl").unwrap().leak()),
+        &socket,
+    );
     assert!(o.status.success(), "the self-test failed: {}", said(&o));
     assert!(
         said(&o).contains("integration-batch-selftest: ok (real:"),

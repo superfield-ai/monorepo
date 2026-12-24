@@ -269,7 +269,7 @@ fn entries(dir: &Path) -> Vec<String> {
 
 /// The shipped `melt`, with no `TARGET_DIGEST` of this test's own environment.
 fn melt() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     cmd.env_remove("TARGET_DIGEST");
     cmd
 }
@@ -2689,7 +2689,8 @@ const CCSD_RELAY: &str = r#"[{"name": "api-health", "class": "health",
 
 /// The role a command line of `melt cred --no-settings ROLE` names, when its program is the `melt` under test.
 fn ccsd_role(raw: &[u8]) -> Option<String> {
-    let melt = std::fs::canonicalize(env!("CARGO_BIN_EXE_melt")).unwrap();
+    let melt =
+        std::fs::canonicalize(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak()).unwrap();
     let mut words = raw.split(|b| *b == 0);
     let is_melt = words.next()? == melt.as_os_str().as_bytes();
     (is_melt && words.next()? == b"cred" && words.next()? == b"--no-settings")

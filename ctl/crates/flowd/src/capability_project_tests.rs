@@ -70,7 +70,7 @@ fn a_docker_api_grant_without_a_project_is_refused_at_load() {
         "nested_containers is left as it is"
     );
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let dir = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("grant-project-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -115,7 +115,7 @@ fn a_docker_api_refusal_under_a_user_layout_names_the_loaded_config() {
         "the stanza must carry the project key: {refusal}"
     );
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let dir = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("loaded-config-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -159,7 +159,7 @@ fn the_printed_docker_api_stanza_parses_back_through_the_loader() {
         .map(|line| format!("{}\n", line.strip_prefix("    ").unwrap_or(line)))
         .collect();
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let dir = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("stanza-parse-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

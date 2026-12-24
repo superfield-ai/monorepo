@@ -100,7 +100,7 @@ struct Ccsd {
 
 impl Ccsd {
     fn start(args: &[String], socket: &Path) -> Ccsd {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .args(args)
             // The daemon has an environment, so an empty one in a child is the
             // daemon's doing. It is this one variable only, because a failed
@@ -479,7 +479,7 @@ impl Dirs {
 fn refused(args: &[String], dirs: &Dirs) -> (Option<i32>, String) {
     // A file, not a pipe: a child of a daemon that did start could hold a pipe.
     let log = dirs.conf.path().join("stderr");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::null())
@@ -630,7 +630,9 @@ fn the_real_broker_started_through_another_program_listens() {
             "--pg-broker-arg",
             "exec \"$0\" \"$@\"",
             "--pg-broker-arg",
-            env!("CARGO_BIN_EXE_ccsd-pg-broker"),
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                .unwrap()
+                .leak()),
         ]
         .map(String::from),
     );

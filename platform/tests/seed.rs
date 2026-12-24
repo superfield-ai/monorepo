@@ -27,7 +27,11 @@ fn conn(pg: &TestPg, db: &str) -> Connection {
 }
 
 fn platform(pg: &TestPg, db: &str, arg: Option<&str>) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.args(arg)
         .env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())

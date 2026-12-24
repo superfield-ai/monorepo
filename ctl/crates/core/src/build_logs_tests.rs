@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 
 fn scratch(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let d = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../../target/test-scratch")
         .join(format!("build-logs-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

@@ -12,7 +12,19 @@ use contextctl_retention::retention::*;
 use std::path::{Path, PathBuf};
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+    let dir = PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!(
         "retention-policies-{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()

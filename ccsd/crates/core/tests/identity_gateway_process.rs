@@ -74,7 +74,11 @@ impl Fx {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.join("c"), cfg).unwrap();
         std::fs::write(dir.join("s"), src).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-idgw-fixture"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-idgw-fixture")
+                .unwrap()
+                .leak(),
+        );
         cmd.arg("--config")
             .arg(dir.join("c"))
             .arg("--source")
@@ -167,7 +171,7 @@ fn std_src() -> String {
 }
 
 fn ccsd(extra: &[&str]) -> String {
-    let o = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args(["--socket", "/nonexistent-dir/s", "--allow-uid", "1000"])
         .args(extra)
         .output()

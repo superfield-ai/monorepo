@@ -39,7 +39,19 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let d = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!(
             "enroll-{tag}-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
@@ -82,7 +94,11 @@ impl Drop for Api {
 }
 
 fn platform(pg: &TestPg, db: &str, dir: &Path, extra: &[(&str, &str)]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", dir.join("data"))
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
@@ -265,7 +281,7 @@ fn call_keyed(
 }
 
 fn sf(args: &[&str], socket: &Path, state: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sf"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .args(args)
         .env("SF_CCSD_SOCKET", socket)
         .env("SF_STATE", state)

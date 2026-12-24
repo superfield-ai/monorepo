@@ -390,7 +390,9 @@ impl Broker {
     fn start_with(core: &Core, extra: &[&str]) -> Broker {
         let (wrap, uid) = broker_launch();
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        let bin = env!("CARGO_BIN_EXE_ccsd-pg-broker");
+        let bin = &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+            .unwrap()
+            .leak();
         let mut cmd = match wrap.split_first() {
             Some((first, rest)) => {
                 let mut c = Command::new(first);

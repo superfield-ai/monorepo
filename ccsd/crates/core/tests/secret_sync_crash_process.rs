@@ -147,7 +147,7 @@ impl Ccsd {
     fn start_with(&mut self, admin: bool, kill_at: Option<&str>) {
         let _ = std::fs::remove_file(&self.socket);
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(&self.socket)
             .args(["--allow-uid", &uid, "--responder", &uid])
@@ -275,7 +275,7 @@ fn call(socket: &Path, message: Message) -> Message {
 /// Runs `ccsd-ctl` with `input` on standard input. Neither output may hold a
 /// value.
 fn ctl(args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::piped())

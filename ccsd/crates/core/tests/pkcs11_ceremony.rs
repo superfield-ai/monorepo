@@ -221,7 +221,7 @@ fn quorum_key() -> QuorumKey {
 }
 
 fn commit() -> String {
-    let dir = env!("CARGO_MANIFEST_DIR");
+    let dir = &*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak();
     let head = Command::new("git")
         .args(["-C", dir, "rev-parse", "HEAD"])
         .output()

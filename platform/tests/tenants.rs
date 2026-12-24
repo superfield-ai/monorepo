@@ -71,7 +71,11 @@ impl Drop for Platform {
 fn start_platform(pg: &TestPg, db: &str) -> Platform {
     let dir = Dir::new("api");
     let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        );
         cmd.env("PLATFORM_TOKEN", TOKEN)
             .env("PLATFORM_DATA_DIR", &dir.0)
             .env_remove("PLATFORM_PUBLIC_ORIGIN")
@@ -120,7 +124,7 @@ fn two_tenants_reach_only_their_own_repositories() {
     let home = Dir::new("home");
     cross_tenant_denial(
         &platform.target,
-        Path::new(env!("CARGO_BIN_EXE_sf")),
+        Path::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak()),
         &home.0,
     );
 }
@@ -130,7 +134,7 @@ fn recovery_keeps_the_tenant_and_its_repositories() {
     let pg = melt_runtime::testpg::start();
     let platform = start_platform(&pg, "tenants_recover");
     let t = &platform.target;
-    let sf = Path::new(env!("CARGO_BIN_EXE_sf"));
+    let sf = Path::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak());
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let a = enroll(t, sf, &ccsd, &home.0, "a");
@@ -182,7 +186,7 @@ fn an_agent_without_a_tenant_reaches_nothing_and_its_renewal_makes_no_tenant() {
     let pg = melt_runtime::testpg::start();
     let platform = start_platform(&pg, "tenants_legacy");
     let t = &platform.target;
-    let sf = Path::new(env!("CARGO_BIN_EXE_sf"));
+    let sf = Path::new(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak());
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let a = enroll(t, sf, &ccsd, &home.0, "a");

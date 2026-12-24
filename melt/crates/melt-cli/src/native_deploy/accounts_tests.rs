@@ -497,7 +497,8 @@ fn volumes_of_is_accepted_within_one_account_and_refused_across_accounts_naming_
 /// model, and the old sentence is gone.
 #[test]
 fn deploy_md_describes_the_per_account_server_model_and_not_the_old_limit() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/deploy.md");
+    let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("../../docs/design/deploy.md");
     let doc = fs::read_to_string(&path).unwrap();
     for gone in [
         "so a spec with `accounts: separate` and that provider is refused at the mapping, as any `user` is",
@@ -527,7 +528,8 @@ fn deploy_md_describes_the_per_account_server_model_and_not_the_old_limit() {
 /// named service. deploy.md and runtime-unprivileged.md say so, and the old framing is gone.
 #[test]
 fn deploy_md_frames_separate_accounts_as_an_opt_in_and_fastenv_as_the_main_isolation() {
-    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design");
+    let docs =
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../../docs/design");
     let deploy = fs::read_to_string(docs.join("deploy.md")).unwrap();
     for gone in [
         "now for development only",

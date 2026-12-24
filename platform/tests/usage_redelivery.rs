@@ -27,7 +27,11 @@ fn db_of(pg: &TestPg) -> Db {
 }
 
 fn platform(pg: &TestPg) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())
         .env("MELT_DB_USER", USER)

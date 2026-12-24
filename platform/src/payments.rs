@@ -2099,7 +2099,7 @@ pub(crate) mod tests {
             ["pad", "dle"].concat(),
             ["lemon", "squeezy"].concat(),
         ];
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = std::path::Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
         let mut files: Vec<std::path::PathBuf> = vec![root.join("docs/billing.md")];
         let mut dirs = vec![root.join("src")];
         while let Some(dir) = dirs.pop() {

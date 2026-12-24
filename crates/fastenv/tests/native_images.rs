@@ -64,7 +64,11 @@ fn start() -> Option<NativeHarness> {
             integrations: Integrations::default(),
         },
         workload: Workload::default(),
-        client: Some(PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client"))),
+        client: Some(PathBuf::from(
+            &*std::env::var("CARGO_BIN_EXE_fastenv-line-client")
+                .unwrap()
+                .leak(),
+        )),
         authorized_image: None,
     };
     match NativeHarness::start_with_registry(&opts) {

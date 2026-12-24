@@ -328,8 +328,9 @@ fn code_of(path: &Path) -> String {
 
 #[test]
 fn forge_ci_has_no_engine_of_its_own() {
-    let ci_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let workflow_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../workflow/src");
+    let ci_src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src");
+    let workflow_src =
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../workflow/src");
     assert!(
         !ci_src.join("job_driver.rs").exists(),
         "forge_ci has no job_driver module"

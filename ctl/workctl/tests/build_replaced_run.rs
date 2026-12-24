@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 /// replaceable copy is made from, and the binary a fixture that never
 /// replaces anything runs directly.
 fn built_workctl() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_workctl"))
+    PathBuf::from(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
 }
 
 /// What the replacement binary claims to be. A version and a commit that

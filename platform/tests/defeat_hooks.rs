@@ -85,7 +85,19 @@ fn server(exe: &std::path::Path, dir: &std::path::Path, hooks: &str) -> Command 
 /// nothing. The shipped build never reads the setting, so the same value changes nothing there: it starts.
 #[test]
 fn only_the_defeat_build_reads_the_setting_and_it_refuses_an_unknown_hook() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+    let dir = std::path::Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!(
         "defeat-hooks-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()

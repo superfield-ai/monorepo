@@ -40,7 +40,7 @@ const ROLES: [(&str, &str); 13] = [
 ];
 
 fn melt() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_melt"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
 }
 
 fn melt_cred(role: &str) -> Command {

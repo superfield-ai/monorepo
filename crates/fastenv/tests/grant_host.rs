@@ -991,7 +991,7 @@ fn base_sha() -> String {
 fn git(args: &[&str]) -> String {
     Command::new("git")
         .args(args)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .output()
         .ok()
         .filter(|o| o.status.success())

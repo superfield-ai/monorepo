@@ -378,8 +378,13 @@ impl Deployment {
         // directory, root-owned and world-executable, never from the build
         // tree it has no business reaching into.
         let adapter_bin = install.prefix.join("usr/local/bin/contextctl-coding");
-        std::fs::copy(env!("CARGO_BIN_EXE_contextctl-coding"), &adapter_bin)
-            .expect("install the coding adapter into the protected prefix");
+        std::fs::copy(
+            &*std::env::var("CARGO_BIN_EXE_contextctl-coding")
+                .unwrap()
+                .leak(),
+            &adapter_bin,
+        )
+        .expect("install the coding adapter into the protected prefix");
         sup::chmod(&adapter_bin, 0o755);
         let operator = install.bootstrap_token();
         install.start_watchdog();
@@ -504,7 +509,11 @@ impl Deployment {
         let home = forge_core::test_home::scratch_home().join("developer");
         std::fs::create_dir_all(&home).expect("create the developer home");
         Adapter::new(
-            Path::new(env!("CARGO_BIN_EXE_contextctl-coding")),
+            Path::new(
+                &*std::env::var("CARGO_BIN_EXE_contextctl-coding")
+                    .unwrap()
+                    .leak(),
+            ),
             &home.join(name),
             Account::SameAccount { home },
         )
@@ -1898,7 +1907,18 @@ async fn the_protected_deployment_recovers_from_every_named_continuation_case() 
     // path the run named — never in the checkout, which a stray untracked file
     // dirties before a merge.
     cases.write_record(&continuation_e2e_cases::record_destination(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        ),
         std::env::var_os(continuation_e2e_cases::RECORD_PATH_ENV).as_deref(),
     ));
     cases.require_complete_and_green();

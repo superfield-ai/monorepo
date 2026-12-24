@@ -26,7 +26,7 @@ use std::time::Duration;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests/fixtures")
 }
 
 fn make_client_config(port: u16, installation: &str, token: BearerToken) -> FlowdClientConfig {

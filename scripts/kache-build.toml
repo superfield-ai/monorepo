@@ -1,0 +1,15 @@
+# Settings for scripts/kache-build.sh. See docs/technical/shared-build-cache-plan.md.
+[cache]
+local_only = true
+local_max_size = "50GiB"
+cache_executables = true
+seed_incremental = false
+seed_new_targets = false
+shared_hardlink_restores = false
+auto_gc = true
+auto_recover_targets = false
+auto_clean_orphaned_targets = false
+auto_clean_idle_targets_days = 0
+auto_clean_unused_units_days = 0
+auto_clean_superseded_executables = 0
+auto_clean_outdated_units = false

@@ -673,7 +673,8 @@ fn libs_of(bin: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// The hello service built dynamically linked, compiled once per test binary.
 fn dynamic_hello(host: &Host) -> PathBuf {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_service.rs");
+    let src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("tests/fixtures/hello_service.rs");
     let out_dir = host.dir.join("dyn");
     fs::create_dir_all(&out_dir).unwrap();
     let bin = out_dir.join("hello");

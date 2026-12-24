@@ -392,7 +392,7 @@ impl Drop for Proc {
 }
 
 fn ctl_cmd(args: &[&str], stdin: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::piped())
@@ -582,7 +582,7 @@ fn policy_json(id: &[u8; 16], destination: &str) -> String {
 }
 
 fn start_ccsd(sock: &Path, args: &[String]) -> Proc {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
     cmd.arg("--socket").arg(sock).args(args);
     Proc::spawn(cmd, Some("listening on"))
 }
@@ -762,7 +762,11 @@ impl World {
 
     fn start_broker(&mut self) {
         let (session, incarnation) = self.bind();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-pg-broker"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+                .unwrap()
+                .leak(),
+        );
         cmd.arg("--core-socket")
             .arg(self.socket())
             .args(["--broker-uid", &me().to_string()])
@@ -1803,29 +1807,33 @@ fn defeat_run_a_stage_that_reuses_the_old_password_lets_it_survive_retire() {
 
 #[test]
 fn the_broker_refuses_a_rotation_flag_set_that_is_incomplete() {
-    let o = Command::new(env!("CARGO_BIN_EXE_ccsd-pg-broker"))
-        .args(["--core-socket", "/nonexistent", "--broker-uid", "1"])
-        .args([
-            "--session-id",
-            &hex(&[1u8; 16]),
-            "--incarnation-id",
-            &hex(&[2u8; 16]),
-        ])
-        .args(["--socket-dir", "/nonexistent", "--socket-number", "1"])
-        .args([
-            "--upstream",
-            "127.0.0.1:1",
-            "--path",
-            PATH,
-            "--database",
-            "d",
-            "--role",
-            "r",
-        ])
-        .args(["--rotation-group", "g"])
-        .env_clear()
-        .output()
-        .unwrap();
+    let o = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-pg-broker")
+            .unwrap()
+            .leak(),
+    )
+    .args(["--core-socket", "/nonexistent", "--broker-uid", "1"])
+    .args([
+        "--session-id",
+        &hex(&[1u8; 16]),
+        "--incarnation-id",
+        &hex(&[2u8; 16]),
+    ])
+    .args(["--socket-dir", "/nonexistent", "--socket-number", "1"])
+    .args([
+        "--upstream",
+        "127.0.0.1:1",
+        "--path",
+        PATH,
+        "--database",
+        "d",
+        "--role",
+        "r",
+    ])
+    .args(["--rotation-group", "g"])
+    .env_clear()
+    .output()
+    .unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("--rotation-blue is required"));
 }

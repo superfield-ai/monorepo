@@ -368,8 +368,8 @@ async fn rust_analyzer_finds_rename_locations() {
     let rust_analyzer = require_rust_analyzer();
     use sharp::rust_analyzer_client::{RustAnalyzerClient, RustAnalyzerClientOptions};
 
-    let fixture_dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rename-fixture");
+    let fixture_dir = std::path::Path::new((&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()))
+        .join("tests/fixtures/rename-fixture");
     let main_rs = fixture_dir.join("src/main.rs");
 
     let src = std::fs::read_to_string(&main_rs).expect("read fixture");

@@ -540,7 +540,7 @@ fn no_file_holds_the_private_key_after_sign_and_verify() {
 
 #[test]
 fn neither_the_crate_nor_the_command_reads_the_environment_or_links_a_key_holder() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak());
     let mut sources: Vec<_> = std::fs::read_dir(root.join("src"))
         .unwrap()
         .map(|e| e.unwrap().path())

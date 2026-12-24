@@ -174,7 +174,7 @@ mod tests {
 const FIXTURE_TESTS: usize = 11;
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("../..")
 }
 
 fn run(dir: &Path, prog: &str, args: &[&str], envs: &[(&str, &str)]) -> (bool, String) {
@@ -283,7 +283,7 @@ impl Fixture {
             "set -euo pipefail; . ci/select-packages.sh; packages=(leaf mid top); select_packages; cp \"$selection_json\" {}",
             record.display()
         );
-        let sharp = env!("CARGO_BIN_EXE_sharp");
+        let sharp = &*std::env::var("CARGO_BIN_EXE_sharp").unwrap().leak();
         let (ok, log) = run(
             &self.dir,
             "bash",
@@ -553,7 +553,7 @@ fn dropping_trait_impl_edges_is_named_as_a_miss_by_the_shadow_report() {
     let meta = fx.metadata();
     let (ok, out) = run(
         &fx.dir,
-        env!("CARGO_BIN_EXE_sharp"),
+        &*std::env::var("CARGO_BIN_EXE_sharp").unwrap().leak(),
         &[
             "symbol-selection",
             "--base",
@@ -707,7 +707,7 @@ fn unplaceable_changes_fall_back_and_placeable_ones_do_not() {
     let meta = fx.metadata();
     let (ok, out) = run(
         &fx.dir,
-        env!("CARGO_BIN_EXE_sharp"),
+        &*std::env::var("CARGO_BIN_EXE_sharp").unwrap().leak(),
         &[
             "symbol-selection",
             "--base",

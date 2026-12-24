@@ -29,11 +29,15 @@ impl Drop for Dir {
 }
 
 fn platform(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .arg("cert")
-        .args(args)
-        .output()
-        .unwrap()
+    Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .arg("cert")
+    .args(args)
+    .output()
+    .unwrap()
 }
 
 fn ok(args: &[&str]) -> String {

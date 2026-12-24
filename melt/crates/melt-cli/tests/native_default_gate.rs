@@ -4,7 +4,7 @@
 use std::process::Command;
 
 fn gate(args: &[&str]) -> (i32, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .arg("native-default-gate")
         .args(args)
         .output()

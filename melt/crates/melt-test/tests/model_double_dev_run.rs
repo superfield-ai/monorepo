@@ -66,8 +66,19 @@ fn free_address() -> SocketAddr {
 
 /// A scratch file holding `text`, under cargo's per-target scratch directory.
 fn scratch_file(name: &str, text: &str) -> PathBuf {
-    let path =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{name}", std::process::id()));
+    let path = PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("{}-{name}", std::process::id()));
     std::fs::write(&path, text).expect("write the scratch file");
     path
 }
@@ -165,7 +176,19 @@ async fn a_default_result_that_is_not_json_or_not_there_is_refused_and_changes_n
     assert_eq!(bad.line, 2, "{bad}");
     assert!(bad.reason.starts_with("default result: "), "{bad}");
 
-    let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-default-result.json");
+    let missing = PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("no-such-default-result.json");
     let gone = double
         .load_default_result_file(&missing)
         .expect_err("no such file");

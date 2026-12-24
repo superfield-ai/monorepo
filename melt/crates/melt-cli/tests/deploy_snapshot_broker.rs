@@ -84,7 +84,7 @@ fn runs_dir() -> PathBuf {
 fn stop_run(dir: &Path) {
     let file = dir.join("deploy.yaml");
     if file.exists() {
-        let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let _ = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["deploy", "stop"])
             .arg(&file)
             .env("XDG_CACHE_HOME", dir.join("cache"))
@@ -273,7 +273,7 @@ impl Host {
         if let Some(spec) = spec {
             fs::write(&file, spec).unwrap();
         }
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         cmd.arg("deploy");
         if let Some((first, rest)) = args.split_first() {
             cmd.arg(first).arg(&file).args(rest);

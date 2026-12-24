@@ -72,15 +72,19 @@ struct Service {
 impl Service {
     fn start(dir: &Path, socket: &Path) -> Service {
         let _ = std::fs::remove_file(socket);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"))
-            .arg("--dir")
-            .arg(dir)
-            .arg("--socket")
-            .arg(socket)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        )
+        .arg("--dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
         let start = Instant::now();
         while !socket.exists() {
             if let Some(s) = child.try_wait().unwrap() {

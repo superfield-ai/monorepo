@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn wrapper() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_forge-rustc-cache"))
+    PathBuf::from(
+        &*std::env::var("CARGO_BIN_EXE_forge-rustc-cache")
+            .unwrap()
+            .leak(),
+    )
 }
 
 fn scratch(name: &str) -> PathBuf {

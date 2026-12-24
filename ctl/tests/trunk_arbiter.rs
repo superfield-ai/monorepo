@@ -356,8 +356,8 @@ fn leaderless_decision_is_documented() {
     // this binary run under `in_dir`, which `set_current_dir`s the whole
     // process, so a cwd-relative read here raced them and failed with
     // NotFound in CI (`trunk-arbiter-doc-test-cwd-race`).
-    let doc_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/technical/multimaster-forge.md");
+    let doc_path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("docs/technical/multimaster-forge.md");
     let doc = std::fs::read_to_string(&doc_path)
         .unwrap_or_else(|e| panic!("doc exists at {}: {e}", doc_path.display()));
     assert!(

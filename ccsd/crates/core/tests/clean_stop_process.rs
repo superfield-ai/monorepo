@@ -82,7 +82,7 @@ impl Site {
             .open(self.path("ccsd.log"))
             .unwrap();
         let uid = me().to_string();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut c = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         c.arg("--socket")
             .arg(&socket)
             .args(["--allow-uid", &uid, "--admin", &uid, "--responder", &uid])

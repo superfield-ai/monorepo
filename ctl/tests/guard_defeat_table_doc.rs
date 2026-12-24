@@ -7,8 +7,10 @@
 use std::path::Path;
 
 fn read(rel: &str) -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
-        .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
+    std::fs::read_to_string(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(rel),
+    )
+    .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
 }
 
 /// The lines after the first line `start` matches, up to the first line
@@ -46,7 +48,7 @@ fn test_ids(text: &str) -> Vec<String> {
 /// function with no `#[test]`-style attribute above it.
 fn resolve(id: &str) -> Result<(), String> {
     let (file, name) = id.split_once("::").unwrap();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+    let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(file);
     let source = std::fs::read_to_string(&path).map_err(|e| format!("{id}: {file}: {e}"))?;
     let lines: Vec<&str> = source.lines().collect();
     let wanted = format!("fn {name}(");

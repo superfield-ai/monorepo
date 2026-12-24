@@ -81,7 +81,8 @@ fn image() {
     static BUILD: std::sync::Once = std::sync::Once::new();
     BUILD.call_once(|| {
         if !docker(&["image", "inspect", IMAGE]).status.success() {
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ssh-seal");
+            let dir = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+                .join("tests/fixtures/ssh-seal");
             dk(&["build", "-t", IMAGE, &dir.display().to_string()]);
         }
         let id = dk(&["image", "inspect", "--format", "{{.Id}}", IMAGE]);

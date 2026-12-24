@@ -35,9 +35,20 @@ use fastenv::watcher_token::{
 use fastenv::wire_serve::{CcsdConfig, ControllerGrant, VolumesConfig};
 
 fn scratch(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("throwaway")
-        .join(format!("{name}-{}", std::process::id()));
+    let d = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("throwaway")
+    .join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

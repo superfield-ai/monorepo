@@ -703,7 +703,7 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
             "`wontfix` is not a substitute",
         ),
     ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(rel);
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} must be readable: {}", path.display(), e));
         assert!(

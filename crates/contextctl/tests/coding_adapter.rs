@@ -124,14 +124,18 @@ fn project(name: &str) -> Project {
 }
 
 fn adapter(p: &Project, args: &[&str]) -> Result<Value, Value> {
-    let out = Command::new(env!("CARGO_BIN_EXE_contextctl-coding"))
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .arg("--config")
-        .arg(&p.config)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_contextctl-coding")
+            .unwrap()
+            .leak(),
+    )
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+    .arg("--config")
+    .arg(&p.config)
+    .args(args)
+    .output()
+    .unwrap();
     if out.status.success() {
         Ok(serde_json::from_slice(&out.stdout).unwrap_or(Value::Null))
     } else {

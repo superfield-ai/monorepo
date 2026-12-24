@@ -31,7 +31,7 @@ use clap::CommandFactory;
 type SubPath = Vec<String>;
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).to_path_buf()
 }
 
 /// Recursively collect every subcommand path clap knows about for `forgectl`,

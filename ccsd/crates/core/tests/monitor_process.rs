@@ -130,7 +130,7 @@ struct Ccsd {
 
 impl Ccsd {
     fn start(socket: &Path, args: &[String]) -> Ccsd {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+        let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
             .arg("--socket")
             .arg(socket)
             .args(args)
@@ -299,7 +299,7 @@ fn deploy(extra: &[String], monitor_bin: Option<&Path>) -> Deploy {
     } else {
         args.extend([
             "--monitor-bin".into(),
-            env!("CARGO_BIN_EXE_ccsd-monitor").into(),
+            (&*std::env::var("CARGO_BIN_EXE_ccsd-monitor").unwrap().leak()).into(),
         ]);
     }
     args.extend(extra.iter().cloned());

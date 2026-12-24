@@ -34,7 +34,11 @@ pub fn all_old_headers() -> Vec<(&'static str, &'static str)> {
 
 /// The shipped build.
 pub fn shipped() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_superfield-platform"))
+    Path::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
 }
 
 /// The defeat build, built once per test process. Always the dev profile: the release profile refuses the feature.
@@ -53,7 +57,7 @@ pub fn build() -> &'static Path {
                 "superfield-platform-defeat-hooks",
                 "--message-format=json",
             ])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
             .stderr(Stdio::inherit())
             .output()
             .expect("run cargo build for the defeat build");

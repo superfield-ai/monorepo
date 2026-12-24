@@ -223,17 +223,21 @@ impl Drop for Kid {
 
 /// The seal service and its pinned public key.
 fn service(dir: &Path, socket: &Path) -> (Kid, [u8; 32]) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"))
-        .arg("--dir")
-        .arg(dir)
-        .arg("--socket")
-        .arg(socket)
-        .args(["--allow-uid", &me().to_string()])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+            .unwrap()
+            .leak(),
+    )
+    .arg("--dir")
+    .arg(dir)
+    .arg("--socket")
+    .arg(socket)
+    .args(["--allow-uid", &me().to_string()])
+    .env_clear()
+    .stdin(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
     let log = drain(&mut child, "listening on");
     let text = log.lock().unwrap().clone();
     let k = text
@@ -251,7 +255,7 @@ fn service(dir: &Path, socket: &Path) -> (Kid, [u8; 32]) {
 
 fn ccsd(core: &Path, store: &Path, seal: &Path, key: &[u8; 32]) -> Kid {
     let uid = me().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .arg("--socket")
         .arg(core)
         .args(["--allow-uid", &uid, "--admin", &uid, "--store"])

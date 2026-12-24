@@ -474,7 +474,11 @@ impl Broker {
         let work = tempfile::tempdir().unwrap();
         let ca_path = work.path().join("api-ca.pem");
         std::fs::write(&ca_path, ca.cert_pem()).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-provider-broker"));
+        let mut cmd = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-provider-broker")
+                .unwrap()
+                .leak(),
+        );
         cmd.arg("--core-socket")
             .arg(&core.socket)
             .args(["--broker-uid", &broker_uid.to_string()])

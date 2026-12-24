@@ -54,7 +54,19 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let d = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!(
             "vision-{tag}-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
@@ -1514,7 +1526,19 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
             "no database credential reached an application",
         ],
     });
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vision-acceptance-evidence.json");
+    let path = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("vision-acceptance-evidence.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
     eprintln!("VISION ACCEPTANCE EVIDENCE (advisory): {evidence}");
     assert!(

@@ -53,13 +53,25 @@ const SERVICE: &str = "checkout";
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn runs_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("melt-deploy-tro")
+    PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("melt-deploy-tro")
 }
 
 fn stop_run(dir: &Path) {
     let file = dir.join("src/deploy.yaml");
     if file.exists() {
-        let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let _ = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["deploy", "stop"])
             .arg(&file)
             .env("XDG_CACHE_HOME", dir.join("cache"))
@@ -282,7 +294,7 @@ impl Host {
 
     fn melt(&self, args: &[&str]) -> Run {
         let file = self.dir.join("src/deploy.yaml");
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(args)
             .arg(&file)
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
@@ -573,7 +585,7 @@ fn deploy_provisions_the_reader_and_starts_its_broker() {
 fn melt_telemetry_reads_through_the_reader_broker() {
     let h = Host::new("top");
     h.deployed();
-    let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["telemetry", "top"])
         .env_clear()
         .env("MELT_DB_HOST", &h.ro_ep.0)

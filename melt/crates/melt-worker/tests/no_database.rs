@@ -4,8 +4,10 @@ use std::fs;
 use std::path::Path;
 
 fn dependencies_section() -> String {
-    let manifest =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    let manifest = fs::read_to_string(
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("Cargo.toml"),
+    )
+    .unwrap();
     let start = manifest
         .find("[dependencies]")
         .expect("a dependencies section");
@@ -41,7 +43,7 @@ fn the_worker_depends_on_no_database_crate() {
 
 #[test]
 fn the_worker_source_never_names_a_database_or_a_shell() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src");
     for entry in fs::read_dir(src).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name == "config.rs" {

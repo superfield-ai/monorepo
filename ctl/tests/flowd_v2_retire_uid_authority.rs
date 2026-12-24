@@ -713,8 +713,8 @@ fn v1_gate_with_a_future_migration_expiry_still_uses_the_socket() {
 #[test]
 fn broken_tls_endpoint_fails_closed_and_the_v1_socket_sees_nothing() {
     let dir = make_scratch_dir("tls");
-    let fixtures =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/flowd-client/tests/fixtures");
+    let fixtures = PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("crates/flowd-client/tests/fixtures");
     let cert = std::fs::read_to_string(fixtures.join("impostor_server.crt")).unwrap();
     let key = std::fs::read_to_string(fixtures.join("impostor_server.key")).unwrap();
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -43,7 +43,7 @@ pub fn ccsd_bin(name: &'static str) -> PathBuf {
             let out = Command::new(cargo)
                 .args(["build", "-q", "-p", package, "--bin", name])
                 .arg("--message-format=json")
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
                 .stderr(Stdio::inherit())
                 .output()
                 .expect("run cargo build for a ccsd binary");

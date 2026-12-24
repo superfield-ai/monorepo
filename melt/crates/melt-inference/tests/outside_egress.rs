@@ -25,8 +25,19 @@ const HOST: &str = "model.ai.test";
 
 /// A CA and a leaf for `HOST`, made with openssl under cargo's per-target temporary directory.
 fn certs() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("melt-inference-oe-{}", std::process::id()));
+    let dir = std::path::Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("melt-inference-oe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let run = |args: &[&str]| {
         let out = Command::new("openssl")

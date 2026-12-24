@@ -1073,7 +1073,8 @@ fn the_runtime_has_no_operation_that_names_a_parent_policy_or_moves_a_scope() {
     // The public surface is the contract: no setter for a scope's parent, cgroup, policy or order
     // channel exists, and `launch_child` takes a parent id only through a verified handle.
     let src = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ns/nest/runtime.rs"),
+        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("src/ns/nest/runtime.rs"),
     )
     .unwrap();
     for banned in [

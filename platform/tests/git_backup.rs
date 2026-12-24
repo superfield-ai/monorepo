@@ -55,14 +55,18 @@ impl Drop for Server {
 impl Server {
     fn start(data: &Path) -> Server {
         let (child, port) = common::spawn_ready(
-            Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-                .env("PLATFORM_TOKEN", TOKEN)
-                .env("PLATFORM_DATA_DIR", data)
-                // The busy test pushes for as long as its backups run. Slow backups let it pass the default
-                // burst of 20, and the edge then answers 429. The push rate cap is not under test here
-                // (`git_quotas.rs` tests it).
-                .env("PLATFORM_GIT_PUSH_BURST", "100000")
-                .stderr(Stdio::null()),
+            Command::new(
+                &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                    .unwrap()
+                    .leak(),
+            )
+            .env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", data)
+            // The busy test pushes for as long as its backups run. Slow backups let it pass the default
+            // burst of 20, and the edge then answers 429. The push rate cap is not under test here
+            // (`git_quotas.rs` tests it).
+            .env("PLATFORM_GIT_PUSH_BURST", "100000")
+            .stderr(Stdio::null()),
         );
         let mut server = Server {
             child,
@@ -387,12 +391,16 @@ fn a_changed_manifest_is_refused() {
     assert_nothing_placed(&fresh);
 
     // No key: refused, with the setting named.
-    let out = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .args(["restore", s(&backup)])
-        .env("PLATFORM_DATA_DIR", tmp.0.join("nokey"))
-        .env_remove("PLATFORM_BACKUP_KEY")
-        .output()
-        .unwrap();
+    let out = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .args(["restore", s(&backup)])
+    .env("PLATFORM_DATA_DIR", tmp.0.join("nokey"))
+    .env_remove("PLATFORM_BACKUP_KEY")
+    .output()
+    .unwrap();
     let t = must_fail(out);
     assert!(t.contains("PLATFORM_BACKUP_KEY"), "{t}");
 }

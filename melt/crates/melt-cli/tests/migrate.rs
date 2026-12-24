@@ -24,7 +24,7 @@ fn uuid_like() -> u128 {
 /// Runs `melt` in the lower-security opt-in, with the password in the environment as CCSD would set it at activation.
 /// The default mode, through the CCSD Postgres broker, is proven in `melt-pg`'s `tests/ccsd_broker.rs`.
 fn melt(pg: &TestPg, db: &str, args: &[&str], cwd: &PathBuf) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_melt"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(args)
         .current_dir(cwd)
         .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
@@ -156,7 +156,7 @@ fn migrate_refuses_a_bad_seed_file_and_missing_settings_without_touching_the_dat
 
     // No connection settings.
     std::fs::write(cwd.join("db/schema.json"), V1).unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .args(["migrate", "schema"])
         .current_dir(&cwd)
         .env_remove("MELT_DB_HOST")

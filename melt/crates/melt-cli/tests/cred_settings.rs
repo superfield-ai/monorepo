@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use support_ccsd::{me, Dir};
 use support_ccsd_proc::{ccsd_bin, text, Proc, SealService};
 
-const MELT: &str = env!("CARGO_BIN_EXE_melt");
+static MELT: std::sync::LazyLock<&str> =
+    std::sync::LazyLock::new(|| &*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
 
 /// Every key, each with a value of its own.
 const FULL: &str = "\
@@ -96,7 +97,7 @@ impl Site {
     }
 
     fn cred(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MELT);
+        let mut cmd = Command::new(*MELT);
         cmd.arg("cred")
             .args(args)
             .current_dir(&self.0 .0)
@@ -124,7 +125,7 @@ const F: [&str; 2] = ["--settings", "f.yaml"];
 
 /// The child command of one role, as the filler must write it.
 fn child(prefix: &str, role: &str) -> Vec<String> {
-    let melt = std::fs::canonicalize(MELT).unwrap();
+    let melt = std::fs::canonicalize(*MELT).unwrap();
     let arg = format!("{prefix}-arg");
     [
         &format!("{prefix}-bin"),
@@ -522,7 +523,7 @@ fn core_starts_a_child_role_as_the_melt_program() {
     let [broker] = &brokers[..] else {
         panic!("one broker: {brokers:?}");
     };
-    let melt = std::fs::canonicalize(MELT).unwrap();
+    let melt = std::fs::canonicalize(*MELT).unwrap();
     assert_eq!(
         broker[..5],
         [

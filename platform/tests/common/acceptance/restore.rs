@@ -168,12 +168,16 @@ pub fn repo(data: &Path, owner: &str, name: &str) -> PathBuf {
 /// Run `superfield-platform <cmd> <dir>` with `data` as its data directory and the backup's own key
 /// ([`backup_key`]) as `PLATFORM_BACKUP_KEY`.
 pub fn platform(cmd: &str, data: &Path, dir: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .args([cmd, s(dir)])
-        .env("PLATFORM_DATA_DIR", data)
-        .env("PLATFORM_BACKUP_KEY", backup_key(dir))
-        .output()
-        .unwrap()
+    Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    )
+    .args([cmd, s(dir)])
+    .env("PLATFORM_DATA_DIR", data)
+    .env("PLATFORM_BACKUP_KEY", backup_key(dir))
+    .output()
+    .unwrap()
 }
 
 /// The backup key for the backup at `dir`: `<dir>.key.pem` beside it, outside the backup, mode 0600. It is made

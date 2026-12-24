@@ -44,8 +44,10 @@ fn the_programs_print_the_recorded_bytes_and_exit_codes() {
     let mut wrong = Vec::new();
     for c in cases() {
         let program = match c.program.as_str() {
-            "fastenv" => env!("CARGO_BIN_EXE_fastenv"),
-            "fastenv-throwaway" => env!("CARGO_BIN_EXE_fastenv-throwaway"),
+            "fastenv" => &*std::env::var("CARGO_BIN_EXE_fastenv").unwrap().leak(),
+            "fastenv-throwaway" => &*std::env::var("CARGO_BIN_EXE_fastenv-throwaway")
+                .unwrap()
+                .leak(),
             other => panic!("unknown program {other}"),
         };
         let out = Command::new(program)
@@ -83,7 +85,7 @@ fn every_verb_and_required_case_is_recorded() {
     for name in REQUIRED {
         assert!(has(name), "no recorded case {name}");
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_fastenv"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_fastenv").unwrap().leak())
         .arg("--help")
         .env_clear()
         .output()

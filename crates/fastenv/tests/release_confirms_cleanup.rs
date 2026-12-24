@@ -68,7 +68,7 @@ fn volume_detach_call(line: &str) -> bool {
 }
 
 fn crate_sources() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("src");
     let mut paths = Vec::new();
     sources(&root, &mut paths);
     assert!(paths.len() > 50, "the source tree was not found: {root:?}");

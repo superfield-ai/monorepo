@@ -34,11 +34,15 @@ fn start(tag: &str) -> Api {
     let dir = std::env::temp_dir().join(format!("platform-bodies-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (child, port) = common::spawn_ready(
-        Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-            .env("PLATFORM_TOKEN", BOOTSTRAP)
-            .env("PLATFORM_DATA_DIR", &dir)
-            .env("PLATFORM_PUBLIC_ORIGIN", "https://app.superfield.test")
-            .stderr(Stdio::null()),
+        Command::new(
+            &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+                .unwrap()
+                .leak(),
+        )
+        .env("PLATFORM_TOKEN", BOOTSTRAP)
+        .env("PLATFORM_DATA_DIR", &dir)
+        .env("PLATFORM_PUBLIC_ORIGIN", "https://app.superfield.test")
+        .stderr(Stdio::null()),
     );
     Api { child, port, dir }
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("../melt-runtime/tests/fixtures/compose")
         .join(name)
 }
@@ -19,7 +19,7 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn melt(args: &[&str]) -> (i32, String, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_melt"))
+    let o = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
         .arg("deploy")
         .args(args)
         .output()

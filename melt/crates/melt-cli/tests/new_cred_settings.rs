@@ -28,7 +28,8 @@ use serde_json::Value;
 use support_ccsd::{me, Dir};
 use support_ccsd_proc::text;
 
-const MELT: &str = env!("CARGO_BIN_EXE_melt");
+static MELT: std::sync::LazyLock<&str> =
+    std::sync::LazyLock::new(|| std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
 const CRED: &str = "deploy/cred.yaml";
 const SEAL: &str = "deploy/cred-seal.yaml";
 const ISSUER: &str = "FILL-IN-RECEIPT-ISSUER-KEY";
@@ -75,7 +76,7 @@ impl App {
         for d in ["a", "home", "bin"] {
             fs::create_dir(app.path(d)).unwrap();
         }
-        std::os::unix::fs::symlink(MELT, app.path("bin/melt")).unwrap();
+        std::os::unix::fs::symlink(*MELT, app.path("bin/melt")).unwrap();
         fs::write(app.path("bin/ssh"), SSH).unwrap();
         fs::set_permissions(app.path("bin/ssh"), Permissions::from_mode(0o755)).unwrap();
         let o = app.melt(&[
@@ -115,7 +116,7 @@ impl App {
     }
 
     fn melt(&self, args: &[&str]) -> Output {
-        self.command(Path::new(MELT)).args(args).output().unwrap()
+        self.command(Path::new(*MELT)).args(args).output().unwrap()
     }
 
     /// Runs one block of the guide to its end and returns its standard output.

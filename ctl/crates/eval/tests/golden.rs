@@ -8,7 +8,7 @@ use forge_eval::{report, run_all, FakeExecutor, RunOptions};
 use std::path::{Path, PathBuf};
 
 fn golden(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("tests/golden")
         .join(name)
 }

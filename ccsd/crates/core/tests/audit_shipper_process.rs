@@ -110,7 +110,7 @@ fn start(trusted_issuer: bool, extra: &[&str]) -> Ccsd {
         args.push(format!("{}:{}", hex(&KEY_ID), hex(&issuer.public_key())));
     }
     args.extend(extra.iter().map(|s| s.to_string()));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args(&args)
         .env_clear()
         .stdin(Stdio::null())
@@ -353,7 +353,7 @@ fn only_the_shipper_uid_may_use_the_audit_messages() {
     let conf = private_dir();
     let sock = conf.path().join("c.sock");
     let uid = me().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak())
         .args(["--socket", sock.to_str().unwrap(), "--allow-uid", &uid])
         .args([
             "--test-software-seal",

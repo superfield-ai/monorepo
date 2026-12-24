@@ -53,7 +53,12 @@ mod tests {
 
     #[test]
     fn the_table_names_every_file_under_src_bin() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin");
+        let dir = &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/src/bin"
+        )
+        .leak();
         let files: BTreeSet<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())

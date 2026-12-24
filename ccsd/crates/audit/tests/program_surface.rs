@@ -10,19 +10,38 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const SHIPPER: (&str, &str) = (
-    "ccsd-audit-shipper",
-    env!("CARGO_BIN_EXE_ccsd-audit-shipper"),
-);
-const SINK: (&str, &str) = ("ccsd-audit-sink", env!("CARGO_BIN_EXE_ccsd-audit-sink"));
-const VERIFIER: (&str, &str) = (
-    "ccsd-audit-verifier",
-    env!("CARGO_BIN_EXE_ccsd-audit-verifier"),
-);
-const STORE: (&str, &str) = (
-    "ccsd-checkpoint-store",
-    env!("CARGO_BIN_EXE_ccsd-checkpoint-store"),
-);
+static SHIPPER: std::sync::LazyLock<(&str, &str)> = std::sync::LazyLock::new(|| {
+    (
+        "ccsd-audit-shipper",
+        (&*std::env::var("CARGO_BIN_EXE_ccsd-audit-shipper")
+            .unwrap()
+            .leak()),
+    )
+});
+static SINK: std::sync::LazyLock<(&str, &str)> = std::sync::LazyLock::new(|| {
+    (
+        "ccsd-audit-sink",
+        (&*std::env::var("CARGO_BIN_EXE_ccsd-audit-sink")
+            .unwrap()
+            .leak()),
+    )
+});
+static VERIFIER: std::sync::LazyLock<(&str, &str)> = std::sync::LazyLock::new(|| {
+    (
+        "ccsd-audit-verifier",
+        (&*std::env::var("CARGO_BIN_EXE_ccsd-audit-verifier")
+            .unwrap()
+            .leak()),
+    )
+});
+static STORE: std::sync::LazyLock<(&str, &str)> = std::sync::LazyLock::new(|| {
+    (
+        "ccsd-checkpoint-store",
+        (&*std::env::var("CARGO_BIN_EXE_ccsd-checkpoint-store")
+            .unwrap()
+            .leak()),
+    )
+});
 
 /// One run in an empty directory that holds a good seed file `seed`.
 fn run<S: AsRef<OsStr>>(bin: (&str, &str), args: &[S]) -> Output {
@@ -52,7 +71,8 @@ fn run<S: AsRef<OsStr>>(bin: (&str, &str), args: &[S]) -> Output {
 }
 
 fn recorded(bin: (&str, &str), args: &[&str], case: &str) {
-    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/program_surface");
+    let data = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+        .join("tests/data/program_surface");
     let read = |ext: &str| std::fs::read(data.join(format!("{case}.{ext}"))).unwrap();
     let out = run(bin, args);
     let name = bin.0;
@@ -86,25 +106,25 @@ fn recorded(bin: (&str, &str), args: &[&str], case: &str) {
 
 #[test]
 fn no_arguments_print_the_recorded_bytes() {
-    recorded(SHIPPER, &[], "shipper-no-args");
-    recorded(SINK, &[], "sink-no-args");
-    recorded(STORE, &[], "checkpoint-store-no-args");
+    recorded(*SHIPPER, &[], "shipper-no-args");
+    recorded(*SINK, &[], "sink-no-args");
+    recorded(*STORE, &[], "checkpoint-store-no-args");
 }
 
 #[test]
 fn a_bad_number_prints_the_recorded_bytes() {
     recorded(
-        SHIPPER,
+        *SHIPPER,
         &["--core-socket", "A", "--sink", "B", "--sink-uid", "x"],
         "shipper-bad-sink-uid",
     );
     recorded(
-        SINK,
+        *SINK,
         &["--dir", "D", "--socket", "S", "--socket-gid", "x"],
         "sink-bad-socket-gid",
     );
     recorded(
-        STORE,
+        *STORE,
         &[
             "--seed-file",
             "seed",
@@ -124,7 +144,7 @@ fn a_bad_number_prints_the_recorded_bytes() {
 #[test]
 fn the_checkpoint_store_prints_its_key_before_the_usage_line() {
     recorded(
-        STORE,
+        *STORE,
         &["--seed-file", "seed"],
         "checkpoint-store-seed-only",
     );
@@ -132,7 +152,7 @@ fn the_checkpoint_store_prints_its_key_before_the_usage_line() {
 
 #[test]
 fn the_verifier_with_no_arguments_panics_naming_the_seed_file() {
-    let out = run::<&str>(VERIFIER, &[]);
+    let out = run::<&str>(*VERIFIER, &[]);
     assert_eq!(out.status.code(), Some(101));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.lines().any(|l| l == "missing --seed-file"), "{err}");
@@ -140,7 +160,7 @@ fn the_verifier_with_no_arguments_panics_naming_the_seed_file() {
 
 #[test]
 fn an_argument_that_is_not_utf8_is_named_by_position_and_not_printed() {
-    for bin in [SHIPPER, SINK, VERIFIER, STORE] {
+    for bin in [*SHIPPER, *SINK, *VERIFIER, *STORE] {
         let out = run(bin, &[OsStr::from_bytes(b"zq\xffzq")]);
         assert_eq!(out.status.code(), Some(101), "{}", bin.0);
         let err = String::from_utf8_lossy(&out.stderr);
@@ -151,7 +171,7 @@ fn an_argument_that_is_not_utf8_is_named_by_position_and_not_printed() {
 
 /// The Rust files of `dir`, as name and text without comment lines.
 fn sources(dir: &str) -> Vec<(String, String)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+    let dir = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join(dir);
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())

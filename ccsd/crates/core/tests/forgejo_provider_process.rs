@@ -450,7 +450,7 @@ impl Core {
 
     /// What `ccsd-ctl provider leases` prints.
     fn leases(&self) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
             .arg("--socket")
             .arg(&self.socket)
             .args(["provider", "leases"])
@@ -798,30 +798,34 @@ impl Drop for Broker {
 
 fn start_broker(core: &Core, f: &Forge, admin_file: &std::path::Path, secs: u64) -> Broker {
     let ca = f.dir.join("ca.pem");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-provider-broker"))
-        .arg("--core-socket")
-        .arg(&core.socket)
-        .args(["--broker-uid", &me().to_string()])
-        .args(["--session-id", &hex(&core.session)])
-        .args(["--incarnation-id", &hex(&INCARNATION)])
-        .args(["--path", PATH])
-        .args(["--forgejo-user", &f.user])
-        .arg("--forgejo-admin-file")
-        .arg(admin_file)
-        .args(["--api-addr", &f.addr.to_string()])
-        .arg("--api-tls-ca")
-        .arg(&ca)
-        .args(["--api-tls-name", TLS_NAME])
-        .args(["--scope", SCOPE, "--allowed-scope", SCOPE])
-        .args(["--destination", "forgejo.test"])
-        .args(["--upstream-lifetime-secs", &secs.to_string()])
-        .args(["--poll-ms", "100"])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-provider-broker")
+            .unwrap()
+            .leak(),
+    )
+    .arg("--core-socket")
+    .arg(&core.socket)
+    .args(["--broker-uid", &me().to_string()])
+    .args(["--session-id", &hex(&core.session)])
+    .args(["--incarnation-id", &hex(&INCARNATION)])
+    .args(["--path", PATH])
+    .args(["--forgejo-user", &f.user])
+    .arg("--forgejo-admin-file")
+    .arg(admin_file)
+    .args(["--api-addr", &f.addr.to_string()])
+    .arg("--api-tls-ca")
+    .arg(&ca)
+    .args(["--api-tls-name", TLS_NAME])
+    .args(["--scope", SCOPE, "--allowed-scope", SCOPE])
+    .args(["--destination", "forgejo.test"])
+    .args(["--upstream-lifetime-secs", &secs.to_string()])
+    .args(["--poll-ms", "100"])
+    .env_clear()
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
     let log = Arc::new(Mutex::new(String::new()));
     let mut reader = BufReader::new(child.stderr.take().unwrap());
     let sink = Arc::clone(&log);

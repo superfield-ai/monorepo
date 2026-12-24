@@ -39,7 +39,7 @@ const FROZEN_VERDICT_VECTORS: [&str; 7] = [
 fn repo_root() -> PathBuf {
     // chord-server-rs/Cargo.toml's directory is CARGO_MANIFEST_DIR; the repo
     // root is its parent.
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .parent()
         .expect("chord-server-rs must live directly under the repo root")
         .to_path_buf()

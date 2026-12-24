@@ -107,7 +107,7 @@ fn source_refusal(file: &str, text: &str, shipped: bool) -> Result<(), String> {
 }
 
 fn manifest_dir() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
 }
 
 fn cargo() -> String {

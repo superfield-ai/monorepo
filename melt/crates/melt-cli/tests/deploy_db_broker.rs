@@ -37,9 +37,21 @@ const SOCKET: u16 = 6551;
 fn probe_binary() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/db_probe.rs");
-        let out_dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("db-probe-{}", std::process::id()));
+        let src = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
+            .join("tests/fixtures/db_probe.rs");
+        let out_dir = Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join(format!("db-probe-{}", std::process::id()));
         fs::create_dir_all(&out_dir).unwrap();
         let out = out_dir.join("probe");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -109,13 +121,25 @@ struct Run {
 }
 
 fn runs_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("melt-deploy-db")
+    PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("melt-deploy-db")
 }
 
 fn stop_run(dir: &Path) {
     let file = dir.join("src/deploy.yaml");
     if file.exists() {
-        let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let _ = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["deploy", "stop"])
             .arg(&file)
             .env("XDG_CACHE_HOME", dir.join("cache"))
@@ -166,7 +190,7 @@ impl Site {
     fn deploy(&self, spec: &str) -> Run {
         let file = self.dir.join("src/deploy.yaml");
         fs::write(&file, spec).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("deploy")
             .arg(&file)
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
@@ -217,7 +241,7 @@ impl Host {
             ],
         );
         let keys_out = dir.join("host");
-        let mut init = Command::new(env!("CARGO_BIN_EXE_melt"))
+        let mut init = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("init-host")
             .args(admin_brokers.args())
             .arg("--out")

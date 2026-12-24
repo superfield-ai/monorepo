@@ -39,11 +39,15 @@ fn row_of(line: &str) -> LogRow {
 
 #[test]
 fn the_collectors_error_line_conforms() {
-    let out = Command::new(env!("CARGO_BIN_EXE_melt-collector"))
-        .arg("bogus")
-        .env_remove("MELT_COLLECTOR_RETENTION")
-        .output()
-        .unwrap();
+    let out = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_melt-collector")
+            .unwrap()
+            .leak(),
+    )
+    .arg("bogus")
+    .env_remove("MELT_COLLECTOR_RETENTION")
+    .output()
+    .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let text = String::from_utf8(out.stdout).unwrap();
     let line = text.lines().next().expect("one line");

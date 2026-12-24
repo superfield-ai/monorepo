@@ -178,7 +178,7 @@ fn init_host_stores_every_role_password_on_a_ccsd_with_the_seal_service_and_no_k
         .map(|(db, ep)| keep_broker(&sock, &upstream, &ep.0, ADMIN_PATH, USER, db))
         .collect();
     let keys_out = out_dir.0.join("host");
-    let mut init = Command::new(env!("CARGO_BIN_EXE_melt"));
+    let mut init = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
     init.arg("init-host")
         .arg("--out")
         .arg(&keys_out)

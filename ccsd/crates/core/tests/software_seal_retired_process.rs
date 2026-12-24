@@ -105,7 +105,7 @@ impl Env {
     /// otherwise, with `extra` naming the seal (or not).
     fn command(&self, id: Option<[u8; 16]>, extra: &[&str]) -> Command {
         let uid = me().to_string();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(self.sock())
             .args(["--allow-uid", &uid, "--admin", &uid, "--store"])
@@ -218,15 +218,19 @@ struct Service(Child);
 
 impl Service {
     fn start(e: &Env) -> Service {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-seal-service"))
-            .arg("--dir")
-            .arg(e.seal_dir())
-            .arg("--socket")
-            .arg(e.seal_sock())
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = Command::new(
+            &*std::env::var("CARGO_BIN_EXE_ccsd-seal-service")
+                .unwrap()
+                .leak(),
+        )
+        .arg("--dir")
+        .arg(e.seal_dir())
+        .arg("--socket")
+        .arg(e.seal_sock())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
         let start = Instant::now();
         while !e.seal_sock().exists() {
             if let Some(s) = child.try_wait().unwrap() {
@@ -320,7 +324,7 @@ fn private_store(e: &Env) {
 
 /// `ccsd-ctl` against core's socket: success and its output.
 fn ctl(e: &Env, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let out = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .arg("--socket")
         .arg(e.sock())
         .args(args)
@@ -519,7 +523,7 @@ fn default_ccsd() -> PathBuf {
             "--target-dir",
         ])
         .arg(target.join("default-ccsd"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .current_dir(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .stderr(Stdio::inherit())
         .output()
         .expect("run cargo build for ccsd");
@@ -539,8 +543,15 @@ fn default_ccsd() -> PathBuf {
 
 #[test]
 fn the_default_build_has_no_software_seal() {
-    let manifest =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let manifest = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/Cargo.toml"
+        )
+        .leak(),
+    )
+    .unwrap();
     // The default feature set holds no test-software-seal.
     let features = manifest.split("[features]").nth(1).expect("[features]");
     let features = features.split("\n[").next().unwrap();
@@ -567,10 +578,14 @@ fn the_default_build_has_no_software_seal() {
     );
     // The release build's feature list: `repro-build.sh` builds the bins with
     // no feature at all.
-    let repro = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../scripts/repro-build.sh"
-    ))
+    let repro = std::fs::read_to_string(
+        &*format!(
+            "{}{}",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap(),
+            "/../../scripts/repro-build.sh"
+        )
+        .leak(),
+    )
     .unwrap();
     let builds: Vec<_> = repro
         .lines()

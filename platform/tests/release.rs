@@ -95,7 +95,11 @@ impl Drop for Api {
 
 /// The server binds a port the kernel picks, and defaults its public origin to that address.
 fn platform(release_dir: Option<&Path>, data: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_superfield-platform")
+            .unwrap()
+            .leak(),
+    );
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_BIND", "127.0.0.1:0")
         .env("PLATFORM_DATA_DIR", data)
@@ -420,7 +424,7 @@ fn the_release_tool_refuses_a_handed_artifact() {
     let out = Dir::new("out");
     let o = release_command(&repo.0, "0.0.1", &k, &out.join("r"))
         .arg("--artifact")
-        .arg(env!("CARGO_BIN_EXE_sf"))
+        .arg(&*std::env::var("CARGO_BIN_EXE_sf").unwrap().leak())
         .output()
         .unwrap();
     refused(&o, "--artifact is refused");

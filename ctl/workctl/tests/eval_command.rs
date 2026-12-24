@@ -16,15 +16,26 @@ use std::process::{Command, Output};
 const MANIFEST: &str = include_str!("../../crates/eval/tests/fixtures/manifest.json");
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("eval-cmd-{name}-{}", std::process::id()));
+    let dir = PathBuf::from(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join(format!("eval-cmd-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 fn workctl(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_workctl"))
+    Command::new(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
         .current_dir(cwd)
         .env_remove("FORGECTL_AGENT")
         .args(["--db"])
@@ -370,7 +381,7 @@ fn eval_shows_in_help_and_its_subcommands_parse() {
         assert!(text.contains(sub), "{text}");
     }
     // `--version` still means the binary's version, not a field of eval.
-    let v = Command::new(env!("CARGO_BIN_EXE_workctl"))
+    let v = Command::new(&*std::env::var("CARGO_BIN_EXE_workctl").unwrap().leak())
         .arg("--version")
         .output()
         .unwrap();

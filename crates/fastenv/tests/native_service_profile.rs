@@ -59,9 +59,20 @@ fn launcher() -> Launcher {
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn scratch(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("native-service-profile")
-        .join(format!("{name}-{}", std::process::id()));
+    let d = Path::new(
+        &*std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+            .leak(),
+    )
+    .join("native-service-profile")
+    .join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -72,7 +83,19 @@ fn scratch(name: &str) -> PathBuf {
 fn recorded_dir() -> PathBuf {
     match std::env::var_os("FASTENV_PROFILE_EVIDENCE_DIR") {
         Some(p) => PathBuf::from(p),
-        None => Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-service-profile"),
+        None => Path::new(
+            &*std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("tmp")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
+        )
+        .join("native-service-profile"),
     }
 }
 
@@ -84,7 +107,11 @@ fn options(integrations: Integrations) -> NativeOptions {
             integrations,
         },
         workload: Workload::default(),
-        client: Some(PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client"))),
+        client: Some(PathBuf::from(
+            &*std::env::var("CARGO_BIN_EXE_fastenv-line-client")
+                .unwrap()
+                .leak(),
+        )),
         authorized_image: None,
     }
 }
@@ -97,7 +124,11 @@ fn start_full() -> Option<NativeHarness> {
         launcher(),
         parent(),
         scratch("volumes"),
-        PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client")),
+        PathBuf::from(
+            &*std::env::var("CARGO_BIN_EXE_fastenv-line-client")
+                .unwrap()
+                .leak(),
+        ),
     );
     match NativeHarness::start_integrated(&opts, Integrated::native_service()) {
         Ok(h) => Some(h),

@@ -204,7 +204,7 @@ impl Drop for Proc {
 }
 
 fn ctl_cmd(args: &[&str], stdin: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+    let mut child = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd-ctl").unwrap().leak())
         .args(args)
         .env_clear()
         .stdin(Stdio::piped())
@@ -261,13 +261,17 @@ fn policy_json(id: &[u8; 16]) -> String {
 }
 
 fn start_ccsd(sock: &Path, args: &[String]) -> Proc {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+    let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
     cmd.arg("--socket").arg(sock).args(args);
     Proc::spawn(cmd, Some("listening on"))
 }
 
 fn spawn_broker(sock: &Path, provider: SocketAddr) -> Proc {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd-provider-broker"));
+    let mut cmd = Command::new(
+        &*std::env::var("CARGO_BIN_EXE_ccsd-provider-broker")
+            .unwrap()
+            .leak(),
+    );
     cmd.arg("--core-socket")
         .arg(sock)
         .arg("--broker-uid")
@@ -561,7 +565,7 @@ fn the_daemon_refuses_a_bad_schedule_flag_at_start_naming_it() {
     let dir = private_dir();
     let f = dir.path().join("s.json");
     let run = |extra: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_ccsd").unwrap().leak());
         cmd.arg("--socket")
             .arg(dir.path().join("x.sock"))
             .args(["--allow-uid", &me().to_string()])

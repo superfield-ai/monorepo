@@ -160,7 +160,7 @@ fn host() -> &'static Host {
             socket: format!("{GOOD}/sock/core.sock").into(),
         };
         // Another owner and a mode that is too open, so the plan's own lines are what put them right.
-        let built = env!("CARGO_BIN_EXE_melt");
+        let built = &*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak();
         root(
             "install",
             &["-o", "1234", "-g", "1234", "-m", "0775", built, MELT],
