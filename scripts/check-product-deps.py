@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Fail when a Cargo path dependency crosses a product boundary without permission.
 
-A product is a top-level directory. A crate under crates/ belongs to the product
+A product is a top-level directory. A package at the root of that directory belongs
+to it too. The repository root is "core". A crate under crates/ belongs to the product
 that the [crates] table of scripts/product-deps.toml names for it. Every crate
 directory under crates/ must be named there.
 
@@ -29,13 +30,16 @@ def rel_parts(root, path):
 
 
 def product_of(root, path, crate_map):
+    """The product of a manifest or of a package's directory. Both spellings of one package give one answer."""
+    if os.path.basename(path) == "Cargo.toml":
+        path = os.path.dirname(path)
     parts = rel_parts(root, path)
     if parts is None:
         return None
-    if len(parts) == 1:
+    if parts == [os.curdir]:
         return "core"
     if parts[0] == CRATES:
-        return crate_map.get(parts[1], "core")
+        return crate_map.get(parts[1], "core") if len(parts) > 1 else "core"
     return parts[0]
 
 

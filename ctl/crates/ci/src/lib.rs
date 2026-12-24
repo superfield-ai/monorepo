@@ -18,6 +18,8 @@ pub mod exec;
 pub mod fan_out_host;
 pub mod flake_audit;
 pub mod gates;
+// Hero Pass candidate of the forge plan (inert; see docs/prototypes/forge-hero-pass/README.md).
+pub mod hosted_plan_adapter;
 pub mod job_evidence_producer;
 pub mod job_evidence_writer;
 pub mod lazy_spawn;
@@ -25,6 +27,7 @@ pub mod log;
 pub mod manifest;
 pub mod platform_executor;
 pub mod prefetch;
+pub mod project_sessions;
 pub mod receipt_producer;
 pub mod run_measures;
 pub mod rustc_cache;

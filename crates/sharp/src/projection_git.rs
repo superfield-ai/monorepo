@@ -44,6 +44,10 @@ pub const CONFLICT_NOTES: &str = "refs/notes/sharp/conflict";
 /// Per term id: the resolved blob (§4, §6.1).
 pub const RESOLUTION_NOTES: &str = "refs/notes/sharp/resolutions";
 
+/// Per resolved blob: the blob itself. A memo only names its blob in JSON, which git does not follow, so this
+/// ref is what keeps the answer from `git gc`.
+pub const RESOLVED_BLOBS: &str = "refs/notes/sharp/resolved";
+
 const ABOUT: &str = "Speculative merge of a branch over a target: clean or dilemma with terms (§6)";
 
 /// One unresolved path of a projection (§6.1 "term").
@@ -239,9 +243,62 @@ pub fn memo_get(repo: &Repo, term: &str) -> Result<Option<ObjectId>, SharpError>
 
 /// Record `blob` as the resolution of `term`.
 pub fn memo_set(repo: &Repo, term: &str, blob: ObjectId, mode: &str) -> Result<(), SharpError> {
-    let key = term_key(repo, term)?;
     let body = json!({ "term": term, "blob": blob, "mode": mode });
-    gitlib::notes_set(repo, RESOLUTION_NOTES, key, &serde_json::to_vec(&body)?)
+    memo_write(repo, term, blob, body, false)
+}
+
+/// Record `blob` as the answer to `term`, with who gave it. The answer that is there already is not written again.
+pub fn memo_answer(
+    repo: &Repo,
+    term: &str,
+    blob: ObjectId,
+    answered_by: &str,
+) -> Result<(), SharpError> {
+    let bytes = gitlib::read_blob(repo, blob)?;
+    gitlib::notes_update(repo, RESOLVED_BLOBS, blob, |there| {
+        Ok(there.is_none().then(|| bytes.clone()))
+    })?;
+    let body = json!({ "term": term, "blob": blob, "answered_by": answered_by });
+    memo_write(repo, term, blob, body, true)?;
+    drop_projections(repo)
+}
+
+/// Write one resolution record. History only grows (`docs/git-backed-design.md` §2.4): a record with another blob
+/// supersedes the one there and names it, and the older record stays in the history of [`RESOLUTION_NOTES`].
+fn memo_write(
+    repo: &Repo,
+    term: &str,
+    blob: ObjectId,
+    body: Value,
+    once: bool,
+) -> Result<(), SharpError> {
+    let key = term_key(repo, term)?;
+    gitlib::notes_update(repo, RESOLUTION_NOTES, key, |there| {
+        let mut body = body.clone();
+        if let Some((record, bytes)) = there {
+            let old: Value = serde_json::from_slice(bytes)?;
+            if old["blob"] != json!(blob) {
+                body["supersedes"] = json!({ "record": record, "blob": old["blob"] });
+            } else if once {
+                return Ok(None);
+            } else if let Some(earlier) = old.get("supersedes") {
+                body["supersedes"] = earlier.clone();
+            }
+        }
+        Ok(Some(serde_json::to_vec(&body)?))
+    })
+    .map(|_| ())
+}
+
+/// Delete every stored projection. Each is a cache of a merge, and an answer is an input of that merge.
+fn drop_projections(repo: &Repo) -> Result<(), SharpError> {
+    for (name, commit) in gitlib::list_refs(repo, PROJECTION_PREFIX)? {
+        match gitlib::delete_ref_cas(repo, &name, commit) {
+            Ok(()) | Err(SharpError::RefCasFailed { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// The conflict note of a projection commit.
@@ -282,47 +339,13 @@ pub fn compute_with(
     let theirs = gitlib::read_commit(repo, target_tip)?;
     let (ours_tree, theirs_tree) = (ours.tree, theirs.tree);
 
-    // 1. merge base
-    let base = gitlib::merge_base(repo, branch_tip, target_tip)?;
-    let base_tree = match base {
-        Some(b) => Some(gitlib::read_commit(repo, b)?.tree),
-        None => None,
-    };
-
-    // 2. tree merge, 3. + 4. the ladder, then memos, per conflicted path
-    let (mut tree, mut terms) = merge_with_ladder(repo, base_tree, ours_tree, theirs_tree)?;
-
-    // A changeset fission deferred (§12) is a conflicted commit: its note
-    // holds the terms it could not settle. The branch inherits them until a
-    // memo (a `resolve` on this branch) settles each one.
-    // A later changeset on the branch that rewrote the path settles it too.
-    let mut inherited: Vec<(String, String, ObjectId)> = Vec::new();
-    let mut rewritten: std::collections::BTreeSet<String> = Default::default();
-    for c in gitlib::rev_walk(repo, &[branch_tip], &[target_tip])? {
-        let Some(note) = load_note(repo, c)? else {
-            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
-            continue;
-        };
-        if note.status != "deferred" {
-            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
-            continue;
-        }
-        for t in note.terms {
-            if terms.iter().any(|x| x.path == t.path) || rewritten.contains(&t.path) {
-                continue;
-            }
-            match memo_get(repo, &t.term)? {
-                Some(blob) => {
-                    let mode = t.ours_mode.clone().unwrap_or_else(|| "100644".into());
-                    inherited.push((t.path.clone(), mode, blob));
-                }
-                None => terms.push(t),
-            }
-        }
-    }
-    if !inherited.is_empty() {
-        tree = gitlib::edit_tree(repo, Some(tree), &inherited, &[])?;
-    }
+    // 1. to 4.: the merge base, the tree merge, the ladder and the memos
+    let TipMerge {
+        base,
+        base_tree,
+        tree,
+        mut terms,
+    } = merge_tips(repo, &ours, &theirs)?;
 
     // The honesty rule (§6.2 item 8): a tree the gate refuses is a dilemma.
     let mut gated_at = None;
@@ -405,6 +428,71 @@ pub fn compute_with(
         commit,
         tree,
         note,
+    })
+}
+
+/// Steps 1 to 4 of §6 over two commits.
+pub(crate) struct TipMerge {
+    pub base: Option<ObjectId>,
+    pub base_tree: Option<ObjectId>,
+    pub tree: ObjectId,
+    pub terms: Vec<Term>,
+}
+
+/// Merge the branch commit `ours` over the target commit `theirs`, with no gate, no commit and no ref.
+/// [`compute_with`] and [`crate::forge::compose_candidate`] both stand on it, so a queue candidate and a
+/// projection give one conflict one term id.
+pub(crate) fn merge_tips(
+    repo: &Repo,
+    ours: &gitlib::Commit,
+    theirs: &gitlib::Commit,
+) -> Result<TipMerge, SharpError> {
+    // 1. merge base
+    let base = gitlib::merge_base(repo, ours.id, theirs.id)?;
+    let base_tree = match base {
+        Some(b) => Some(gitlib::read_commit(repo, b)?.tree),
+        None => None,
+    };
+
+    // 2. tree merge, 3. + 4. the ladder, then memos, per conflicted path
+    let (mut tree, mut terms) = merge_with_ladder(repo, base_tree, ours.tree, theirs.tree)?;
+
+    // A changeset fission deferred (§12) is a conflicted commit: its note
+    // holds the terms it could not settle. The branch inherits them until a
+    // memo (a `resolve` on this branch) settles each one.
+    // A later changeset on the branch that rewrote the path settles it too.
+    let mut inherited: Vec<(String, String, ObjectId)> = Vec::new();
+    let mut rewritten: std::collections::BTreeSet<String> = Default::default();
+    for c in gitlib::rev_walk(repo, &[ours.id], &[theirs.id])? {
+        let Some(note) = load_note(repo, c)? else {
+            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
+            continue;
+        };
+        if note.status != "deferred" {
+            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
+            continue;
+        }
+        for t in note.terms {
+            if terms.iter().any(|x| x.path == t.path) || rewritten.contains(&t.path) {
+                continue;
+            }
+            match memo_get(repo, &t.term)? {
+                Some(blob) => {
+                    let mode = t.ours_mode.clone().unwrap_or_else(|| "100644".into());
+                    inherited.push((t.path.clone(), mode, blob));
+                }
+                None => terms.push(t),
+            }
+        }
+    }
+    if !inherited.is_empty() {
+        tree = gitlib::edit_tree(repo, Some(tree), &inherited, &[])?;
+    }
+    Ok(TipMerge {
+        base,
+        base_tree,
+        tree,
+        terms,
     })
 }
 
@@ -690,7 +778,7 @@ fn resource_terms(
 }
 
 /// A term for `path` from the three trees.
-fn path_term(
+pub(crate) fn path_term(
     repo: &Repo,
     path: &str,
     base_tree: ObjectId,
@@ -750,10 +838,26 @@ fn honesty_terms(
         return Ok((Vec::new(), None));
     }
     // The branch alone must pass, or the breakage is its own.
-    let alone = crate::land::gate_with(repo, ours_tree, trunk, runner)?;
+    let alone = crate::land::gate_alone(repo, ours_tree, trunk, runner)?;
     if !alone.passed() {
         return Ok((Vec::new(), None));
     }
+    let why = "refused the merged tree; the branch alone passes";
+    let terms = gate_terms(repo, &report, why, tree, ours_tree, theirs_tree, s)?;
+    Ok((terms, None))
+}
+
+/// The terms of a merged `tree` the gate refused: one for each file its output names, else for each path both
+/// sides changed, else for each path our side changed.
+pub(crate) fn gate_terms(
+    repo: &Repo,
+    report: &crate::land::GateReport,
+    why: &str,
+    tree: ObjectId,
+    ours_tree: ObjectId,
+    theirs_tree: ObjectId,
+    s: &Sides,
+) -> Result<Vec<Term>, SharpError> {
     let output = format!(
         "{}\n{}",
         report.stdout.as_deref().unwrap_or(""),
@@ -790,7 +894,7 @@ fn honesty_terms(
         }
     }
     let detail = format!(
-        "gate {} refused the merged tree; the branch alone passes\n{}",
+        "gate {} {why}\n{}",
         report
             .command
             .as_ref()
@@ -805,7 +909,7 @@ fn honesty_terms(
         t.merged = gitlib::tree_lookup(repo, tree, &p)?.map(|e| e.id);
         out.push(t);
     }
-    Ok((out, None))
+    Ok(out)
 }
 
 /// Rewrite the conflict note of a projection commit with `gated_at` set:

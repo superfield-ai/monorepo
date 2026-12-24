@@ -25,11 +25,27 @@ fn default_config_path() -> Result<PathBuf, String> {
 }
 
 fn main() -> ExitCode {
+    // Only the closed-account install makes a link of this name (`forge_flowd::git_apart`).
+    if forge_flowd::git_apart::called_as_git() {
+        return forge_flowd::git_apart::relay();
+    }
     // `flowd-tenant-isolation-and-merge-lock-leak`: a parent's `flock(1)` lock
     // is an inherited descriptor. flowd serves several consumers and outlives
     // the process that started it, so it must hold nothing it did not open.
     // First thing, before this process opens a descriptor of its own.
-    forge_core::inherited_fds::close_inherited_fds();
+    // The closed-account profile's receipt key is the one descriptor systemd may hand over
+    // (`forge_flowd::closed_account`). No other start has one.
+    let mut handed_key = match forge_flowd::closed_account::take_handed_key() {
+        Ok(handed) => handed,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match &handed_key {
+        Some(key) => forge_core::inherited_fds::close_inherited_fds_except(key.raw_fd()),
+        None => forge_core::inherited_fds::close_inherited_fds(),
+    }
     let startup_start = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -63,6 +79,41 @@ fn main() -> ExitCode {
     // Local disk only, root or the flowd account; never a network method.
     if args.first().map(|s| s.as_str()) == Some("bootstrap") {
         return bootstrap_command(&args[1..]);
+    }
+
+    // `flowd receipt-key new --out <path>`: root makes the closed-account profile's key (`daemon.md` §9.5).
+    if args.first().map(|s| s.as_str()) == Some("receipt-key") {
+        let [_, verb, flag, out] = &args[..] else {
+            eprintln!("Usage: flowd receipt-key new --out <path>");
+            return ExitCode::FAILURE;
+        };
+        if verb != "new" || flag != "--out" {
+            eprintln!("Usage: flowd receipt-key new --out <path>");
+            return ExitCode::FAILURE;
+        }
+        return match forge_flowd::closed_account::new_key_file(std::path::Path::new(out)) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("flowd receipt-key: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // `flowd git-helper`: git for the closed-account profile, in a unit with no Docker group (`daemon.md` §9.5).
+    if args.first().map(|s| s.as_str()) == Some("git-helper") {
+        return match forge_flowd::git_apart::serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("flowd git-helper: {message}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // `--version`/`--help` are answered before anything touches the config.
@@ -137,6 +188,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    let closed_account = config.closed_account.clone();
+    if closed_account.is_some() != handed_key.is_some() {
+        eprintln!(
+            "flowd: refusing to start: key_custody: `closed_account:` in config.yaml and the key descriptor from \
+             systemd (OpenFile=) come together, and here is only one of them"
+        );
+        return ExitCode::FAILURE;
+    }
 
     // Which flowd this is, for the `flowd.instance` label every container
     // spawned below carries and startup reconciliation filters on — pinned
@@ -214,19 +274,23 @@ fn main() -> ExitCode {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| config.socket.with_file_name(""));
-    forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
-
-    let entries = match real_paths(
-        &config_path,
-        &config.cache_root,
-        &config.run_root,
-        &config.log_root,
-        &config.secret_grants,
-    ) {
-        Ok(entries) => entries,
-        Err(message) => {
-            eprintln!("flowd: refusing to start: {message}");
-            return ExitCode::FAILURE;
+    // The closed-account profile has no clients group and other owners: `closed_account::qualify` checks its paths.
+    let entries = if closed_account.is_some() {
+        Vec::new()
+    } else {
+        forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
+        match real_paths(
+            &config_path,
+            &config.cache_root,
+            &config.run_root,
+            &config.log_root,
+            &config.secret_grants,
+        ) {
+            Ok(entries) => entries,
+            Err(message) => {
+                eprintln!("flowd: refusing to start: {message}");
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -241,16 +305,47 @@ fn main() -> ExitCode {
     // `config.yaml`'s `profile:` label. One line names the result and, for
     // developer, every protected check that failed. A config that *declares*
     // protected and does not qualify is refused rather than downgraded.
-    let qualification =
-        forge_flowd::profile::qualify_real(&config_path, &config.run_root, &config.socket);
-    eprintln!("{}", qualification.diagnostic_line());
-    let install_profile = qualification.profile;
+    let install_profile = if let (Some(closed), Some(key)) = (&closed_account, &handed_key) {
+        use forge_flowd::closed_account::{qualify, PROFILE_NAME, RECEIPT_PROFILE};
+        let checks = qualify(&config, closed, &config_path, key);
+        let failed: Vec<String> = checks
+            .iter()
+            .filter_map(|c| Some(format!("{}: {}", c.name, c.failure.as_ref()?)))
+            .collect();
+        if !failed.is_empty() {
+            eprintln!(
+                "flowd: refusing to start: config.yaml declares `closed_account` but this install is not \
+                 {PROFILE_NAME}: {}",
+                failed.join("; ")
+            );
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "flowd: install profile: {PROFILE_NAME} ({} checks passed; a verifier takes its receipts only from a key \
+             it names for this profile)",
+            checks.len()
+        );
+        RECEIPT_PROFILE
+    } else {
+        let qualification =
+            forge_flowd::profile::qualify_real(&config_path, &config.run_root, &config.socket);
+        eprintln!("{}", qualification.diagnostic_line());
+        qualification.profile
+    };
     if config.profile == Some(forge_flowd_protocol::InstallProfile::Protected)
         && install_profile != forge_flowd_protocol::InstallProfile::Protected
     {
         eprintln!(
             "flowd: refusing to start: config.yaml declares `profile: protected` but this \
              install did not qualify as protected (see the failed checks above)"
+        );
+        return ExitCode::FAILURE;
+    }
+    // The `closed_account` block is that profile's one declaration, and it stands beside no `profile:`.
+    if config.profile == Some(forge_flowd_protocol::InstallProfile::ProtectedClosedAccount) {
+        eprintln!(
+            "flowd: refusing to start: config.yaml declares `profile: protected-closed-account`; that profile is \
+             declared by a `closed_account:` block"
         );
         return ExitCode::FAILURE;
     }
@@ -270,9 +365,98 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // `step_runtime: {kind: fastenv_exec}` (PROTOTYPE ONLY, `forge_flowd::step_fastenv`): attempt steps run through
+    // the `fastenv` program. A receipt of such a run must never read as protected, so only a `developer` install
+    // may select it, and the program's own probe must pass before flowd serves anything.
+    let fastenv_runner = match &config.step_runtime {
+        forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
+        forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec {
+            program,
+            root,
+            step_seconds,
+            read_records,
+            build_store,
+            profile,
+            sharp_selection,
+        } => {
+            if let Some(selection) = sharp_selection {
+                let toolchain_ok = selection
+                    .toolchain
+                    .as_ref()
+                    .is_none_or(|t| t.join("bin").is_dir());
+                if !selection.program.is_file() || !toolchain_ok {
+                    eprintln!(
+                        "flowd: refusing to start: step_runtime.sharp_selection needs the program {} and, when it \
+                         names one, a toolchain folder with a bin folder",
+                        selection.program.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                eprintln!(
+                    "flowd: PROTOTYPE ONLY: a run that names a trunk commit runs `{} ci-trace` before its first \
+                     step, and a step with `select: rust-tests` runs the selected tests or is left out",
+                    selection.program.display()
+                );
+            }
+            if let Some(store) = build_store {
+                if !store.wrapper.is_file() || !store.root.is_dir() {
+                    eprintln!(
+                        "flowd: refusing to start: step_runtime.build_store needs the folder {} and the program {}",
+                        store.root.display(),
+                        store.wrapper.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                eprintln!(
+                    "flowd: PROTOTYPE ONLY: every step borrows its owner's store of compiled crates under {} \
+                     read-only, and writes one of its own (at most {} bytes)",
+                    store.root.display(),
+                    store.job_budget_bytes
+                );
+            }
+            if install_profile != forge_flowd_protocol::InstallProfile::Developer {
+                eprintln!(
+                    "flowd: refusing to start: `step_runtime: fastenv_exec` is for a developer install only, and \
+                     this install is {}. FastEnv CI is not at parity with Docker.",
+                    install_profile.as_str()
+                );
+                return ExitCode::FAILURE;
+            }
+            let runner = forge_flowd::step_fastenv::FastenvStepRunner::new(
+                program.clone(),
+                root.clone(),
+                config.run_root.clone(),
+                *step_seconds,
+            )
+            .with_read_records(*read_records)
+            .with_profile(profile.clone());
+            if let Some(profile) = profile {
+                eprintln!(
+                    "flowd: PROTOTYPE ONLY: every step runs under FastEnv's profile `{}`: at most {} bytes on disk \
+                     (observed, not hard), {} seconds of CPU time and {} seconds",
+                    profile.name, profile.disk_bytes, profile.cpu_seconds, step_seconds
+                );
+            }
+            match runner.probe() {
+                Ok(said) => eprintln!(
+                    "flowd: PROTOTYPE ONLY: attempt steps run through `{} exec` (data root {}), not Docker: {said}",
+                    program.display(),
+                    root.display()
+                ),
+                Err(why) => {
+                    eprintln!("flowd: refusing to start: step_runtime fastenv_exec: {why}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            Some(std::sync::Arc::new(runner))
+        }
+    };
     {
         use forge_flowd::execution::AttemptStepRuntime;
-        let capabilities = forge_flowd::execution::ConfinedStepRunner.capabilities();
+        let capabilities = match &fastenv_runner {
+            Some(runner) => runner.capabilities(),
+            None => forge_flowd::execution::ConfinedStepRunner.capabilities(),
+        };
         eprintln!(
             "flowd: execution profiles {}; runtime enforces pids-limit={} storage-quota={} ({})",
             execution_profiles.names().join(", "),
@@ -288,7 +472,15 @@ fn main() -> ExitCode {
         let consumers_by_profile = forge_flowd::config::load_policy_config(&policy_path)
             .ok()
             .map(|policy| {
-                policy.projects.into_iter().fold(
+                // Hosted projects (owner decision 21, `forge_flowd::hosted_projects`): the template is a consumer
+                // of its profile too, on behalf of every project admitted later. Compile only, untested.
+                let hosted = policy.hosted_projects.as_ref().map(|rule| {
+                    (
+                        rule.template.execution_profile().to_string(),
+                        "hosted_projects.template".to_string(),
+                    )
+                });
+                let mut by_profile = policy.projects.into_iter().fold(
                     std::collections::HashMap::<String, Vec<String>>::new(),
                     |mut by_profile, project| {
                         by_profile
@@ -297,7 +489,11 @@ fn main() -> ExitCode {
                             .push(project.project_id);
                         by_profile
                     },
-                )
+                );
+                if let Some((profile, consumer)) = hosted {
+                    by_profile.entry(profile).or_default().push(consumer);
+                }
+                by_profile
             })
             .unwrap_or_default();
         for name in execution_profiles.names() {
@@ -511,6 +707,27 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+
+    // Orphans are gone now, so every process left at this uid must be explained.
+    let protection = match &closed_account {
+        Some(closed) => {
+            let guard = std::sync::Arc::new(forge_flowd::closed_account::ProtectionGuard::new(
+                closed,
+                &live_attempts,
+            ));
+            let watched = guard.check_now().and_then(|()| {
+                guard
+                    .watch()
+                    .map_err(|e| format!("no scanning thread: {e}"))
+            });
+            if let Err(message) = watched {
+                eprintln!("flowd: refusing to start: {message}");
+                return ExitCode::FAILURE;
+            }
+            Some(guard)
+        }
+        None => None,
+    };
 
     eprintln!("{}", startup.step("orphan_reconcile"));
     // `ci-ephemeral-target-partitions`: per-run build directories under flowd's
@@ -737,6 +954,17 @@ fn main() -> ExitCode {
     // under the install profile's key custody path and never shared with
     // the TLS key or the push credential. Only a `Succeeded` attempt is
     // ever signed with it (`receipt::ReceiptKey::sign_attempt`).
+    let mut receipt_key_from_systemd = None;
+    if let Some(key) = handed_key.take() {
+        let others: Vec<&std::path::Path> = config.tls_key.as_deref().into_iter().collect();
+        match key.into_key(&installation, &others) {
+            Ok(key) => receipt_key_from_systemd = Some(key),
+            Err(message) => {
+                eprintln!("flowd: refusing to start: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let receipt_key_path = config
         .receipt_key
         .clone()
@@ -751,12 +979,25 @@ fn main() -> ExitCode {
         eprintln!("flowd: refusing to start: {message}");
         return ExitCode::FAILURE;
     }
-    let receipt_key = match forge_flowd::receipt::ReceiptKey::load_or_generate(
-        &receipt_key_path,
-        None,
-        installation.clone(),
-    ) {
-        Ok((key, created)) => {
+    let loaded_key = match receipt_key_from_systemd {
+        Some(key) => {
+            eprintln!(
+                "flowd: receipt key {} from systemd (public key {})",
+                key.key_id(),
+                key.public_key_hex()
+            );
+            Ok((key, None))
+        }
+        None => forge_flowd::receipt::ReceiptKey::load_or_generate(
+            &receipt_key_path,
+            None,
+            installation.clone(),
+        )
+        .map(|(key, created)| (key, Some(created))),
+    };
+    let receipt_key = match loaded_key {
+        Ok((key, None)) => std::sync::Arc::new(key),
+        Ok((key, Some(created))) => {
             eprintln!(
                 "flowd: receipt key {} at {} ({}; public key {})",
                 key.key_id(),
@@ -799,6 +1040,26 @@ fn main() -> ExitCode {
         Ok(l) => l,
         Err(message) => {
             eprintln!("flowd: refusing to start: revocation listener: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // `flowd-reuse-receipt`: `mode: enforce` needs the owner's approval in policy.yaml and that same sample in this
+    // flowd's own shadow log. Without a `mode: enforce` entry this reads nothing.
+    // A policy that does not load holds no approval, so it admits nothing.
+    let reuse_policy = forge_flowd::config::load_policy_config(&policy_path)
+        .map(|policy| policy.check_reuse)
+        .unwrap_or_default();
+    let shadow_dir = durable.as_ref().map(|d| d.storage_dir().to_path_buf());
+    let reuse_enforced = match forge_flowd::reuse_enforce::admit_enforcement(
+        &reuse_policy,
+        &shadow_dir.unwrap_or_default(),
+        &|id| durable.as_ref()?.load_attempt(&id).ok().flatten(),
+        install_profile,
+        forge_flowd::config::unix_now(),
+    ) {
+        Ok(admitted) => admitted,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
             return ExitCode::FAILURE;
         }
     };
@@ -923,10 +1184,16 @@ fn main() -> ExitCode {
             })
             .unwrap_or_else(|| "127.0.0.1:7443".parse().unwrap());
 
-        let policy_cfg = forge_flowd::config::load_policy_config(&policy_path).ok();
-        let projects = policy_cfg
-            .and_then(|p| forge_flowd::execution::validate_registered_projects(&p.projects).ok())
+        let policy_cfg = forge_flowd::config::load_policy_config(&policy_path).unwrap_or_default();
+        let projects = forge_flowd::execution::validate_registered_projects(&policy_cfg.projects)
             .unwrap_or_default();
+        // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects.
+        // Intent: an operator sees at startup that projects may be admitted later, and from where.
+        // Approach: one line. The engine takes the rule itself in `with_policy` below.
+        // Status: implemented, compile only, untested.
+        if let Some(rule) = &policy_cfg.hosted_projects {
+            eprintln!("{}", rule.startup_line());
+        }
         let engine_durable = durable.clone().unwrap_or_else(|| {
             std::sync::Arc::new(
                 forge_flowd_proto_grpc::DurableStore::new_in_memory(
@@ -959,19 +1226,50 @@ fn main() -> ExitCode {
             &projects,
             engine_durable.request_policy(),
         );
+        let mut engine = forge_flowd::execution::AttemptEngine::new(
+            projects,
+            std::sync::Arc::clone(&engine_durable),
+            config.repos_root.clone(),
+            config.run_root.clone(),
+        );
+        if let Some(guard) = protection {
+            engine = engine.with_protection(guard);
+        }
+        if let Some(runner) = &fastenv_runner {
+            // The supervisor answers from the runner's own step files, so no Docker call decides a step's fate.
+            engine = engine
+                .with_step_runner(runner.clone())
+                .with_runtime_supervisor(std::sync::Arc::new(
+                    forge_flowd::step_fastenv::FastenvRuntimeSupervisor::new(
+                        config.run_root.clone(),
+                    ),
+                ))
+                .with_docker_probe(std::sync::Arc::new(|| true));
+        }
         let engine = std::sync::Arc::new(
-            forge_flowd::execution::AttemptEngine::new(
-                projects,
-                std::sync::Arc::clone(&engine_durable),
-                config.repos_root.clone(),
-                config.run_root.clone(),
-            )
-            .with_install_profile(install_profile)
-            .with_execution_profiles(execution_profiles.clone())
-            .with_cache_root(config.cache_root.clone())
-            .with_build_context_grants(config.build_contexts.clone())
-            .with_receipt_key(std::sync::Arc::clone(&receipt_key))
-            .with_attempt_watchdog(attempt_watchdog),
+            engine
+                .with_install_profile(install_profile)
+                .with_policy(&policy_cfg)
+                .with_reuse_enforcement(reuse_enforced)
+                .with_execution_profiles(execution_profiles.clone())
+                .with_cache_root(config.cache_root.clone())
+                .with_build_store(match &config.step_runtime {
+                    forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec {
+                        build_store,
+                        ..
+                    } => build_store.clone(),
+                    forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
+                })
+                .with_sharp_selection(match &config.step_runtime {
+                    forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec {
+                        sharp_selection,
+                        ..
+                    } => sharp_selection.clone(),
+                    forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
+                })
+                .with_build_context_grants(config.build_contexts.clone())
+                .with_receipt_key(std::sync::Arc::clone(&receipt_key))
+                .with_attempt_watchdog(attempt_watchdog),
         );
 
         if let Err(e) = engine.reconcile() {

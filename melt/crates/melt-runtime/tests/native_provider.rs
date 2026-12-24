@@ -140,6 +140,7 @@ impl Fake {
             incarnation_root_pid: false,
             launch_env: false,
             map_user: false,
+            makes_mount_points: false,
         };
         if self.typical {
             c.profiles.push("native-worker".into());

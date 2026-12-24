@@ -1141,8 +1141,8 @@ verify = true)`, which rechecks the pin and the tree against its manifest again,
 `native_foundation::observe` publishes `authorized-images` and `fenced-volumes` as wired only when the
 launcher mounts. With a launcher that does not, they are refused as unsupported with that reason.
 
-Implementer defaults, not owner decisions: the mount point must pre-exist in the image (no overlay is added
-to create one), and the rw bind is requested at launch while the fence is taken right after the hold and
+Implementer defaults, not owner decisions: the mount point must pre-exist in the image, unless the operator writes
+`ci.make_mount_points` ("The operator's `ci` section, prototype" below), and the rw bind is requested at launch while the fence is taken right after the hold and
 re-proven at activation. Both are the conservative options. Neither changes a canon document.
 
 Defeat runs (`tests/native_seam_services.rs`): `defeat_run_without_tree_verification_a_tampered_image_becomes_the_root`
@@ -1192,6 +1192,39 @@ is `JobDefeat::CreateOverEndedJob` (`melt-runtime/tests/native_job.rs`). The fix
 scope as the server does.
 
 Not observed: a broker, core and workload under three accounts, and a protected runner.
+
+### The operator's `ci` section, prototype
+
+Hero Pass code: compile only, untested. Absent, nothing below changes a job.
+
+```json
+{
+  "ci": {
+    "make_mount_points": true,
+    "hard_disk": [
+      {
+        "first_project_id": 70000,
+        "projects": 16,
+        "bytes": 10737418240,
+        "inodes": 200000
+      }
+    ]
+  }
+}
+```
+
+- `make_mount_points` needs `images`. A mount point or a delivered file's place that the pinned image lacks is made
+  in the upper layer of an overlay that only this launch has. The pinned tree is the lower layer and is never written.
+  The job's root is read-only before the job runs. A symlink, or a file where a directory belongs, stays refused. So
+  does a missing point inside another mount. The server lists it as the capability `makes_mount_points`
+  (`launcher/mount_points.rs`).
+- `hard_disk` needs `images` and `volumes`. The operator mounts the volume filesystem with `prjquota` and gives each id
+  of a class the same hard limits, once. A newly registered volume takes a free id of the largest class inside its
+  budgets. Before an id counts, the server writes past its byte limit and its inode limit, and both writes must fail.
+  A limit that is not proven refuses the open. The server then reports `disk: hard`, and refuses every job that has no
+  admitted image, that writes a volume without a proven limit, or whose writable volumes together pass
+  `limits.disk_bytes` (`disk-not-bounded`). An agent volume holds no project, so such a server refuses a job that writes
+  one (`quota/projects.rs`).
 
 ### The production launcher, as implemented
 

@@ -89,8 +89,9 @@
   "after_claim": {
     "principal_path": "/v1/me",
     "catalog_path": "/v1/catalog",
+    "guide_path": "/v1/guide",
     "conversation_path": "/v1/conversations",
     "conversation_message_path": "/v1/conversations/{conversation_id}/messages"
   },
-  "documentation_path": "/docs/agent-onboarding"
+  "documentation_path": "/v1/guide"
 }

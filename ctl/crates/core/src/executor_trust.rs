@@ -427,6 +427,48 @@ pub fn verify(
     step: &str,
     now: u64,
 ) -> Result<(), String> {
+    verify_from(policy, receipt, source_oid, step, now, None)
+}
+
+/// [`verify`], which also takes a receipt of the closed-account profile from the one key `closed_account_key` names.
+/// `None` is [`verify`] itself: only a `protected` install counts. A plan store's policy cannot ask for this. Only
+/// `attempt_proof` does, on an operator's own flag.
+pub fn verify_from(
+    policy: &TrustPolicy,
+    receipt: &ExecutionReceipt,
+    source_oid: &str,
+    step: &str,
+    now: u64,
+    closed_account_key: Option<&str>,
+) -> Result<(), String> {
+    verify_naming(
+        policy,
+        receipt,
+        source_oid,
+        step,
+        now,
+        closed_account_key,
+        None,
+    )
+}
+
+// PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14, and the owner's answer of 23 December 2026: "we
+// don't need protected install nor dedicated ci host"). Not a product rule: a `developer` install is advisory
+// everywhere else in ctl, and `verify` and `verify_from` still refuse it.
+/// [`verify_from`], which also takes a receipt of a `developer` install from the one key
+/// `prototype_unprotected_key` names. `None` is [`verify_from`] itself. Every other check is the same: the key must be
+/// trusted and not revoked, and the signature, the project, the commit, the outcome, the manifest, the policy, the step
+/// and the age are checked. Only `attempt_proof` asks for this, on an operator's own flag that is off by default
+/// (`forgectl-hosted-plan --prototype-only-landing-unprotected-key`).
+pub fn verify_naming(
+    policy: &TrustPolicy,
+    receipt: &ExecutionReceipt,
+    source_oid: &str,
+    step: &str,
+    now: u64,
+    closed_account_key: Option<&str>,
+    prototype_unprotected_key: Option<&str>,
+) -> Result<(), String> {
     let p = &receipt.payload;
     forge_flowd_protocol::receipt_canon::check_versions(p).map_err(|e| e.to_string())?;
     if let Some(r) = policy.revoked.iter().find(|r| r.key_id == p.key_id) {
@@ -468,7 +510,13 @@ pub fn verify(
     if p.source_oid != source_oid {
         return Err("receipt is bound to a different commit".to_string());
     }
-    if p.install_profile != InstallProfile::Protected {
+    let accepted = match p.install_profile {
+        InstallProfile::Protected => true,
+        InstallProfile::ProtectedClosedAccount => closed_account_key == Some(p.key_id.as_str()),
+        // PROTOTYPE ONLY: see `verify_naming`.
+        InstallProfile::Developer => prototype_unprotected_key == Some(p.key_id.as_str()),
+    };
+    if !accepted {
         return Err(format!(
             "receipt came from a {} install, not a protected one",
             p.install_profile.as_str()

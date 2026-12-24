@@ -1,6 +1,6 @@
-# SCOUT(orphan-code-keep-or-delete-decisions) EDIT: decision pending: no crate outside its own tests depends on
-# melt-flow and Platform does not link it. The owner names its consumer and milestone, flags it, or deletes it, in
-# docs/engineering-strategy.md.
+# KEEP, deduced from canon on 13 November 2026 ("Orphan code decisions", docs/engineering-strategy.md). Its consumers are
+# the Melt apps that Platform hosts (M7), and its milestone is Melt M6. Platform does not link it. Its one dependent in this
+# repository is melt-flow-jobs, which runs its command steps as forge jobs. No program here hosts either one yet.
 [package]
 name = "melt-flow"
 description = "The product worker host: runs a versioned flow as one queue task on the shared flow driver, with model calls through melt-inference and the event log in the product's Postgres."

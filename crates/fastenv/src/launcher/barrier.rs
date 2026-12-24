@@ -249,6 +249,12 @@ pub trait HoldLauncher: Send + Sync {
         false
     }
 
+    /// True only for a launcher that makes a mount point the pinned image lacks, outside the pinned tree
+    /// (`mount_points`). The default is `false`: the server then refuses such a mount by name.
+    fn makes_mount_points(&self) -> bool {
+        false
+    }
+
     /// True only for a launcher whose every job the kernel ends when the server that launched it ends.
     /// The next server then never adopts one: a process it still sees is exiting
     /// (`recovery::JobsAtRestart`). The default is `false`. A launcher that wraps another forwards it.

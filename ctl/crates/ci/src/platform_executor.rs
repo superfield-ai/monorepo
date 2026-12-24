@@ -53,6 +53,8 @@ const MAX_BODY: usize = 1024 * 1024;
 const BUSY_RETRY: Duration = Duration::from_secs(2);
 /// How long a cancel waits for flowd to report the attempt ended.
 const CANCEL_SETTLE: Duration = Duration::from_secs(120);
+/// How long the adapter waits before it asks flowd again to end the attempts its finished operations left.
+const LEFT_RETRY: Duration = Duration::from_secs(30);
 
 /// Refuse a listener that is not loopback: Platform's executor client sends no credential.
 pub fn require_loopback(addr: &SocketAddr) -> Result<(), String> {
@@ -72,6 +74,22 @@ pub struct Pin {
     pub project_id: String,
     pub commit_sha: String,
     pub workflow_digest: String,
+    /// The registered workflow version to run (`params.workflow_version`). Empty runs the pinned gate flow.
+    #[serde(default)]
+    pub workflow_version: String,
+    /// The caller takes a `flowd.reuse-receipt.v1` in place of a run (`params.accept_reuse_receipt`). Off unless
+    /// the operation says so, because a verifier that does not know the schema refuses the receipt.
+    /// flowd refuses to issue one today, so the operation runs.
+    #[serde(default)]
+    pub accept_reuse_receipt: bool,
+    /// The trunk commit Sharp's trace measures the change from (`params.selection.base_oid`). Empty asks flowd for
+    /// no selection. Platform pins it at admission, from its own record of the project's trunk (forge prototype
+    /// plan, owner decision 24).
+    #[serde(default)]
+    pub selection_base_oid: String,
+    /// The words for a forced full run (`params.selection.force_full`). Empty selects.
+    #[serde(default)]
+    pub selection_force_full: String,
     pub tool_version: String,
     pub policy_version: String,
     pub manifest_digest: String,
@@ -92,6 +110,81 @@ struct Final {
     flowd_terminal: bool,
 }
 
+// Plan: flowd-fastenv-sandbox-parity (docs/prototypes/forge-prototype-plan.md §12; checklist "Next, in order" item 4).
+// Intent: the agent that filed a run reads what ran its steps, what each used, which bound ended one, and the end of
+//         what each printed.
+// Approach: flowd's attempt record holds it (`StepRunFacts`), and `GetExecution` hands it to the session that may
+//           read the attempt. With `--per-project-sessions` that is a child session bound to the run's own project,
+//           so no other project's adapter call reaches it. The adapter copies the end of each step's output into
+//           `logs`, which Platform scrubs and shows to the run's own organization (`requests.logs`), and puts the
+//           runtime and the numbers in `run`. A step that a bound ended fails the operation under the bound's
+//           stable name.
+// Status: prototype. Ran on the forge demo, no test.
+/// The most bytes of step output one report's `logs` take.
+const MAX_OUTPUT_IN_LOGS: usize = 256 * 1024;
+
+/// The `run` of a report and the text for `logs`, from flowd's `step_runs_json`, the first step a bound ended, and the
+/// first step that reached a limit without being ended for it.
+fn run_of(step_runs_json: &str) -> (Option<Value>, String, Option<String>, Option<String>) {
+    let facts: Vec<forge_flowd_protocol::StepRunFacts> =
+        serde_json::from_str(step_runs_json).unwrap_or_default();
+    if facts.is_empty() {
+        return (None, String::new(), None, None);
+    }
+    let mut output = String::new();
+    let mut stop = None;
+    let mut reached = None;
+    let mut steps = Vec::new();
+    for f in &facts {
+        if stop.is_none() {
+            if let Some((name, why)) = forge_sandbox::fastenv_exec::stop_of(&f.account_json) {
+                stop = Some(format!("{name}: step {}: {why}", f.step_id));
+            }
+        }
+        if reached.is_none() {
+            if let Some((name, why)) = forge_sandbox::fastenv_exec::reached_of(&f.account_json) {
+                reached = Some(format!("{name}: step {}: {why}", f.step_id));
+            }
+        }
+        if !f.output_tail.is_empty() && output.len() < MAX_OUTPUT_IN_LOGS {
+            let shown = f.output_tail.len() as u64;
+            output.push_str(&format!(
+                "-- output of step {} ({} of {} bytes{}) --\n{}{}",
+                f.step_id,
+                shown,
+                f.output_bytes,
+                if shown < f.output_bytes {
+                    ", the end"
+                } else {
+                    ""
+                },
+                f.output_tail,
+                if f.output_tail.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                },
+            ));
+        }
+        let account: Value = serde_json::from_str(&f.account_json).unwrap_or(Value::Null);
+        steps.push(json!({ "step": f.step_id, "runtime": f.runtime, "output_bytes": f.output_bytes, "account": account }));
+    }
+    // The runtime of the run is that of the first step something ran. A step that Sharp's trace left out names
+    // `not_reached`, and a run of only such steps says that.
+    let runtime = facts
+        .iter()
+        .map(|f| f.runtime.as_str())
+        .find(|r| *r != "not_reached")
+        .unwrap_or(facts[0].runtime.as_str())
+        .to_string();
+    (
+        Some(json!({ "runtime": runtime, "steps": steps })),
+        output,
+        stop,
+        reached,
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     pin: Pin,
@@ -99,13 +192,37 @@ struct Entry {
     logs: String,
     cancel_requested: bool,
     done: Option<Final>,
+    /// Why the operation has no attempt yet, in flowd's words: another attempt holds the project's one slot.
+    #[serde(default)]
+    waiting: Option<String>,
+    /// What really ran the steps ([`run_of`]), once flowd's record says.
+    #[serde(default)]
+    run: Option<Value>,
+    /// flowd's `selection_json` as a value: what the run asked of Sharp's trace, and the trace. `None` when the run
+    /// asked for none. Compile only: ran on the forge demo, no test.
+    #[serde(default)]
+    selection: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Entry>>;
 
-/// The adapter: one flowd client and the operations it holds.
+// Plan: forge prototype plan, owner decision 21 (23 December 2026): one flowd session per project.
+// Intent: the adapter serves every project of a deployment. With one session it could act on any of them.
+// Approach: with `--per-project-sessions` the configured session only delegates, and each project's calls go through
+//           a client under a child bound to that project (`crate::project_sessions`). A call that flowd refuses
+//           because the child is unknown, expired or revoked is made once more under a new child.
+// Status: implemented, compile only, untested. Off without the flag: `One` is the adapter as it was.
+enum Flowd {
+    One(Arc<dyn FlowdClient>),
+    PerProject(Box<crate::project_sessions::ProjectClients>),
+}
+
+/// The actions a project's child session holds: begin and step an attempt, read it, cancel it.
+pub const CHILD_ACTIONS: [&str; 3] = ["operation.cancel", "operation.read", "run.submit"];
+
+/// The adapter: its flowd client, or one per project, and the operations it holds.
 pub struct Adapter {
-    client: Arc<dyn FlowdClient>,
+    client: Flowd,
     state_dir: Option<PathBuf>,
     ops: Mutex<HashMap<String, Shared>>,
     busy_retry: Duration,
@@ -115,11 +232,51 @@ impl Adapter {
     /// An adapter over `client`. `state_dir` holds one JSON file per operation, so a restart resumes them.
     pub fn new(client: Arc<dyn FlowdClient>, state_dir: Option<PathBuf>) -> Arc<Adapter> {
         Arc::new(Adapter {
-            client,
+            client: Flowd::One(client),
             state_dir,
             ops: Mutex::new(HashMap::new()),
             busy_retry: BUSY_RETRY,
         })
+    }
+
+    /// An adapter that makes every call for a project under a child session bound to that project. `parent` names
+    /// flowd and holds the token of a session that may delegate. That token is shown to flowd only to make a child.
+    /// Owner decision 21 (23 December 2026). Compile only, untested.
+    pub fn per_project(
+        parent: forge_flowd_client::FlowdClientConfig,
+        state_dir: Option<PathBuf>,
+    ) -> Arc<Adapter> {
+        let clients = crate::project_sessions::ProjectClients::new(parent, &CHILD_ACTIONS);
+        Arc::new(Adapter {
+            client: Flowd::PerProject(Box::new(clients)),
+            state_dir,
+            ops: Mutex::new(HashMap::new()),
+            busy_retry: BUSY_RETRY,
+        })
+    }
+
+    /// Make one flowd call for `project`. Without per-project sessions it is the call itself, on the one client.
+    async fn flowd<T, Fut>(
+        &self,
+        project: &str,
+        call: impl Fn(Arc<dyn FlowdClient>) -> Fut,
+    ) -> Result<T, ClientError>
+    where
+        Fut: std::future::Future<Output = Result<T, ClientError>>,
+    {
+        let clients = match &self.client {
+            Flowd::One(client) => return call(client.clone()).await,
+            Flowd::PerProject(clients) => clients,
+        };
+        let client = clients.client(project, None).await?;
+        match call(client.clone()).await {
+            // A refused session ran nothing, so the same call under a new child is not a second effect.
+            Err(lost) if crate::project_sessions::session_lost(&lost) => {
+                let fresh = clients.client(project, Some(&client)).await?;
+                call(fresh).await
+            }
+            answer => answer,
+        }
     }
 
     /// Load every operation in the state directory and resume the unfinished ones.
@@ -202,6 +359,9 @@ impl Adapter {
                 logs: String::new(),
                 cancel_requested: false,
                 done: None,
+                waiting: None,
+                run: None,
+                selection: None,
             };
             // The record is on disk before the answer: a restart after a `202` still holds the operation.
             self.persist(&entry);
@@ -225,18 +385,38 @@ impl Adapter {
         let Some(shared) = self.get(id) else {
             return false;
         };
-        let exec = {
+        // `Err` is a finished operation: the attempt flowd may still hold for it, if any.
+        let asked: Result<(Option<String>, String), (Option<String>, String)> = {
             let mut e = shared.lock().unwrap();
-            if e.done.is_some() {
+            let project = e.pin.project_id.clone();
+            match &e.done {
+                Some(done) => {
+                    let left = (!done.flowd_terminal)
+                        .then(|| e.execution_id.clone())
+                        .flatten();
+                    Err((left, project))
+                }
+                None => {
+                    e.cancel_requested = true;
+                    self.persist(&e);
+                    Ok((e.execution_id.clone(), project))
+                }
+            }
+        };
+        let (exec, project) = match asked {
+            Ok(live) => live,
+            Err((left, project)) => {
+                // The operation has its result, and the cancel does not change it. flowd may still hold its attempt
+                // as `unknown`, with the project's slot. The cancel asks flowd to end that attempt.
+                if let Some(exec) = left.and_then(|x| x.parse::<OperationId>().ok()) {
+                    self.end_left_attempt(&shared, &project, exec).await;
+                }
                 return true;
             }
-            e.cancel_requested = true;
-            self.persist(&e);
-            e.execution_id.clone()
         };
         if let Some(exec) = exec.and_then(|x| x.parse::<OperationId>().ok()) {
             // Stops a step already running. The driver settles the operation from flowd's own state.
-            let _ = self.client.cancel_execution(exec).await;
+            let _ = self.cancel_attempt(&project, exec).await;
         }
         true
     }
@@ -249,25 +429,48 @@ impl Adapter {
         let spec = ExecutionSpec {
             project_id: pin.project_id.clone(),
             source_oid: pin.commit_sha.clone(),
+            workflow_version: pin.workflow_version.clone(),
+            selection_base_oid: pin.selection_base_oid.clone(),
+            selection_force_full: pin.selection_force_full.clone(),
             // The expected digest is checked here against the manifest flowd resolved, not sent: the
             // authority refuses any `spec.workflow_digest` until it registers a resolved digest for the project.
             ..ExecutionSpec::default()
         };
 
+        if pin.accept_reuse_receipt && self.reused(&shared, &pin).await {
+            return;
+        }
+
         // Begin. The key is the operation ID, so a repeat after a restart returns the same attempt.
+        let mut asked_left: Option<tokio::time::Instant> = None;
         let (execution_id, manifest_digest, steps) = loop {
             if shared.lock().unwrap().cancel_requested {
                 self.finish(&shared, "canceled", None, None, None, None, true);
                 return;
             }
-            match self
-                .client
-                .begin_execution(spec.clone(), op.clone(), BeginExecutionOptions::default())
-                .await
-            {
+            let begun = self.flowd(&pin.project_id, |c| {
+                let (spec, op) = (spec.clone(), op.clone());
+                async move {
+                    c.begin_execution(spec, op, BeginExecutionOptions::default())
+                        .await
+                }
+            });
+            match begun.await {
                 Ok((exec, _prep, digest, steps)) => break (exec, digest, steps),
-                Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
-                    // flowd runs one attempt per project at a time. The operation stays queued.
+                Err(ClientError::Protocol(ProtocolError::ResourceExhausted(why))) => {
+                    // flowd runs one attempt per project at a time. The operation stays queued, and its report
+                    // says what it waits for.
+                    let why = format!("waiting for flowd's slot of the project: {why}");
+                    if shared.lock().unwrap().waiting.as_deref() != Some(&why) {
+                        self.update(&shared, |e| e.waiting = Some(why));
+                    }
+                    // The slot may be held by an attempt that a finished operation of this adapter left, with an
+                    // outcome flowd calls unknown. Nothing collects that attempt any more, so this operation
+                    // supersedes it: flowd is asked to end it, and ends it only once its runtime is confirmed gone.
+                    if asked_left.is_none_or(|at| at.elapsed() >= LEFT_RETRY) {
+                        asked_left = Some(tokio::time::Instant::now());
+                        self.end_left_attempts(&pin.project_id).await;
+                    }
                     tokio::time::sleep(self.busy_retry).await;
                 }
                 Err(e) => {
@@ -287,7 +490,7 @@ impl Adapter {
         if manifest_digest != pin.workflow_digest {
             // The manifest flowd resolved is not the workflow Platform pinned. Nothing runs, and the attempt
             // is cancelled so it does not hold flowd's one slot for the project.
-            let _ = self.client.cancel_execution(execution_id).await;
+            let _ = self.cancel_attempt(&pin.project_id, execution_id).await;
             self.finish(
                 &shared,
                 "failed",
@@ -303,6 +506,7 @@ impl Adapter {
             return;
         }
         self.update(&shared, |e| {
+            e.waiting = None;
             e.execution_id = Some(execution_id.to_string());
             e.logs.push_str(&format!(
                 "flowd attempt {execution_id}: manifest {manifest_digest}, steps [{}]\n",
@@ -311,7 +515,7 @@ impl Adapter {
         });
 
         // A resumed operation skips the steps flowd already ran.
-        let done_steps: Vec<String> = match self.client.get_execution(execution_id).await {
+        let done_steps: Vec<String> = match self.attempt(&pin.project_id, execution_id).await {
             Ok(s) => s
                 .steps
                 .iter()
@@ -330,11 +534,11 @@ impl Adapter {
                 continue;
             }
             let key = format!("{op}:step:{step}");
-            match self
-                .client
-                .submit_step(spec.clone(), key, execution_id, step.clone())
-                .await
-            {
+            let submitted = self.flowd(&pin.project_id, |c| {
+                let (spec, key, step) = (spec.clone(), key.clone(), step.clone());
+                async move { c.submit_step(spec, key, execution_id, step).await }
+            });
+            match submitted.await {
                 Ok(done) => {
                     self.update(&shared, |e| {
                         e.logs
@@ -353,7 +557,7 @@ impl Adapter {
                         failure = Some(format!("step_lost: {step}: {e}"));
                         // The attempt may still hold flowd's slot, and a cancelled attempt is invalid for
                         // passing evidence.
-                        let _ = self.client.cancel_execution(execution_id).await;
+                        let _ = self.cancel_attempt(&pin.project_id, execution_id).await;
                     }
                     break;
                 }
@@ -363,11 +567,11 @@ impl Adapter {
         // Settle from flowd's own state, never from the loop above.
         let cancel = shared.lock().unwrap().cancel_requested;
         if cancel {
-            let _ = self.client.cancel_execution(execution_id).await;
+            let _ = self.cancel_attempt(&pin.project_id, execution_id).await;
         }
         let deadline = tokio::time::Instant::now() + CANCEL_SETTLE;
         loop {
-            let state = self.client.get_execution(execution_id).await;
+            let state = self.attempt(&pin.project_id, execution_id).await;
             let terminal = matches!(&state, Ok(s) if is_terminal(&s.status));
             if terminal || !cancel || tokio::time::Instant::now() >= deadline {
                 self.settle(&shared, state, cancel, failure);
@@ -375,6 +579,118 @@ impl Adapter {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// Ask flowd to end the attempt a finished operation left, and record it once flowd reports the attempt ended.
+    /// The operation's result does not change.
+    async fn end_left_attempt(&self, shared: &Shared, project: &str, execution: OperationId) {
+        let _ = self.cancel_attempt(project, execution).await;
+        if let Ok(state) = self.attempt(project, execution).await {
+            if is_terminal(&state.status) {
+                let attempt = serde_json::to_value(&state).ok();
+                self.update(shared, |e| {
+                    if let Some(done) = &mut e.done {
+                        done.flowd_terminal = true;
+                        done.attempt = attempt.or(done.attempt.take());
+                    }
+                    e.logs.push_str(&format!(
+                        "flowd attempt {execution} ended as {} after the operation's result\n",
+                        state.status
+                    ));
+                });
+            }
+        }
+    }
+
+    /// [`Adapter::end_left_attempt`] for every finished operation of `project` whose attempt flowd has not
+    /// reported ended.
+    async fn end_left_attempts(&self, project: &str) {
+        let left: Vec<(Shared, OperationId)> = {
+            let ops = self.ops.lock().unwrap();
+            ops.values()
+                .filter_map(|shared| {
+                    let e = shared.lock().unwrap();
+                    let done = e.done.as_ref()?;
+                    if done.flowd_terminal || e.pin.project_id != project {
+                        return None;
+                    }
+                    let exec = e.execution_id.as_ref()?.parse::<OperationId>().ok()?;
+                    Some((shared.clone(), exec))
+                })
+                .collect()
+        };
+        for (shared, exec) in left {
+            self.end_left_attempt(&shared, project, exec).await;
+        }
+    }
+
+    async fn cancel_attempt(
+        &self,
+        project: &str,
+        execution: OperationId,
+    ) -> Result<(), ClientError> {
+        self.flowd(project, |c| async move {
+            c.cancel_execution(execution).await.map(|_| ())
+        })
+        .await
+    }
+
+    async fn attempt(
+        &self,
+        project: &str,
+        execution: OperationId,
+    ) -> Result<forge_flowd_protocol::ExecutionState, ClientError> {
+        self.flowd(project, |c| async move { c.get_execution(execution).await })
+            .await
+    }
+
+    /// Ask flowd to answer the operation with an earlier run's result. `true` when it did, and the operation is
+    /// settled. Any other answer, and any error, leaves the operation to run.
+    async fn reused(&self, shared: &Shared, pin: &Pin) -> bool {
+        let key = format!("{}:reuse", pin.operation_id);
+        let key = key.as_str();
+        let asked = self
+            .flowd(&pin.project_id, |c| async move {
+                c.request_reuse(&pin.project_id, &pin.commit_sha, &pin.workflow_version, key)
+                    .await
+            })
+            .await;
+        // A cancel that came meanwhile is the run path's to answer.
+        if shared.lock().unwrap().cancel_requested {
+            return false;
+        }
+        let answer = match asked {
+            Ok(answer) => answer,
+            Err(e) => {
+                self.update(shared, |en| {
+                    en.logs.push_str(&format!("reuse not decided: {e}\n"))
+                });
+                return false;
+            }
+        };
+        for why in &answer.rerun_because {
+            self.update(shared, |e| e.logs.push_str(&format!("not reused: {why}\n")));
+        }
+        let Some(receipt) = answer
+            .receipt
+            .filter(|_| answer.manifest_digest == pin.workflow_digest)
+        else {
+            return false;
+        };
+        let run = receipt.payload.reused.execution_id;
+        let summary = format!("flowd reused attempt {run}");
+        self.update(shared, |e| e.logs.push_str(&format!("{summary}\n")));
+        let receipt = serde_json::to_value(&receipt).ok();
+        self.finish(
+            shared,
+            "succeeded",
+            None,
+            Some(summary),
+            receipt,
+            None,
+            true,
+        );
+        true
     }
 
     fn settle(
@@ -400,7 +716,40 @@ impl Adapter {
                 return;
             }
         };
-        let attempt = serde_json::to_value(&state).ok();
+        // What ran the steps, and the end of what each printed. The bound that ended a step names the failure.
+        // A limit a failed step reached without being ended for it is said after the step's own exit.
+        let (run, output, stop, reached) = run_of(&state.step_runs_json);
+        let failure = stop.or(match (failure, reached) {
+            (Some(failure), Some(reached)) => Some(format!("{failure}; {reached}")),
+            (failure, _) => failure,
+        });
+        // Sharp's trace, when the run asked for one. The trace is JSON text inside flowd's JSON text.
+        let selection = serde_json::from_str::<Value>(&state.selection_json)
+            .ok()
+            .filter(Value::is_object)
+            .map(|mut s| {
+                let trace = s["trace_json"]
+                    .as_str()
+                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                    .unwrap_or(Value::Null);
+                if let Some(o) = s.as_object_mut() {
+                    o.remove("trace_json");
+                }
+                s["trace"] = trace;
+                s
+            });
+        self.update(shared, |e| {
+            e.logs.push_str(&output);
+            e.run = run;
+            e.selection = selection;
+        });
+        // The output is in `logs` once. The artifact keeps the numbers and not a second copy of the text.
+        let mut attempt = serde_json::to_value(&state).ok();
+        if let Some(a) = attempt.as_mut().and_then(Value::as_object_mut) {
+            a.remove("step_runs_json");
+            // The trace is in the report's `selection` once.
+            a.remove("selection_json");
+        }
         let terminal = is_terminal(&state.status);
         if state.status == "succeeded" && !state.receipt_json.is_empty() {
             match serde_json::from_str::<Value>(&state.receipt_json) {
@@ -511,6 +860,36 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
         .filter(|s| s.starts_with("sha256:"))
         .map(str::to_string)
         .ok_or("missing_workflow_digest")?;
+    let workflow_version = match &params["workflow_version"] {
+        Value::Null => String::new(),
+        Value::String(v) if forge_flowd_protocol::GateFlowPin::digest_is_sha256(v) => v.clone(),
+        _ => return Err("invalid_workflow_version"),
+    };
+    let accept_reuse_receipt = match &params["accept_reuse_receipt"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err("invalid_accept_reuse_receipt"),
+    };
+    // `params.selection` is Platform's own: `{base_oid, force_full}`. Anything else in its place is refused.
+    let (selection_base_oid, selection_force_full) = match &params["selection"] {
+        Value::Null => (String::new(), String::new()),
+        Value::Object(o) => {
+            let base = o
+                .get("base_oid")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if base.len() != 40 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid_selection");
+            }
+            let force = match o.get("force_full") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(why)) if why.len() <= 200 => why.clone(),
+                _ => return Err("invalid_selection"),
+            };
+            (base.to_string(), force)
+        }
+        _ => return Err("invalid_selection"),
+    };
     if params["sandbox"].as_str() != Some("docker") {
         return Err("unsupported_sandbox");
     }
@@ -519,6 +898,10 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
         project_id,
         commit_sha,
         workflow_digest,
+        workflow_version,
+        accept_reuse_receipt,
+        selection_base_oid,
+        selection_force_full,
         tool_version: text("tool_version").ok_or("missing_tool_version")?,
         policy_version: text("policy_version").ok_or("missing_policy_version")?,
         manifest_digest: text("manifest_digest").ok_or("missing_manifest_digest")?,
@@ -580,6 +963,9 @@ fn report_of(e: &Entry) -> Value {
         } else {
             "queued".into()
         };
+        if let Some(why) = &e.waiting {
+            r["summary"] = why.clone().into();
+        }
         return r;
     };
     r["status"] = done.status.clone().into();
@@ -602,6 +988,12 @@ fn report_of(e: &Entry) -> Value {
         r["receipt"] = receipt.clone();
     }
     r["artifacts"] = artifacts.into();
+    if let Some(run) = &e.run {
+        r["run"] = run.clone();
+    }
+    if let Some(selection) = &e.selection {
+        r["selection"] = selection.clone();
+    }
     // Empty lists only when flowd reports the attempt ended. Otherwise the lists are left out, which Platform
     // never reads as "nothing survives".
     if done.flowd_terminal || (e.execution_id.is_none() && done.status == "canceled") {

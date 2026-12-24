@@ -347,6 +347,18 @@ pub fn run_exec_outcome(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<Outcome> {
+    run_exec_counting(fork_id, command, root, opts, &[])
+}
+
+/// As [`run_exec_outcome`]. The disk limit also counts the bytes under `also_counted`, beside the fork's own layer
+/// and the workspace. A profile names the job's writable mounts there (`exec_profiled`).
+fn run_exec_counting(
+    fork_id: &str,
+    command: &[String],
+    root: &Path,
+    opts: &ExecOptions,
+    also_counted: &[PathBuf],
+) -> Result<Outcome> {
     let started_at = Instant::now();
 
     if command.is_empty() {
@@ -407,6 +419,7 @@ pub fn run_exec_outcome(
     // ── 5. Run through fastenv-ns ────────────────────────────────────────────
     let mut disk_paths = vec![fork_entry.upper_path.clone()];
     disk_paths.extend(opts.workspace.clone());
+    disk_paths.extend(also_counted.iter().cloned());
     let watch = Watch {
         wall_clock: opts.wall_clock,
         cpu_seconds: opts.cpu_seconds,
@@ -451,6 +464,337 @@ pub fn run_exec_outcome(
         stopped,
         usage,
     })
+}
+
+// ---------------------------------------------------------------------------
+// The step read record of one `exec` (`exec --read-record FILE`)
+// ---------------------------------------------------------------------------
+
+// Plan: fastenv-step-read-record (docs/prototypes/forge-prototype-plan.md §4.6 and §5 FastEnv: "A record of the files
+//       a step reads"); the consumer is flowd's shadow log of CI memory (`ctl/crates/flowd/src/check_reuse.rs`).
+// Intent: a CI step that flowd runs through `fastenv exec` leaves the record of what it read in its checkout.
+// Approach: `exec` itself starts `forge_ci::step_reads::StepReadRecorder` on the bound workspace before the job and
+//           ends it after the job's exit was observed, so the caller links no FastEnv crate and reads one JSON file.
+//           `outside` is stated here, where it is known: the base's layer digest, a fork whose own layer is empty,
+//           the command, the limits, the network mode and the mounts. A writable mount must be empty at the start
+//           and a read-only one empty throughout, as the recorder asks. Nobody declares anything to `exec`, so every
+//           record names `ambient_input_not_observed`: the caller decides what a declaration of its own is worth.
+// Status: prototype. Ran on the forge demo on 23 December 2026, no test. A failure to start the record refuses the
+//         run, and a failure to write it fails the command after the job, so no caller takes silence for a record.
+/// The schema of the file `exec --read-record` writes.
+pub const READ_RECORD_SCHEMA: &str = "fastenv.exec-read-record.v1";
+
+/// A read record that is running. [`begin_read_record`] makes one, and [`ReadRecording::finish`] writes the file.
+pub struct ReadRecording {
+    recorder: crate::forge_ci::step_reads::StepReadRecorder,
+    file: PathBuf,
+    fork_id: String,
+    base: String,
+    base_layer_digest: Option<String>,
+    started: Instant,
+}
+
+/// Start the record of what the job reads under `opts.workspace`. Call it right before the run.
+pub fn begin_read_record(
+    file: &Path,
+    fork_id: &str,
+    command: &[String],
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<ReadRecording> {
+    use crate::forge_ci::step_reads::{StepInputs, StepReadRecorder};
+    use sha2::{Digest, Sha256};
+    let Some(workspace) = &opts.workspace else {
+        bail!("exec: --read-record needs --workspace: the record is of the files read under it");
+    };
+    let registry = Registry::open(root)?;
+    let fork = registry
+        .get_fork(fork_id)
+        .map_err(|e| anyhow::anyhow!("exec: --read-record: fork {fork_id}: {e}"))?;
+    // The base's own statement of its layer. A base without one is not pinned, and then nothing outside is.
+    let base_layer_digest = registry
+        .get_base(&fork.base_key)
+        .ok()
+        .and_then(|base| std::fs::read(&base.meta_path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|meta| meta.get("layer_digest")?.as_str().map(str::to_string));
+    // A fork that already holds writes of an earlier run starts from more than its base.
+    let fresh =
+        std::fs::read_dir(&fork.upper_path).is_ok_and(|mut entries| entries.next().is_none());
+    let outside = base_layer_digest.as_ref().filter(|_| fresh).map(|layer| {
+        let binds: Vec<String> = opts
+            .binds
+            .iter()
+            .map(|b| {
+                format!(
+                    "{}:{}:{}",
+                    b.source.display(),
+                    b.target.display(),
+                    b.read_only
+                )
+            })
+            .collect();
+        let stated = serde_json::json!({
+            "schema": "fastenv.exec-outside.v1",
+            "base_layer_digest": layer,
+            "command": command,
+            "backend": opts.backend,
+            "cpu": format!("{:?}", opts.cpu),
+            "cpus": opts.cpus.map(|c| c.to_string()),
+            "memory": opts.memory,
+            "pids": opts.pids,
+            "network": format!("{:?}", opts.network),
+            "binds": binds,
+            "wall_clock_secs": opts.wall_clock.map(|d| d.as_secs()),
+            "cpu_seconds": opts.cpu_seconds,
+            "disk_bytes": opts.disk_bytes,
+            "secret_leases": opts.secret_leases.len(),
+        });
+        format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(stated.to_string().as_bytes()))
+        )
+    });
+    let mounts = |read_only: bool| -> Vec<PathBuf> {
+        let of = opts.binds.iter().filter(|b| b.read_only == read_only);
+        of.map(|b| b.source.clone()).collect()
+    };
+    let inputs = StepInputs {
+        outside,
+        empty_at_start: mounts(false),
+        empty_throughout: mounts(true),
+        declared_deterministic: false,
+    };
+    let recorder = StepReadRecorder::begin_with(workspace, fork_id, inputs)
+        .map_err(|e| anyhow::anyhow!("exec: --read-record: {e}"))?;
+    Ok(ReadRecording {
+        recorder,
+        file: file.to_path_buf(),
+        fork_id: fork_id.to_string(),
+        base: fork.base_key,
+        base_layer_digest,
+        started: Instant::now(),
+    })
+}
+
+impl ReadRecording {
+    /// End the record and write the file. `exited` says that the job's exit was observed.
+    pub fn finish(self, exited: bool) -> Result<()> {
+        use crate::forge_ci::step_reads::StepEnd;
+        let wall_millis = self.started.elapsed().as_millis() as u64;
+        // `validate` admits no network mode but `none`, so no job of `exec` has an egress endpoint.
+        let reads = self.recorder.finish(StepEnd {
+            exited,
+            had_network: false,
+        });
+        let doc = serde_json::json!({
+            "schema": READ_RECORD_SCHEMA,
+            "fork": self.fork_id,
+            "base": self.base,
+            "base_layer_digest": self.base_layer_digest,
+            "wall_millis": wall_millis,
+            "reads": reads,
+        });
+        let tmp = self.file.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&doc)?)
+            .with_context(|| format!("exec: --read-record: cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.file)
+            .with_context(|| format!("exec: --read-record: cannot write {}", self.file.display()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The profile of one `exec` and its usage record (`exec --profile NAME --usage-record FILE`)
+// ---------------------------------------------------------------------------
+
+// Plan: fastenv-ci-parity-with-docker and flowd-fastenv-sandbox-parity (docs/prototypes/forge-prototype-plan.md §5
+//       FastEnv and §12; owner decision 4; checklist "Next, in order" item 4).
+// Intent: a caller asks `exec` for one named set of bounds for a CI step in place of loose flags, and reads back what
+//         the step used. flowd's prototype step runtime is the caller (`ctl/crates/flowd/src/step_fastenv.rs`).
+// Approach: `ci-step` is a profile of this verb only. It is not a profile of the version 1 server: `native-worker`
+//           and `ci-isolated` are acceptance contracts of that server (service-seam.md, "Runtime contract, version
+//           1"), and this verb proves none of them. `ci-isolated` and `native-agent-proxy` are the hostile-writer
+//           profiles. They need a hard disk bound (prd.md section 0.3, item 5), and this verb has only the watched
+//           one, so both are refused here by the name canon gives the missing part, `disk:hard`.
+//           `ci-step` asks for every bound this verb can keep: memory, pids, wall clock, CPU time and disk. A
+//           missing one is a refusal that names it. The network is loopback only and no secret lease is taken.
+//           The disk bound is OBSERVED: fastenv walks the fork's own layer, the workspace and each writable mount
+//           about ten times a second and ends the run when the sum is over. A fast writer can pass the bound
+//           before the next walk. The record says `observed` and never `hard`. The job's `/tmp` is a tmpfs inside
+//           the job, so its pages count against `memory.max`, which the kernel keeps.
+//           The usage record is written after the run: what the run cgroup counted, the bytes on disk before and
+//           after, the time, and the limit that ended the run if one did. A run that was refused writes none.
+// Status: prototype. Ran on the forge demo, no test.
+/// The one profile `exec` serves.
+pub const CI_STEP_PROFILE: &str = "ci-step";
+/// The schema of the file `exec --usage-record` writes.
+pub const USAGE_RECORD_SCHEMA: &str = "fastenv.exec-usage.v1";
+
+/// Refuse a profile this verb does not serve, and a `ci-step` request that lacks one of its bounds.
+pub fn check_profile(name: &str, opts: &ExecOptions) -> std::result::Result<(), Refusal> {
+    let refuse = |what: String| Err(Refusal::Unsupported { what });
+    if crate::quota::is_hostile_writer_profile(name) {
+        return refuse(format!(
+            "profile '{name}' is not available: it needs a hard disk bound, and `fastenv exec` has only an observed              one. Missing capability: disk:hard (prd.md section 0.3, item 5). The profile this verb serves is              '{CI_STEP_PROFILE}', whose disk bound is observed"
+        ));
+    }
+    if name != CI_STEP_PROFILE {
+        return refuse(format!(
+            "profile '{name}' is not a profile of `fastenv exec`. It serves '{CI_STEP_PROFILE}' only. The profiles              of the version 1 server are asked of that server"
+        ));
+    }
+    let missing: Vec<&str> = [
+        ("--memory", opts.memory.is_none()),
+        ("--pids", opts.pids.is_none()),
+        ("--wall-clock-secs", opts.wall_clock.is_none()),
+        ("--cpu-seconds", opts.cpu_seconds.is_none()),
+        ("--disk-bytes", opts.disk_bytes.is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, absent)| absent.then_some(flag))
+    .collect();
+    if !missing.is_empty() {
+        return refuse(format!(
+            "profile '{CI_STEP_PROFILE}' bounds memory, processes, wall-clock time, CPU time and disk, and this              request leaves out {}",
+            missing.join(", ")
+        ));
+    }
+    if opts.network != GuestNetworkMode::None {
+        return refuse(format!(
+            "profile '{CI_STEP_PROFILE}' has loopback only, and this request asks for network mode '{}'",
+            opts.network
+        ));
+    }
+    if !opts.secret_leases.is_empty() {
+        return refuse(format!(
+            "profile '{CI_STEP_PROFILE}' takes no secret: a secret is brokered and never delivered into the job              (prd.md section 4.6)"
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes under each path the disk bound counts, or `None` for one that cannot be walked.
+fn counted_bytes(paths: &[PathBuf]) -> Vec<Option<u64>> {
+    paths
+        .iter()
+        .map(|p| crate::du::walk_upper_bytes(p).ok())
+        .collect()
+}
+
+/// Run one job under `profile`, and write its usage record to `usage_record` when one is asked for.
+///
+/// The exit code is the job's. A refusal is an error that downcasts to `grant::Refusal`, and then no record exists.
+pub fn exec_profiled(
+    fork_id: &str,
+    command: &[String],
+    root: &Path,
+    opts: &ExecOptions,
+    profile: Option<&str>,
+    usage_record: Option<&Path>,
+) -> Result<i32> {
+    if let Some(name) = profile {
+        check_profile(name, opts)?;
+    }
+    // What the bound counts beside the fork's own layer and the workspace: the writable mounts.
+    let writable: Vec<PathBuf> = match profile {
+        Some(_) => opts
+            .binds
+            .iter()
+            .filter(|b| !b.read_only)
+            .map(|b| b.source.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    let upper = Registry::open(root)
+        .ok()
+        .and_then(|r| r.get_fork(fork_id).ok())
+        .map(|f| f.upper_path);
+    let mut counted: Vec<PathBuf> = upper.iter().cloned().collect();
+    counted.extend(opts.workspace.clone());
+    counted.extend(writable.iter().cloned());
+    let before = usage_record.map(|_| counted_bytes(&counted));
+    let started = Instant::now();
+    let mut outcome = run_exec_counting(fork_id, command, root, opts, &writable)?;
+    let wall_millis = started.elapsed().as_millis() as u64;
+    // The wall clock runs until the launcher is gone, and on a busy host the launcher can stay in the kernel for
+    // minutes after the job's command ended (seen on the forge demo: a 3 second command, 205 seconds). A job that
+    // was killed never exits 0, so a wall-clock stop with exit 0 is a command that ended by itself in time. It is
+    // recorded as late and not as stopped.
+    let exit_was_late =
+        matches!(outcome.stopped, Some(StopReason::WallClock { .. })) && outcome.exit_code == 0;
+    if exit_was_late {
+        outcome.stopped = None;
+    }
+    if let Some(reason) = &outcome.stopped {
+        eprintln!("fastenv: {reason}");
+    }
+    let Some(file) = usage_record else {
+        return Ok(outcome.exit_code);
+    };
+    let after = counted_bytes(&counted);
+    let before = before.unwrap_or_default();
+    let sum = |v: &[Option<u64>]| {
+        v.iter()
+            .try_fold(0u64, |a, b| b.map(|b| a.saturating_add(b)))
+    };
+    let (bytes_before, bytes_after) = (sum(&before), sum(&after));
+    // SAFETY: getuid and getgid cannot fail.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let usage = outcome.usage.as_ref();
+    let doc = serde_json::json!({
+        "schema": USAGE_RECORD_SCHEMA,
+        "fork": fork_id,
+        "profile": profile,
+        "tier": grant::TIER,
+        "backend": grant::BACKEND,
+        "uid": uid,
+        "gid": gid,
+        "network": opts.network.to_string(),
+        "secrets": opts.secret_leases.len(),
+        "limits": {
+            "memory_bytes": opts.memory,
+            "pids": opts.pids,
+            "cpus": opts.cpus,
+            "wall_clock_secs": opts.wall_clock.map(|d| d.as_secs()),
+            "cpu_seconds": opts.cpu_seconds,
+            "disk_bytes": opts.disk_bytes,
+        },
+        // Never `hard` on this verb: the bound is a walk, about ten times a second.
+        "disk_bound": opts.disk_bytes.map(|_| "observed"),
+        "mounts": {
+            "workspace": opts.workspace.is_some(),
+            "read_only": opts.binds.iter().filter(|b| b.read_only).map(|b| b.target.display().to_string()).collect::<Vec<_>>(),
+            "writable": opts.binds.iter().filter(|b| !b.read_only).map(|b| b.target.display().to_string()).collect::<Vec<_>>(),
+        },
+        "exit_code": outcome.exit_code,
+        // Until the launcher was gone. It can be much longer than the command ran: see `exit_was_late`.
+        "wall_millis": wall_millis,
+        "exit_was_late": exit_was_late,
+        "stopped": outcome.stopped,
+        "usage": {
+            "cpu_usec": usage.and_then(|u| u.cpu_usec),
+            "memory_peak_bytes": usage.and_then(|u| u.memory_peak_bytes),
+            "oom_kills": usage.and_then(|u| u.oom_kills),
+            "io_read_bytes": usage.and_then(|u| u.io_read_bytes),
+            "io_write_bytes": usage.and_then(|u| u.io_write_bytes),
+            "pids_peak": usage.and_then(|u| u.pids_peak),
+            // A counter the cgroup did not give is named here and is null above. It never means zero.
+            "missing": usage.map(|u| u.missing.clone()),
+        },
+        "disk": {
+            // The fork's own layer, the workspace and each writable mount, summed. Null when a walk failed.
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "bytes_written": bytes_before.zip(bytes_after).map(|(b, a)| a.saturating_sub(b)),
+            "counted_paths": counted.len(),
+        },
+    });
+    let tmp = file.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&doc)?)
+        .with_context(|| format!("exec: --usage-record: cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, file)
+        .with_context(|| format!("exec: --usage-record: cannot write {}", file.display()))?;
+    Ok(outcome.exit_code)
 }
 
 fn run_spec(merged_path: &Path, command: &[String], opts: &ExecOptions) -> RunSpec {

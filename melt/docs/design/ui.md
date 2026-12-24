@@ -55,6 +55,16 @@ Code: `melt/crates/melt-ui/src/wire.rs`. Proof: `melt/crates/melt-ui/tests/wire_
 
 `melt_ui::render_html` draws a message as script-free HTML. It escapes every text value. It is the renderer for any shape the wham adapter refuses. Proof: `melt/crates/melt-ui/src/html.rs`, and `melt/examples/wham-demo/tests/adapter.rs`, which draws one message through both renderers.
 
+## Read-only board
+
+`melt_ui::read_only_page::ReadOnlyBoard` accepts one Chord `runtimeVersion` 1 spec as a board and draws it as a message for `render_html`. It is for a host that lets an agent show a person what it is doing. Platform's forge is the one consumer (forge prototype plan, decision 22). It compiles, and it ran on the development host's demo with no test.
+
+- **What it accepts.** One `stack` whose children hold no children. The children are `heading`, `text`, `badge`, `key-value`, `list`, `timeline` and `data-table`. The first is a heading. The limits are 40 nodes, 12 headings and 8 columns.
+- **What it refuses.** Every action, capability, session and view. Any role but one `reader` that holds nothing. Any prop outside the few each component takes. A binding to an entity or a field the host did not name. A mobile surface that differs from desktop. A refusal names the rule, the JSON path, what was found and what is allowed. The pinned validator names a kind of mistake and no place, so the two usual mistakes are named first: `entities` that is not a list, and a component outside the set.
+- **What it binds to.** `BoardEntry`, the entries an agent posts, by topic, and the entities the host passes in. The host fills the rows. Melt reads no data.
+- **What it draws.** A `screen` with `section`, `banner`, `status`, `key_value`, `list`, `timeline_entry` and `table` nodes. At most 50 rows a component, with a line that says how many more there are. A cell is cut to 72 characters. `control_in` then checks that the drawn tree holds no form, file input, action button or tabs.
+- **What the host owns.** The frame around the board, the page's policy header, storage, and who may publish. Proof: `melt/crates/melt-ui/src/read_only_page/board.rs`. No test covers it.
+
 ## Wham adapter
 
 `melt/examples/wham-demo` adapts a message to wham's models (`FormSchema`, `TableModel`, `KeyValueEntry`, `TimelineEntry`, `FileInputModel`) and draws them through wham's `Ui`. It changes nothing in wham. `Demo::toggle` switches the same message between the HTML renderer and wham. The headless test `melt/examples/wham-demo/tests/adapter.rs` builds the scene with wham's `Session` and checks the labels, values and actions. It needs no browser, so `scripts/ci-gates.sh ci` runs it. It is not a Chromium journey, and no browser build of the demo exists yet.

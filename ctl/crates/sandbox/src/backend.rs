@@ -96,6 +96,12 @@ pub fn select_backend(
     }
 }
 
+// Plan: flowd-fastenv-sandbox-parity (docs/prototypes/forge-prototype-plan.md §5 ctl; decision 4; §7: canon
+//       keeps Docker as ctl's CI sandbox)
+// Intent: a hosted forge runs CI and workflow jobs on FastEnv, so flowd must select it as it selects Docker.
+// Approach: this probe stays the one host answer. Parity is a recorded run of the CI job contract on both
+//           sandboxes, which `fastenv::forge_ci::require_ci_parity` would read.
+// Status: the probe is implemented and unchanged. Parity has no code here: that call refuses.
 /// The real host probe. fastenv answers only when ctl's wire adapter, the installed launcher features, a grant
 /// token and a version 1 server with the operations, profile, hard disk bound, volumes and `attest` the adapter
 /// needs are all present (`native_wire::readiness` names the first missing piece).

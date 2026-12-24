@@ -266,6 +266,11 @@ pub struct FlowdConfig {
     /// refusal to start instead of a silent downgrade to `developer`.
     #[serde(default)]
     pub profile: Option<forge_flowd_protocol::InstallProfile>,
+    /// `closed_account: {trusted_units: [...]}` declares the closed-account
+    /// profile (`crate::closed_account`, `daemon.md` §9.5). Absent is every
+    /// other profile, unchanged. Present and not proven is a refusal to start.
+    #[serde(default)]
+    pub closed_account: Option<crate::closed_account::ClosedAccountConfig>,
     /// Named execution profiles with enforced limits
     /// (`execution-profiles-limits`, `crate::profile_limits`). The built-in
     /// `ci-small` always exists; a larger repository names a larger profile
@@ -274,6 +279,10 @@ pub struct FlowdConfig {
     /// profile.
     #[serde(default)]
     pub execution_profiles: Vec<crate::profile_limits::ExecutionProfile>,
+    /// `step_runtime:` — what runs an attempt's steps. Absent is Docker. `kind: fastenv_exec` is PROTOTYPE ONLY
+    /// (`crate::step_fastenv`): flowd refuses to start with it unless the install is `developer`.
+    #[serde(default)]
+    pub step_runtime: crate::step_fastenv::StepRuntimeConfig,
     /// What the authority host keeps back before computing how many
     /// attempts fit (`crate::profile_limits::concurrency_hint`).
     #[serde(default)]
@@ -485,7 +494,7 @@ pub struct PushConfig {
 
 /// `/etc/flowd/policy.yaml` (`flowd-gate-authority`, §5.2) — the only source
 /// of gate authority; nothing in the caller's environment is consulted for it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
     pub gate: Vec<PolicyEntry>,
@@ -496,6 +505,29 @@ pub struct PolicyConfig {
     /// execution at all.
     #[serde(default)]
     pub projects: Vec<RegisteredProjectYaml>,
+    /// The sessions that may register a workflow by a call, per project
+    /// ([`crate::workflow_versions`]). Absent, no call registers one.
+    #[serde(default)]
+    pub workflow_registration: Vec<crate::workflow_versions::RegistrationGrant>,
+    /// The secrets a registered workflow version may be handed, per version. Absent, it gets none.
+    #[serde(default)]
+    pub workflow_secrets: Vec<crate::workflow_versions::WorkflowSecretGrant>,
+    /// The steps whose reuse flowd predicts in shadow, per project
+    /// ([`crate::check_reuse`]). Every step runs with or without it, unless
+    /// the owner approved enforcement ([`crate::reuse_enforce`]).
+    #[serde(default)]
+    pub check_reuse: Vec<crate::check_reuse::ReuseGrant>,
+    /// The sessions that may read a project's attempts without having begun
+    /// them ([`crate::attempt_readers`]). Absent, only the owner reads one.
+    #[serde(default)]
+    pub attempt_readers: Vec<crate::attempt_readers::AttemptReaders>,
+    // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects.
+    // Intent: one operator rule connects every project a trusted host starts, with no step per project.
+    // Approach: an optional section. Absent, flowd knows the projects of `projects:` only, as before.
+    // Status: implemented, compile only, untested.
+    /// The rule for projects admitted while flowd runs ([`crate::hosted_projects`]). Absent, there are none.
+    #[serde(default)]
+    pub hosted_projects: Option<crate::hosted_projects::HostedProjectsRule>,
 }
 
 /// One `projects:` entry in policy.yaml — deserialized shape of
@@ -644,7 +676,9 @@ fn apply_unset_root_defaults(
     user_layout_available: bool,
 ) -> Result<(), String> {
     let written: WrittenRoots = serde_saphyr::from_str(text).unwrap_or_default();
-    if config.profile != Some(forge_flowd_protocol::InstallProfile::Protected) {
+    if config.profile != Some(forge_flowd_protocol::InstallProfile::Protected)
+        && config.closed_account.is_none()
+    {
         let all_written = written.socket.is_some()
             && written.cache_root.is_some()
             && written.run_root.is_some()
@@ -692,6 +726,8 @@ pub fn unix_now() -> u64 {
 
 /// Validate flowd configuration against deployment profile and security invariants.
 pub fn validate_flowd_config(config: &FlowdConfig, path: &Path) -> Result<(), String> {
+    crate::closed_account::validate_config(config)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if config.uid_authority == UidAuthority::Retired
         && config.legacy_listener == Some(LegacyListenerMode::LegacyUid)
     {
@@ -744,6 +780,18 @@ pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
         .map_err(|e| format!("{}: YAML parse error: {e}", path.display()))?;
     crate::execution::validate_registered_projects(&config.projects)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::workflow_versions::validate_grants(&config.workflow_registration, &config.projects)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::workflow_versions::validate_secret_grants(&config.workflow_secrets, &config.projects)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::check_reuse::validate_grants(&config.check_reuse, &config.projects)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::attempt_readers::validate(&config.attempt_readers, &config.projects)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // Hosted projects (owner decision 21, `crate::hosted_projects`). Compile only, untested.
+    if let Some(rule) = &config.hosted_projects {
+        crate::hosted_projects::validate(rule).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     Ok(config)
 }
 

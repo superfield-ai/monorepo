@@ -395,7 +395,9 @@ pub fn verify_receipt(
 }
 
 /// [`verify_receipt`] plus the protected-gate rule: a receipt that verifies
-/// but was issued by a `developer` install cannot satisfy a protected gate.
+/// but was issued by a `developer` install cannot satisfy a protected gate,
+/// and a closed-account receipt passes a closed-account gate only
+/// ([`InstallProfile::satisfies`]).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_receipt_for_gate(
     receipt: &ExecutionReceipt,
@@ -416,7 +418,7 @@ pub fn verify_receipt_for_gate(
         now,
         trust,
     )?;
-    if gate_profile == InstallProfile::Protected && !verdict.satisfies_protected {
+    if !verdict.install_profile.satisfies(gate_profile) {
         return Err(ReceiptVerificationError::InstallProfileNotProtected(
             verdict.install_profile.as_str().to_string(),
         ));

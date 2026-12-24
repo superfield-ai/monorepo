@@ -246,6 +246,11 @@ impl Repo {
         self.inner.git_dir()
     }
 
+    /// The configuration file every worktree of the repository shares. Git reads `receive.*` from it.
+    fn config_path(&self) -> PathBuf {
+        self.inner.common_dir().join("config")
+    }
+
     /// The runtime-state directory `<git-dir>/sharp` (§4).
     pub fn sharp_dir(&self) -> PathBuf {
         self.inner.git_dir().join("sharp")
@@ -254,6 +259,15 @@ impl Repo {
     /// Whether the repository has no working copy at all.
     pub fn is_bare(&self) -> bool {
         self.inner.is_bare()
+    }
+
+    // Plan: sharp-forge-compose-candidate (docs/prototypes/forge-prototype-plan.md sections 4.5 and 6)
+    // Intent: forecast a merge of pushed branches and leave the pushed repository as it was.
+    // Approach: gitoxide's in-memory object store. Every object written through this handle stays in the handle.
+    // Status: implemented and untested. Only `forge::preview_candidate` calls it, and no verb does.
+    /// The same repository with every later object write kept in memory. Ref updates are not covered.
+    pub fn with_objects_in_memory(self) -> Repo {
+        Repo::new(self.inner.with_object_memory())
     }
 }
 
@@ -798,8 +812,19 @@ pub fn notes_set(
     object: ObjectId,
     bytes: &[u8],
 ) -> Result<(), SharpError> {
+    notes_update(repo, notes_ref, object, |_| Ok(Some(bytes.to_vec()))).map(|_| ())
+}
+
+/// [`notes_set`] with the text made from the note that is there: its blob id and its bytes. `None` from `text`
+/// writes nothing. The look and the write are one compare-and-swap, so `text` runs again when another writer
+/// comes between. The note it replaces stays in the history of the notes ref. Returns whether it wrote.
+pub fn notes_update(
+    repo: &Repo,
+    notes_ref: &str,
+    object: ObjectId,
+    text: impl Fn(Option<(ObjectId, &[u8])>) -> Result<Option<Vec<u8>>, SharpError>,
+) -> Result<bool, SharpError> {
     let name = notes_ref_name(notes_ref);
-    let blob = write_blob(repo, bytes)?;
     let hex = object.to_string();
     let new_path = note_fanout_path(object);
     let mut last_err = None;
@@ -810,13 +835,23 @@ pub fn notes_set(
             None => None,
         };
         let mut deletes = Vec::new();
-        if let Some(t) = base_tree {
-            if let Some((old_path, _)) = note_lookup(repo, t, &hex)? {
+        let there = match base_tree {
+            Some(t) => note_lookup(repo, t, &hex)?,
+            None => None,
+        };
+        let bytes = match there {
+            Some((old_path, old)) => {
                 if old_path != new_path {
                     deletes.push(old_path);
                 }
+                text(Some((old, &read_blob(repo, old)?)))?
             }
-        }
+            None => text(None)?,
+        };
+        let Some(bytes) = bytes else {
+            return Ok(false);
+        };
+        let blob = write_blob(repo, &bytes)?;
         let tree = edit_tree(
             repo,
             base_tree,
@@ -831,7 +866,7 @@ pub fn notes_set(
             &format!("Notes added by 'sharp' for {hex}\n"),
         )?;
         match update_ref_cas(repo, &name, commit, tip, &format!("notes add {hex}")) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(true),
             Err(e @ SharpError::RefCasFailed { .. }) => last_err = Some(e),
             Err(e) => return Err(e),
         }
@@ -1848,6 +1883,23 @@ fn copy_objects(src: &Repo, dst: &Repo, ids: &[ObjectId]) -> Result<usize, Sharp
     Ok(n)
 }
 
+/// Make `dir` a working copy of the last of `commits`: its files, and a repository of its own that holds each
+/// commit and its tree. No earlier history comes along, and `src` is only read.
+pub fn export_working_copy(src: &Repo, dir: &Path, commits: &[ObjectId]) -> Result<(), SharpError> {
+    let Some(last) = commits.last() else {
+        return Err(SharpError::Usage("no commit to export".into()));
+    };
+    checkout_tree(src, read_commit(src, *last)?.tree, dir)?;
+    let dst = Repo::new(gix::init(dir).map_err(g)?);
+    let has = |id: ObjectId| dst.inner.has_object(id.0);
+    let mut ids = commits.to_vec();
+    let mut seen = HashSet::new();
+    for c in commits {
+        tree_objects(src, read_commit(src, *c)?.tree, &has, &mut seen, &mut ids)?;
+    }
+    copy_objects(src, &dst, &ids).map(|_| ())
+}
+
 fn set_head_symbolic(repo: &Repo, target: &str) -> Result<(), SharpError> {
     let edit = RefEdit {
         change: Change::Update {
@@ -1881,6 +1933,43 @@ fn write_remote_config(repo: &Repo, name: &str, url: &str) -> Result<(), SharpEr
     )
     .map_err(g)?;
     std::fs::write(&path, cfg.to_bstring())?;
+    Ok(())
+}
+
+/// Whether git refuses a push to every one of `prefixes` here, by `receive.hideRefs` in the repository's own
+/// configuration. A value that shows a ref again (`!`) makes the answer no, whatever it names.
+pub fn push_refuses(repo: &Repo, prefixes: &[&str]) -> Result<bool, SharpError> {
+    let path = repo.config_path();
+    let cfg =
+        gix::config::File::from_path_no_includes(path, gix::config::Source::Local).map_err(g)?;
+    let values = |key: &str| cfg.raw_values(key).unwrap_or_default();
+    let hidden = values("receive.hideRefs");
+    let shown_again = hidden
+        .iter()
+        .chain(values("transfer.hideRefs").iter())
+        .any(|v| v.starts_with(b"!"));
+    Ok(!shown_again && prefixes.iter().all(|p| hidden.iter().any(|v| v == *p)))
+}
+
+/// Make git refuse a push to every one of `prefixes`. The file is replaced in one rename, so a concurrent `git`
+/// reads the old configuration or the new one.
+pub fn refuse_push(repo: &Repo, prefixes: &[&str]) -> Result<(), SharpError> {
+    let path = repo.config_path();
+    let mut cfg =
+        gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)
+            .map_err(g)?;
+    let have = cfg.raw_values("receive.hideRefs").unwrap_or_default();
+    let mut section = cfg
+        .section_mut_or_create_new("receive", None::<&BStr>)
+        .map_err(g)?;
+    for p in prefixes {
+        if !have.iter().any(|v| v == *p) {
+            section.push("hideRefs", Some(BStr::new(p))).map_err(g)?;
+        }
+    }
+    let tmp = path.with_file_name(format!("config.sharp.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, cfg.to_bstring())?;
+    std::fs::rename(&tmp, &path)?;
     Ok(())
 }
 

@@ -226,6 +226,30 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
         }
     }
 
+    // The closed-account profile runs flowd as the account that owns the store, which has no fixed name.
+    let store_owner = match &config.closed_account {
+        Some(_) => {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&durable_root)
+                .map_err(|e| format!("refusing: {}: {e}", durable_root.display()))?;
+            if !meta.is_dir() || meta.uid() == 0 {
+                return Err(format!(
+                    "refusing: {} must be a directory of the closed account",
+                    durable_root.display()
+                ));
+            }
+            Some((meta.uid(), meta.gid()))
+        }
+        None => invoker.flowd_uid.zip(invoker.flowd_gid),
+    };
+    // Every process of a closed account can write in the store, and could put a link there for root to follow. So root
+    // steps down to that account while it works in the store, and nothing has to change its owner afterwards.
+    let stepped_down = match store_owner {
+        Some((uid, gid)) if request.privileged && config.closed_account.is_some() => {
+            Some(SteppedDown::to(uid, gid)?)
+        }
+        _ => None,
+    };
     let store = forge_flowd_proto_grpc::DurableStore::create_or_open(
         &durable_root,
         &installation,
@@ -268,11 +292,16 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
     // write to; hand the store to flowd before anything reads it. Without
     // `--privileged` the files stay owned by the invoking account, which is
     // the account that runs the store in a same-user install.
-    if request.privileged {
-        if let (Some(uid), Some(gid)) = (invoker.flowd_uid, invoker.flowd_gid) {
+    let audit_path = store.audit_path().to_path_buf();
+    if stepped_down.is_some() {
+        // The store closes its files as the account too.
+        drop(store);
+    } else if request.privileged {
+        if let Some((uid, gid)) = store_owner {
             chown_tree(&durable_root, uid, gid)?;
         }
     }
+    drop(stepped_down);
 
     let written_to = match &request.out {
         Some(path) => {
@@ -294,7 +323,7 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
         credential_id,
         bearer_token: token,
         durable_root,
-        audit_path: store.audit_path().to_path_buf(),
+        audit_path,
         server_fingerprint,
         revoked_sessions,
         written_to,
@@ -320,19 +349,85 @@ fn write_secret_file(path: &Path, secret: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Root working as the owner of the store. Dropping it makes the process root again.
+struct SteppedDown {
+    groups: Vec<libc::gid_t>,
+    gid: libc::gid_t,
+}
+
+impl SteppedDown {
+    fn to(uid: u32, gid: u32) -> Result<Self, String> {
+        let failed = |what: &str| {
+            let why = std::io::Error::last_os_error();
+            Err(format!("refusing: cannot work as uid {uid}: {what}: {why}"))
+        };
+        // SAFETY: `getgroups` writes at most the count it is given, into a buffer of that size.
+        let (groups, own) = unsafe {
+            let count = libc::getgroups(0, std::ptr::null_mut());
+            let Ok(size) = usize::try_from(count) else {
+                return failed("getgroups");
+            };
+            let mut groups = vec![0; size];
+            if libc::getgroups(count, groups.as_mut_ptr()) != count {
+                return failed("getgroups");
+            }
+            (groups, libc::getegid())
+        };
+        let root = SteppedDown { groups, gid: own };
+        // SAFETY: these calls take integers and an empty list. From here on `root` undoes them.
+        unsafe {
+            if libc::setgroups(0, std::ptr::null()) != 0 {
+                return failed("setgroups");
+            }
+            if libc::setegid(gid) != 0 {
+                return failed("setegid");
+            }
+            if libc::seteuid(uid) != 0 {
+                return failed("seteuid");
+            }
+        }
+        Ok(root)
+    }
+}
+
+impl Drop for SteppedDown {
+    fn drop(&mut self) {
+        // SAFETY: as in `to`. The list is the one `getgroups` filled.
+        let back = unsafe {
+            libc::seteuid(0) == 0
+                && libc::setegid(self.gid) == 0
+                && libc::setgroups(self.groups.len(), self.groups.as_ptr()) == 0
+        };
+        if !back {
+            eprintln!("flowd bootstrap: cannot become root again");
+            std::process::abort();
+        }
+    }
+}
+
+/// Give the store to flowd's account. A link is refused and never followed: the store holds none, so somebody put it there.
 fn chown_tree(root: &Path, uid: u32, gid: u32) -> Result<(), String> {
-    use std::os::unix::fs::chown;
-    chown(root, Some(uid), Some(gid))
+    use std::os::unix::fs::lchown;
+    lchown(root, Some(uid), Some(gid))
         .map_err(|e| format!("cannot chown {}: {e}", root.display()))?;
     for entry in
         std::fs::read_dir(root).map_err(|e| format!("cannot read {}: {e}", root.display()))?
     {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        if path.is_dir() {
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if kind.is_symlink() {
+            return Err(format!(
+                "refusing: {} is a link, and the session store holds none",
+                path.display()
+            ));
+        }
+        if kind.is_dir() {
             chown_tree(&path, uid, gid)?;
         } else {
-            chown(&path, Some(uid), Some(gid))
+            lchown(&path, Some(uid), Some(gid))
                 .map_err(|e| format!("cannot chown {}: {e}", path.display()))?;
         }
     }

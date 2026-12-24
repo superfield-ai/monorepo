@@ -159,6 +159,9 @@ pub struct Config {
     /// The paths of the `Volumes` object, sorted.
     #[serde(default, deserialize_with = "keys_of_an_object")]
     pub volumes: Option<Vec<String>>,
+    /// The signal that asks the image's process to stop, as `docker stop`
+    /// reads it: a name such as `SIGINT`.
+    pub stop_signal: Option<String>,
 }
 
 /// `Volumes` is Go's `map[string]struct{}`: an object whose values are objects.

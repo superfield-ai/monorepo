@@ -1459,6 +1459,7 @@ pub use build_contexts::{resolve_build_contexts, BuildContext};
 pub mod bounded_lock;
 pub mod egress;
 pub mod egress_proxy;
+pub mod fastenv_exec;
 pub mod identity;
 // Hero Pass synthesis proposals (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod images;

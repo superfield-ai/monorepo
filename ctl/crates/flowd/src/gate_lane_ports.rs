@@ -272,7 +272,7 @@ impl<'a> GateRunPort<'a> {
                 let (mounts, warnings, custody) = crate::secret_delivery::cache_mount_args(
                     root,
                     &project.project_id,
-                    &self.record.execution_profile,
+                    &crate::workflow_versions::cache_partition(self.record),
                     !self.record.manifest.environment.is_empty(),
                     &step_id,
                     &self.record.manifest.mounts,
@@ -285,6 +285,24 @@ impl<'a> GateRunPort<'a> {
                 custody
             }
             None => forge_core::cache::EphemeralDirs::default(),
+        };
+        // The owner's store of compiled crates, read-only, and a store of the attempt's own (prototype step runtime
+        // only, `build_store_mounts`). A store that cannot be bound costs a compile and never fails the step.
+        let asked_command = command.clone();
+        let step_store = match engine.build_store.as_ref().map(|s| s.for_step(project, self.record)) {
+            Some(Ok(store)) => store,
+            Some(Err(why)) => {
+                eprintln!("flowd: warning: step {step_id} runs with no build store: {why}");
+                None
+            }
+            None => None,
+        };
+        let command = match &step_store {
+            Some(store) => {
+                sandbox.docker_args.extend(store.mounts.iter().cloned());
+                format!("{}{command}", store.exports)
+            }
+            None => command,
         };
         // The container is created `--name <persisted runtime name>` with the
         // attempt labels; a record from before names existed gets its name
@@ -305,8 +323,8 @@ impl<'a> GateRunPort<'a> {
         // `secret-identity-delivery`: resolve, then check identity, ownership
         // and the network+secrets permission before anything is delivered.
         let prepared = engine
-            .secret_env(project, &self.record.manifest)
-            .and_then(|secrets| {
+            .step_secrets(project, self.record, &step_id)
+            .and_then(|(secrets, scrub)| {
                 crate::secret_delivery::prepare_step(
                     &profile,
                     &engine.run_root,
@@ -316,9 +334,10 @@ impl<'a> GateRunPort<'a> {
                     secrets,
                     crate::secret_delivery::authority_identity(),
                 )
+                .map(|prepared| (prepared.env, scrub))
             });
         let (env, secret_values) = match prepared {
-            Ok(p) => (p.env, p.secret_values),
+            Ok(prepared) => prepared,
             Err(why) => {
                 engine.remove_secret_dir(execution_id);
                 self.result = Some(GateStepResult::Refused(why.clone()));
@@ -374,14 +393,61 @@ impl<'a> GateRunPort<'a> {
             return self.errored(e);
         }
 
-        let run = engine.step_runner.run(
-            &command,
-            Path::new(&self.record.workspace),
-            &sandbox,
-            &env,
-            &label,
-            output_budget,
-        );
+        // Sharp's trace of the run's change, once, before the attempt's first step runs. Then this step's part of
+        // it: run as written, run with the selected tests, or not run at all (`crate::sharp_selection`).
+        if self
+            .record
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.trace_json.is_empty())
+        {
+            let (trace_json, millis) = engine.selection_trace(project, self.record, &label, output_budget);
+            if let Some(state) = self.record.selection.as_mut() {
+                state.trace_json = trace_json;
+                state.millis = millis;
+            }
+            if let Err(e) = engine.save(self.record) {
+                let _ = engine.watchdog_manager.disarm(&wd.watchdog_id);
+                self.record.active_watchdog_id = None;
+                return self.errored(e);
+            }
+        }
+        let decision = match &self.record.selection {
+            Some(state) => serde_json::from_str::<serde_json::Value>(&state.trace_json)
+                .map(|trace| crate::sharp_selection::decision(&trace, &step_id))
+                // A trace nobody can read selects nothing: the step runs as written.
+                .unwrap_or(crate::sharp_selection::StepDecision::Plain),
+            None => crate::sharp_selection::StepDecision::Plain,
+        };
+        let not_reached = matches!(decision, crate::sharp_selection::StepDecision::NotReached(_));
+        let run = match decision {
+            crate::sharp_selection::StepDecision::NotReached(reason) => Ok(StepRun {
+                exit_code: Some(0),
+                stdout: format!(
+                    "flowd: step {step_id} did not run: Sharp's trace says no check of it is reached by this \
+                     change ({reason}). Send the run again with force_full_run to run it.\n"
+                ),
+                stderr: String::new(),
+                failed_command: None,
+                output_exhausted: false,
+            }),
+            crate::sharp_selection::StepDecision::With(settings) => engine.step_runner.run(
+                &format!("{settings}{command}"),
+                Path::new(&self.record.workspace),
+                &sandbox,
+                &env,
+                &label,
+                output_budget,
+            ),
+            crate::sharp_selection::StepDecision::Plain => engine.step_runner.run(
+                &command,
+                Path::new(&self.record.workspace),
+                &sandbox,
+                &env,
+                &label,
+                output_budget,
+            ),
+        };
 
         let _ = engine.watchdog_manager.disarm(&wd.watchdog_id);
         self.record.active_watchdog_id = None;
@@ -399,6 +465,16 @@ impl<'a> GateRunPort<'a> {
 
         // A runner that could not report is an uncertain runtime: the step may
         // or may not have run. Nothing is logged for it; the engine reconciles.
+        if let Some(store) = &step_store {
+            store.step_ended();
+        }
+        // The agent reads the command it wrote, without the store's settings in front.
+        let run = run.map(|mut run| {
+            if run.failed_command.is_some() {
+                run.failed_command = Some(asked_command.clone());
+            }
+            run
+        });
         let run = match run {
             Ok(r) => r,
             Err(why) => {
@@ -427,6 +503,27 @@ impl<'a> GateRunPort<'a> {
 
         let step_bytes = (run.stdout.len() + run.stderr.len()) as u64;
         self.record.output_bytes = self.record.output_bytes.saturating_add(step_bytes);
+        // What really ran the step, what it used and the end of what it printed, for whoever may read the attempt.
+        // After the scrub `stdout` holds both streams, and `stderr` is still as the step wrote it, so only
+        // `stdout` is kept.
+        self.record.step_runs.retain(|f| f.step_id != step_id);
+        self.record.step_runs.push(forge_flowd_protocol::StepRunFacts {
+            step_id: step_id.clone(),
+            // A step a selection left out names no runtime: nothing ran it.
+            runtime: if not_reached {
+                crate::sharp_selection::NOT_REACHED.to_string()
+            } else {
+                engine.step_runner.kind().to_string()
+            },
+            account_json: if not_reached {
+                String::new()
+            } else {
+                engine.step_runner.take_account(&label).unwrap_or_default()
+            },
+            output_tail: forge_flowd_protocol::StepRunFacts::tail_of(&run.stdout),
+            // The size of the text the tail is cut from. `step_bytes` above counts `stderr` a second time.
+            output_bytes: run.stdout.len() as u64,
+        });
         self.record.steps[idx].finished_at = Some(now);
         self.record.steps[idx].exit_code = run.exit_code;
         self.record.steps[idx].failed_command = run.failed_command.clone();

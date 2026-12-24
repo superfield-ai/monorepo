@@ -291,6 +291,139 @@ pub fn diff(base: &[Item], derived: &[Item]) -> Option<Vec<Edit>> {
     Some(edits)
 }
 
+// ── Comments ────────────────────────────────────────────────────────────────
+
+/// A Rust source as its code tokens and the plain comments between them.
+/// `gaps[i]` holds the comments before `code[i]`, and the last gap ends the file.
+struct Cut {
+    code: Vec<Item>,
+    gaps: Vec<Vec<Item>>,
+}
+
+fn cut(src: &str) -> Option<Cut> {
+    let (mut code, mut gaps) = (Vec::new(), vec![Vec::new()]);
+    for mut item in rust_tokens(src)? {
+        // The grammar puts the line end inside a doc comment's node.
+        item.span.end = item.span.start + item.text(src).trim_end().len();
+        item.key = format!("{}:{}", item.kind, item.text(src));
+        if crate::ast_equivalence::is_plain_comment(&item.kind, item.text(src)) {
+            gaps.last_mut()?.push(item);
+        } else {
+            code.push(item);
+            gaps.push(Vec::new());
+        }
+    }
+    Some(Cut { code, gaps })
+}
+
+fn keys(items: &[Item]) -> Vec<&str> {
+    items.iter().map(|i| i.key.as_str()).collect()
+}
+
+/// Whether only spaces stand between `at` and the start of its line.
+fn starts_line(src: &str, at: usize) -> bool {
+    let before = src[..at].trim_end_matches([' ', '\t']);
+    before.is_empty() || before.ends_with('\n')
+}
+
+/// The gaps of `host` where the comments of the base gap `gap` can sit now.
+fn landing_gaps(edits: &[Edit], gap: usize) -> std::ops::RangeInclusive<usize> {
+    let mut shift = (0usize, 0usize);
+    for e in edits {
+        if e.bs <= gap && gap <= e.be {
+            return e.ds..=e.de;
+        }
+        if e.be < gap {
+            shift = (e.be, e.de);
+        }
+    }
+    let at = shift.1 + (gap - shift.0);
+    at..=at
+}
+
+/// Apply the comment edits of `trivia` to `host` (taxonomy A7). `trivia` has the
+/// code tokens of `base`, and `host` changed the code. `None` when one comment
+/// edit has no sure place in `host`, or when `host` edited that comment too. The
+/// result is parsed again: it has the code of `host` and every comment.
+pub fn splice_comments(base: &str, trivia: &str, host: &str) -> Option<String> {
+    let (b, t, h) = (cut(base)?, cut(trivia)?, cut(host)?);
+    if keys(&b.code) != keys(&t.code) {
+        return None;
+    }
+    let edits = diff(&b.code, &h.code)?;
+    let mut want: Vec<Vec<&str>> = h.gaps.iter().map(|g| keys(g)).collect();
+    let mut used = BTreeSet::new();
+    let mut splices: Vec<(Range<usize>, String)> = Vec::new();
+    for (gap, (old, new)) in b.gaps.iter().zip(&t.gaps).enumerate() {
+        let (old_keys, new_keys) = (keys(old), keys(new));
+        if old_keys == new_keys {
+            continue;
+        }
+        let mut places = landing_gaps(&edits, gap);
+        let at = if old.is_empty() {
+            // A new comment belongs to both of its neighbours, so both must still be there.
+            (places.start() == places.end()).then_some(*places.start())?
+        } else {
+            let holds = |g: &usize| keys(&h.gaps[*g]) == old_keys;
+            let first = places.find(holds)?;
+            if places.any(|g| holds(&g)) {
+                return None;
+            }
+            first
+        };
+        if !used.insert(at) {
+            return None;
+        }
+        let there = &h.gaps[at];
+        if old.is_empty() && !there.is_empty() {
+            if keys(there) == new_keys {
+                continue; // Both sides added it.
+            }
+            return None;
+        }
+        let next = |c: &Cut, src: &str, g: usize| c.code.get(g).map_or(src.len(), |i| i.span.start);
+        splices.push(match (there.first(), new.first()) {
+            (Some(first), Some(from)) => (
+                first.span.start..there.last()?.span.end,
+                trivia[from.span.start..new.last()?.span.end].to_string(),
+            ),
+            (Some(first), None) => {
+                let (start, end) = (first.span.start, there.last()?.span.end);
+                if starts_line(host, start) {
+                    (start..next(&h, host, at), String::new())
+                } else {
+                    let start = host[..start].trim_end_matches([' ', '\t']).len();
+                    (start..end, String::new())
+                }
+            }
+            (None, Some(from)) if starts_line(trivia, from.span.start) => {
+                let to = next(&h, host, at);
+                let text = &trivia[from.span.start..next(&t, trivia, gap)];
+                let line_end = if starts_line(host, to) { "" } else { "\n" };
+                (to..to, format!("{line_end}{text}"))
+            }
+            (None, Some(_)) => {
+                // It trails a token on the token's own line.
+                let end_before = |c: &Cut, g: usize| Some(c.code[g.checked_sub(1)?].span.end);
+                let to = end_before(&h, at)?;
+                let text = &trivia[end_before(&t, gap)?..new.last()?.span.end];
+                (to..to, text.to_string())
+            }
+            (None, None) => return None,
+        });
+        want[at] = new_keys;
+    }
+    let mut out = host.to_string();
+    splices.sort_by_key(|(range, _)| range.start);
+    for (range, text) in splices.iter().rev() {
+        out.replace_range(range.clone(), text);
+    }
+    let check = cut(&out)?;
+    let kept = keys(&check.code) == keys(&h.code)
+        && check.gaps.iter().map(|g| keys(g)).eq(want.iter().cloned());
+    kept.then_some(out)
+}
+
 // ── Merge ───────────────────────────────────────────────────────────────────
 
 /// Merge `a` and `b` over `base` at `level`. `Some(text)` when every edit of

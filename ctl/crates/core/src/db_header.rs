@@ -99,9 +99,24 @@ pub struct Database {
     #[serde(default)]
     pub composition_conflicts: HashMap<String, Vec<String>>,
     /// Composed batches, keyed by name (`forgectl-merge-feature-lands-batch-local`).
-    /// Node-local beside the queue, in `local.json`, so a batch write rewrites no feature file.
+    /// Beside the queue, in `local.json` unless `records_shared`, so a batch write rewrites no feature file.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub batches: HashMap<String, crate::batches::BatchRecord>,
+    /// Whether `merge_queue`, `composition_conflicts` and `batches` are plan files every writer sees, instead of
+    /// this node's own (`ctl-shared-batch-and-queue-records`, [`crate::plan::shared`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub records_shared: bool,
+    /// Tickets out of the line until a conflict is answered, by ticket. Saved in a shared plan only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub parked: HashMap<String, crate::types::ParkedTicket>,
+    /// The answers, by term. Saved in a shared plan only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub answers: HashMap<String, crate::types::TermAnswer>,
+
+    /// The most flowd runs a split of a failed candidate may spend, set per project. It lives in `plan.yaml`
+    /// ([`crate::plan::schema::QUEUE_POLICY_FORMAT_VERSION`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_split_budget: Option<u32>,
 
     /// What the plan store looked like when this database was loaded.
     ///

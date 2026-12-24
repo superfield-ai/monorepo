@@ -4,7 +4,8 @@
 # with `realloc(): invalid next size`. Pass a value to a child through
 # `Command::env`, or inject it as a parameter. The only allowed callers are the
 # pre-main `.init_array` hooks in `crates/core/src/test_home.rs` and
-# `tests/support/mod.rs`, which run before any thread starts.
+# `tests/support/mod.rs`, which run before any thread starts, and flowd's
+# `closed_account::forget_listen_variables`, the first call of its `main`.
 disallowed-methods = [
     { path = "std::env::set_var", reason = "UB once threads run; use Command::env or a parameter (tests-never-mutate-process-env)" },
     { path = "std::env::remove_var", reason = "UB once threads run; use Command::env_remove or a parameter (tests-never-mutate-process-env)" },

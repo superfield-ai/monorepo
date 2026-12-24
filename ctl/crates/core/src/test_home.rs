@@ -42,7 +42,7 @@ pub fn scratch_home() -> PathBuf {
 /// test that runs cargo still finds its toolchain; the scratch `.gitconfig`
 /// gives git the commit identity the operator's config used to supply.
 ///
-/// `tests-never-mutate-process-env`: one of the two places in the workspace
+/// `tests-never-mutate-process-env`: one of the three places in the workspace
 /// allowed past the `std::env::set_var` ban in `clippy.toml`, because it runs
 /// before `main` and so before any thread that could read the environment.
 #[allow(clippy::disallowed_methods)]

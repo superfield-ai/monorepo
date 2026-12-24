@@ -41,7 +41,7 @@ while IFS=$'\t' read -r id reason lanes; do
   [ -n "$reason" ] || { echo "no reason for $id" >&2; exit 1; }
   # A test attribute (#[test], #[tokio::test], #[tokio::test(flavor = ..)]) must precede `fn name(`,
   # with only more attributes, comments, or blank lines between. The checker reads source and never
-  # runs cargo, so a test behind a cargo feature (sharp's non-selection-verbs) is seen the same way.
+  # runs cargo, so a test behind a cargo feature is seen the same way.
   awk -v name="$name" '
     /^[[:space:]]*#\[([A-Za-z0-9_]+::)*test([](]|[[:space:]]*\()/ { armed = 1; next }
     /^[[:space:]]*(#|\/\/|$)/ { next }

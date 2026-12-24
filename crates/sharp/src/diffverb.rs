@@ -113,6 +113,18 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         .get_many::<String>("path")
         .map(|p| p.map(|s| s.trim_matches('/').to_string()).collect())
         .unwrap_or_default();
+    diff(repo, a, b, patch, context, &filters)
+}
+
+/// The library entry behind `diff`: what changed from `a` to `b`, limited to `filters` when there are any.
+pub fn diff(
+    repo: &Repo,
+    a: &str,
+    b: &str,
+    patch: bool,
+    context: u32,
+    filters: &[String],
+) -> Result<Value, SharpError> {
     let tree_a = gitlib::resolve_tree(repo, a)?;
     let tree_b = gitlib::resolve_tree(repo, b)?;
     let mut changes = Vec::new();

@@ -35,9 +35,11 @@ use pb::{
     BeginExecutionRequest, BeginExecutionResponse, CancelExecutionRequest, CancelExecutionResponse,
     CreateChildSessionRequest, CreateChildSessionResponse, EnrollControllerRequest,
     EnrollControllerResponse, GetExecutionRequest, GetExecutionResponse, GetServerInfoRequest,
-    GetServerInfoResponse, PerformGateRequest, PerformGateResponse, RevokeSessionRequest,
-    RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse, SubmitRunRequest,
-    SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
+    GetServerInfoResponse, PerformGateRequest, PerformGateResponse, RegisterWorkflowRequest,
+    RegisterWorkflowResponse, RequestReuseRequest, RequestReuseResponse, ResolveWorkflowRequest,
+    ResolveWorkflowResponse, RevokeSessionRequest, RevokeSessionResponse, RotateCredentialRequest,
+    RotateCredentialResponse, SubmitRunRequest, SubmitRunResponse, WatchOperationRequest,
+    WatchOperationResponse,
 };
 pub use session::{AuthorizedContext, SessionStore, StoredSession};
 pub use status::{grpc_status, grpc_status_from_durable, grpc_status_from_refusal};
@@ -1453,12 +1455,16 @@ impl Flowd for FlowdService {
                 .into();
             let backend = self.execution_backend_required()?.clone();
 
+            let reader = backend.clone();
             let record = tokio::task::spawn_blocking(move || backend.get_attempt(execution_id))
                 .await
                 .map_err(|e| Status::internal(format!("task join error: {}", e)))?
                 .map_err(Self::status_from_protocol_error)?;
-            self.session_store
-                .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
+            // The operator may let one more session read this project's attempts. Every other call stays the owner's.
+            if !reader.may_read_attempts(&record.project_id, &auth_ctx.session_id) {
+                self.session_store
+                    .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
+            }
             Ok(TonicResponse::new(GetExecutionResponse {
                 state: Some(execution_state_from_record(record)),
                 error: None,
@@ -1607,6 +1613,260 @@ impl Flowd for FlowdService {
             }))
         })
         .await
+    }
+
+    async fn register_workflow(
+        &self,
+        request: TonicRequest<RegisterWorkflowRequest>,
+    ) -> Result<TonicResponse<RegisterWorkflowResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let inner = request.get_ref().clone();
+            let backend = self.execution_backend_required()?.clone();
+            // The request is its own idempotency key: the same bytes give the same version.
+            let key = {
+                let digest = session::sha256_digest(&prost::Message::encode_to_vec(&inner));
+                format!("workflow.register:{}", session::hex_encode(&digest))
+            };
+            let (operation_id, recovered, registered_by) = self.session_store.admit_operation(
+                &token,
+                "workflow.register",
+                Some(&inner.project_id),
+                &key,
+                &key,
+                false,
+            )?;
+            let registration = forge_flowd_protocol::forge_host::WorkflowRegistration {
+                project_id: inner.project_id,
+                flow: forge_flowd_protocol::GateFlowPin {
+                    name: inner.name,
+                    path: inner.path,
+                    digest: inner.digest,
+                },
+                registered_by,
+            };
+            let outcome = tokio::task::spawn_blocking(move || {
+                backend.register_workflow(&registration, &inner.file)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {e}")))?;
+            if !recovered {
+                let end = match &outcome {
+                    Ok(_) => OperationStatus::Succeeded,
+                    Err(_) => OperationStatus::Refused,
+                };
+                let durable = self.session_store.durable();
+                let _ = durable.transition_operation_status(&operation_id, end);
+            }
+            let held = outcome.map_err(Self::status_from_protocol_error)?;
+            Ok(TonicResponse::new(RegisterWorkflowResponse {
+                version: held.flow.digest,
+                created: held.created,
+                registered_by: held.registered_by,
+                registered_at: held.registered_at,
+                step_ids: held.step_ids,
+            }))
+        })
+        .await
+    }
+
+    async fn list_workflows(
+        &self,
+        request: TonicRequest<pb::ListWorkflowsRequest>,
+    ) -> Result<TonicResponse<pb::ListWorkflowsResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let project_id = request.get_ref().project_id.clone();
+            let caller = self.session_store.authenticate_and_authorize(
+                &token,
+                "workflow.register",
+                Some(&project_id),
+            )?;
+            let backend = self.execution_backend_required()?.clone();
+            let listed = tokio::task::spawn_blocking(move || {
+                backend.list_workflows(&project_id, &caller.session_id)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {e}")))?
+            .map_err(Self::status_from_protocol_error)?;
+            let workflows = listed.workflows.into_iter();
+            Ok(TonicResponse::new(pb::ListWorkflowsResponse {
+                workflows: workflows
+                    .map(|w| pb::ListedWorkflow {
+                        name: w.flow.name,
+                        path: w.flow.path,
+                        version: w.flow.digest,
+                        registered_by: w.registered_by,
+                        registered_at: w.registered_at,
+                        step_ids: w.step_ids,
+                    })
+                    .collect(),
+                more: listed.more,
+            }))
+        })
+        .await
+    }
+
+    async fn read_reuse_predictions(
+        &self,
+        request: TonicRequest<pb::ReadReusePredictionsRequest>,
+    ) -> Result<TonicResponse<pb::ReadReusePredictionsResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let project_id = request.get_ref().project_id.clone();
+            // Whoever may run the checks may read what was predicted about them.
+            let runs = self.session_store.authenticate_and_authorize(
+                &token,
+                "run.submit",
+                Some(&project_id),
+            );
+            let backend = self.execution_backend_required()?.clone();
+            if let Err(refused) = runs {
+                // So may a session that reads this project's attempts, as in `resolve_workflow`: the plan service
+                // holds `operation.read` and no `run.submit`, and a prediction says less than the attempt it is
+                // about. Without this the hosted plan's `read-reuse-predictions` was refused for every project
+                // (seen on the forge demo, 23 December 2026). Compile only, untested.
+                self.session_store
+                    .authenticate_and_authorize(&token, "operation.read", Some(&project_id))
+                    .ok()
+                    .filter(|who| backend.may_read_attempts(&project_id, &who.session_id))
+                    .ok_or(refused)?;
+            }
+            let read = tokio::task::spawn_blocking(move || backend.reuse_predictions(&project_id))
+                .await
+                .map_err(|e| Status::internal(format!("task join error: {e}")))?
+                .map_err(Self::status_from_protocol_error)?;
+            Ok(TonicResponse::new(pb::ReadReusePredictionsResponse {
+                predictions_json: serde_json::to_string(&read)
+                    .map_err(|e| Status::internal(e.to_string()))?,
+            }))
+        })
+        .await
+    }
+
+    async fn request_reuse(
+        &self,
+        request: TonicRequest<RequestReuseRequest>,
+    ) -> Result<TonicResponse<RequestReuseResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let inner = request.get_ref().clone();
+            if inner.idempotency_key.is_empty() {
+                return Err(Status::invalid_argument("missing idempotency key"));
+            }
+            let backend = self.execution_backend_required()?.clone();
+            let digest = session::hex_encode(&session::sha256_digest(
+                &prost::Message::encode_to_vec(&inner),
+            ));
+            let (execution_id, recovered, _) = self.session_store.admit_operation(
+                &token,
+                "run.submit",
+                Some(&inner.project_id),
+                &inner.idempotency_key,
+                &digest,
+                false,
+            )?;
+            let durable = self.session_store.durable_arc();
+            // A repeat gets the first answer back. A second receipt for one request could make two greens.
+            if recovered {
+                let answer = durable
+                    .get_operation(&execution_id)
+                    .map_err(grpc_status_from_durable)?
+                    .and_then(|op| op.result)
+                    .and_then(|r| serde_json::from_str(&r.stdout).ok())
+                    .ok_or_else(|| {
+                        Status::aborted("this request has no recorded answer, so it must run")
+                    })?;
+                return Ok(TonicResponse::new(reuse_response(answer)));
+            }
+            let end = |status| {
+                let _ = durable.transition_operation_status(&execution_id, status);
+            };
+            let outcome = tokio::task::spawn_blocking(move || {
+                backend.request_reuse(&forge_flowd_protocol::forge_host::ReuseRequest {
+                    execution_id,
+                    project_id: inner.project_id,
+                    source_oid: inner.source_oid,
+                    workflow_version: inner.workflow_version,
+                })
+            })
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {e}")))?;
+            let answer = match outcome {
+                Ok(answer) => answer,
+                Err(e) => {
+                    end(OperationStatus::Refused);
+                    return Err(Self::status_from_protocol_error(e));
+                }
+            };
+            // The answer is on disk before the caller sees it. An answer that cannot be kept is not given.
+            let kept = OperationResult {
+                exit_code: Some(0),
+                stdout: serde_json::to_string(&answer).unwrap_or_default(),
+                stderr: String::new(),
+                duration_ms: 0,
+            };
+            if let Err(e) = durable.set_operation_result(&execution_id, kept) {
+                end(OperationStatus::Failed);
+                return Err(grpc_status_from_durable(e));
+            }
+            end(OperationStatus::Running);
+            end(OperationStatus::Succeeded);
+            Ok(TonicResponse::new(reuse_response(answer)))
+        })
+        .await
+    }
+
+    async fn resolve_workflow(
+        &self,
+        request: TonicRequest<ResolveWorkflowRequest>,
+    ) -> Result<TonicResponse<ResolveWorkflowResponse>, Status> {
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let inner = request.get_ref().clone();
+            // Whoever may run the version may ask what to pin.
+            let project = Some(inner.project_id.as_str());
+            let runs = self
+                .session_store
+                .authenticate_and_authorize(&token, "run.submit", project);
+            let backend = self.execution_backend_required()?.clone();
+            if let Err(refused) = runs {
+                // So may a session the operator lets read this project's attempts: it compares one with this answer.
+                self.session_store
+                    .authenticate_and_authorize(&token, "operation.read", project)
+                    .ok()
+                    .filter(|who| backend.may_read_attempts(&inner.project_id, &who.session_id))
+                    .ok_or(refused)?;
+            }
+            let resolved = tokio::task::spawn_blocking(move || {
+                backend.resolve_workflow(&inner.project_id, &inner.version, &inner.source_oid)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {e}")))?
+            .map_err(Self::status_from_protocol_error)?;
+            Ok(TonicResponse::new(ResolveWorkflowResponse {
+                manifest_digest: resolved.manifest_digest,
+                required_step_ids: resolved.required_step_ids,
+                policy_version: resolved.policy_version,
+            }))
+        })
+        .await
+    }
+}
+
+fn reuse_response(answer: forge_flowd_protocol::forge_host::ReuseAnswer) -> RequestReuseResponse {
+    RequestReuseResponse {
+        receipt_json: answer
+            .receipt
+            .map(|r| serde_json::to_string(&r).unwrap_or_default())
+            .unwrap_or_default(),
+        manifest_digest: answer.manifest_digest,
+        rerun_because: answer.rerun_because,
     }
 }
 

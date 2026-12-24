@@ -430,7 +430,10 @@ impl Payments {
 pub fn balance(c: &mut Connection, tenant_id: &str, currency: &str) -> Result<i64> {
     let r = c.query(
         &format!(
+            // A pre-alpha grant is fake credit and counts like a prepaid balance (`pre_alpha.rs`). The table is empty
+            // unless the operator turned the pre-alpha setting on.
             "select (coalesce((select sum(amount_minor) from balance_credits where {t} and currency = $2), 0)
+                   + coalesce((select sum(amount_minor) from pre_alpha_grants where {t} and currency = $2), 0)
                    - coalesce((select sum(amount_minor) from usage_ledger where {t} and currency = $2), 0))::text",
             t = billing::TENANT_ROWS
         ),
@@ -513,8 +516,7 @@ pub fn billing_link(c: &mut Connection, tenant_id: &str) -> Result<String> {
 
 /// Decide whether a billable request may run, without holding anything: the balance plus the advance headroom,
 /// less what admitted work still holds, must be above zero. Work that will run calls [`reserve`] instead.
-// No edge caller is left: only the tests call this.
-#[cfg_attr(not(test), allow(dead_code))]
+// No edge caller is left: the forge's build store asks it before it prepares a build (`forge_store.rs`).
 pub fn admit(
     c: &mut Connection,
     origin: &str,
@@ -812,6 +814,8 @@ pub struct Page {
     pub currency: String,
     pub owed_minor: u64,
     pub balance_minor: i64,
+    /// The organization's pre-alpha grant of fake credit, when it has one (`pre_alpha.rs`).
+    pub pre_alpha: Option<(u64, String)>,
 }
 
 fn tenant_of_link(c: &mut Connection, billing_id: &str) -> Result<String> {
@@ -870,11 +874,13 @@ pub fn page(c: &mut Connection, billing_id: &str) -> Result<Page> {
     let tenant_id = tenant_of_link(c, billing_id)?;
     let currency = checkout_currency(c)?;
     let balance = balance(c, &tenant_id, &currency)?;
+    let pre_alpha = crate::pre_alpha::granted(c, &tenant_id)?;
     Ok(Page {
         tenant_id,
         currency,
         owed_minor: balance.min(0).unsigned_abs(),
         balance_minor: balance,
+        pre_alpha,
     })
 }
 
@@ -1093,7 +1099,11 @@ pub fn handle(
             authorize(&mut c, &r.billing_id, &r.address, &list)
                 .and_then(|_| page(&mut c, &r.billing_id))
                 .map(|p| {
-                    let doc = serde_json::json!({ "owed_minor": p.owed_minor, "balance_minor": p.balance_minor, "currency": p.currency });
+                    let mut doc = serde_json::json!({ "owed_minor": p.owed_minor, "balance_minor": p.balance_minor, "currency": p.currency });
+                    // A pre-alpha grant is shown as what it is (`pre_alpha.rs`).
+                    if let Some((granted, currency)) = p.pre_alpha {
+                        doc["pre_alpha_grant"] = serde_json::json!({ "granted_minor": granted, "currency": currency, "note": crate::pre_alpha::NOTE });
+                    }
                     (200, doc.to_string())
                 })
         }),

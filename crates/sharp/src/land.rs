@@ -126,9 +126,50 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
                 "--fission and --dry-run do not combine".into(),
             ));
         }
-        return fission_with(repo, branch, &target, &opts, runner.as_ref());
+        return print_stopped(fission_report(
+            repo,
+            branch,
+            &target,
+            &opts,
+            runner.as_ref(),
+        ));
     }
-    land_with(repo, branch, &target, &opts, runner.as_ref())
+    print_stopped(land_report(repo, branch, &target, &opts, runner.as_ref()))
+}
+
+/// A landing that stopped: the error, and the report the verb prints beside it when there is one (§10).
+#[derive(Debug)]
+pub struct Stopped {
+    /// What was found before the stop: the terms, the gate's output or what a fission deferred.
+    pub report: Option<Value>,
+    pub error: SharpError,
+}
+
+impl<E: Into<SharpError>> From<E> for Stopped {
+    fn from(e: E) -> Self {
+        Stopped {
+            report: None,
+            error: e.into(),
+        }
+    }
+}
+
+fn stopped(report: Value, error: SharpError) -> Stopped {
+    Stopped {
+        report: Some(report),
+        error,
+    }
+}
+
+/// The command line's half of [`Stopped`]: the report on stdout, the error to the caller. The library functions
+/// print nothing, because a server that links Sharp owns its own stdout.
+fn print_stopped(result: Result<Value, Stopped>) -> Result<Value, SharpError> {
+    result.map_err(|s| {
+        if let Some(report) = &s.report {
+            println!("{report}");
+        }
+        s.error
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -245,11 +286,64 @@ pub fn detect_gate(
     Ok(None)
 }
 
+/// A merged tree that asks for another gate than trunk's tree does, or for none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateChange {
+    /// The root file that made the difference.
+    pub path: String,
+    pub trunk: Vec<String>,
+    pub candidate: Option<Vec<String>>,
+}
+
+impl std::fmt::Display for GateChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let candidate = match &self.candidate {
+            Some(c) => format!("`{}`", c.join(" ")),
+            None => "no gate".into(),
+        };
+        write!(
+            f,
+            "the branch changes its own gate through {}: trunk's tree asks for `{}`, and the merged tree asks for \
+             {candidate}. Name the gate in trunk's `.sharp/policy.toml` first",
+            self.path,
+            self.trunk.join(" ")
+        )
+    }
+}
+
+/// Whether merging `tree` over `trunk` changes the detected gate (§7: a branch cannot change its own gate).
+/// `None` when trunk detects no gate, and when trunk's policy names one, because that one holds for every tree.
+pub fn gate_change(
+    repo: &Repo,
+    tree: ObjectId,
+    trunk: ObjectId,
+) -> Result<Option<GateChange>, SharpError> {
+    let policy = load_trunk_policy(repo, trunk)?;
+    let trunk_tree = gitlib::read_commit(repo, trunk)?.tree;
+    let Some((on_trunk, marker)) = detect_gate(repo, trunk_tree, &policy)? else {
+        return Ok(None);
+    };
+    let (candidate, path) = match detect_gate(repo, tree, &policy)? {
+        Some((command, _)) if command == on_trunk => return Ok(None),
+        // A file that wins over trunk's, or trunk's file is gone and another one counts now.
+        Some((command, from)) => {
+            let gone = gitlib::tree_lookup(repo, tree, &marker)?.is_none();
+            (Some(command), if gone { marker } else { from })
+        }
+        None => (None, marker),
+    };
+    Ok(Some(GateChange {
+        path,
+        trunk: on_trunk,
+        candidate,
+    }))
+}
+
 /// What the gate did for one tree. Serialized into the landing record.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GateReport {
     pub tree: ObjectId,
-    /// `passed`, `failed`, `timed out`, `vetoed`, `skipped`, `none`.
+    /// `passed`, `failed`, `timed out`, `vetoed`, `skipped`, `none`, `gate changed`.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
@@ -303,8 +397,23 @@ pub fn gate(repo: &Repo, tree: ObjectId, trunk: ObjectId) -> Result<GateReport, 
     gate_with(repo, tree, trunk, &SandboxedCheck::from_env())
 }
 
-/// [`gate`] through `runner`. [`HostCheck`] is the trusted-tree opt-out.
+/// [`gate`] through `runner`. [`HostCheck`] is the trusted-tree opt-out. A `tree` that changes trunk's gate
+/// ([`gate_change`]) does not pass, and nothing runs for it.
 pub fn gate_with(
+    repo: &Repo,
+    tree: ObjectId,
+    trunk: ObjectId,
+    runner: &dyn CheckRunner,
+) -> Result<GateReport, SharpError> {
+    if let Some(change) = gate_change(repo, tree, trunk)? {
+        return Ok(gate_changed(tree, trunk, &change));
+    }
+    gate_alone(repo, tree, trunk, runner)
+}
+
+/// The gate `tree` asks for, whatever trunk's tree asks for. Only for a tree that is not about to land: the honesty
+/// rule asks whether a branch passes alone, and the branch may be older than trunk's gate.
+pub(crate) fn gate_alone(
     repo: &Repo,
     tree: ObjectId,
     trunk: ObjectId,
@@ -492,9 +601,24 @@ fn gate_in(
 
 fn skipped(tree: ObjectId, trunk: ObjectId, why: &str) -> GateReport {
     GateReport {
-        tree,
-        status: "skipped".into(),
         skipped: Some(why.to_string()),
+        ..not_run(tree, trunk, "skipped")
+    }
+}
+
+fn gate_changed(tree: ObjectId, trunk: ObjectId, change: &GateChange) -> GateReport {
+    GateReport {
+        command: change.candidate.clone(),
+        stderr: Some(change.to_string()),
+        ..not_run(tree, trunk, "gate changed")
+    }
+}
+
+fn not_run(tree: ObjectId, trunk: ObjectId, status: &str) -> GateReport {
+    GateReport {
+        tree,
+        status: status.into(),
+        skipped: None,
         command: None,
         detected_from: None,
         exit: None,
@@ -515,6 +639,10 @@ fn gate_refusal(report: &GateReport) -> SharpError {
             hook: report.hook.clone().unwrap_or_default(),
             reason: report.hook_reason.clone().unwrap_or_default(),
         },
+        "gate changed" => SharpError::Refused(format!(
+            "gate changed: {}",
+            report.stderr.as_deref().unwrap_or("")
+        )),
         _ => SharpError::MergeRefused {
             diagnostics: format!(
                 "gate {} ({}): {}",
@@ -594,15 +722,23 @@ const GATE_LOOKBACK_OPS: usize = 256;
 /// operation log names for `projection_ref`. The ref itself goes when trunk
 /// moves (§6), but the note stays on the commit, so a dry run or a landing
 /// another process overtook still spares the gate on a disjoint trunk delta.
+/// The tree the gate ran on comes with it, for [`same_but_for_trunk`].
 fn remembered_gate(
     repo: &Repo,
     projection_ref: &str,
     branch_tip: ObjectId,
-) -> Result<Option<ObjectId>, SharpError> {
-    let gate_of = |commit: ObjectId| -> Result<Option<ObjectId>, SharpError> {
-        Ok(projection_git::load_note(repo, commit)?
+) -> Result<Option<Gated>, SharpError> {
+    let gate_of = |commit: ObjectId| -> Result<Option<Gated>, SharpError> {
+        let at = projection_git::load_note(repo, commit)?
             .filter(|n| n.branch_tip == branch_tip)
-            .and_then(|n| n.gated_at))
+            .and_then(|n| n.gated_at);
+        Ok(match at {
+            Some(trunk) => Some(Gated {
+                trunk,
+                tree: gitlib::read_commit(repo, commit)?.tree,
+            }),
+            None => None,
+        })
     };
     if let Some(commit) = gitlib::ref_target(repo, projection_ref)? {
         if let Some(g) = gate_of(commit)? {
@@ -618,6 +754,27 @@ fn remembered_gate(
         }
     }
     Ok(None)
+}
+
+/// A gate that passed: the trunk commit it stands for and the tree it ran on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Gated {
+    trunk: ObjectId,
+    tree: ObjectId,
+}
+
+/// Whether `tree` is the gated tree but for paths trunk changed since. A later answer to a term changes the merge
+/// of the same two tips, and no gate ran on that one.
+fn same_but_for_trunk(
+    repo: &Repo,
+    gated: Gated,
+    tree: ObjectId,
+    trunk: ObjectId,
+) -> Result<bool, SharpError> {
+    let delta: BTreeSet<String> = trunk_delta(repo, gated.trunk, trunk)?.into_iter().collect();
+    Ok(changeset::changed_paths(repo, gated.tree, tree)?
+        .iter()
+        .all(|p| delta.contains(p)))
 }
 
 // ── The plain path (§8) ─────────────────────────────────────────────────────
@@ -636,17 +793,19 @@ fn push_remote(repo: &Repo, trunk: ObjectId) -> Result<Option<(String, String)>,
 }
 
 /// The dilemma output: the projection's own object, tagged with the verb,
-/// printed on stdout before the exit-2 error goes to stderr (§8 step 1).
-fn dilemma(p: Projection) -> Result<Value, SharpError> {
+/// which the verb prints on stdout before the exit-2 error goes to stderr (§8 step 1).
+fn dilemma(p: Projection) -> Stopped {
     let mut out = p.to_json();
     out["verb"] = json!("land");
-    println!("{out}");
-    Err(SharpError::Dilemma(format!(
-        "{} unresolved term(s): the projection of {} over {} must be clean to land",
-        p.note.terms.len(),
-        p.note.branch,
-        p.note.target
-    )))
+    stopped(
+        out,
+        SharpError::Dilemma(format!(
+            "{} unresolved term(s): the projection of {} over {} must be clean to land",
+            p.note.terms.len(),
+            p.note.branch,
+            p.note.target
+        )),
+    )
 }
 
 /// Land `branch` into `target` (§8).
@@ -662,17 +821,26 @@ pub fn land_with(
     opts: &Options,
     runner: &dyn CheckRunner,
 ) -> Result<Value, SharpError> {
+    land_report(repo, branch, target, opts, runner).map_err(|s| s.error)
+}
+
+/// [`land_with`], keeping the report of a landing that stopped.
+pub fn land_report(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    opts: &Options,
+    runner: &dyn CheckRunner,
+) -> Result<Value, Stopped> {
     let branch_ref = projection_git::full_ref(branch);
     let target_ref = projection_git::full_ref(target);
     if branch_ref == target_ref {
-        return Err(SharpError::Usage(format!(
-            "{branch_ref} cannot land into itself"
-        )));
+        return Err(SharpError::Usage(format!("{branch_ref} cannot land into itself")).into());
     }
     let episode = open_episode(repo)?;
 
     // A gate that already ran for this branch tip carries over (§7).
-    let mut gated_at: Option<ObjectId> = match gitlib::ref_target(repo, &branch_ref)? {
+    let mut gated: Option<Gated> = match gitlib::ref_target(repo, &branch_ref)? {
         Some(tip) => remembered_gate(
             repo,
             &projection_git::projection_ref(&target_ref, &branch_ref),
@@ -686,7 +854,7 @@ pub fn land_with(
     for attempt in 1..=MAX_ATTEMPTS {
         let p = projection_git::ensure_with(repo, branch, target, runner)?;
         if !p.is_clean() {
-            return dilemma(p);
+            return Err(dilemma(p));
         }
         let target_tip = p.note.target_tip;
         let branch_tip = p.note.branch_tip;
@@ -694,14 +862,22 @@ pub fn land_with(
             return Err(SharpError::Refused(format!(
                 "{} is already reachable from {}: nothing to land",
                 p.note.branch, p.note.target
-            )));
+            ))
+            .into());
         }
         let footprint = branch_footprint(repo, branch_tip, target_tip)?;
 
         // 2. the gate, or the incremental skip
+        let gated_at = match gated {
+            Some(g) if same_but_for_trunk(repo, g, p.tree, target_tip)? => Some(g.trunk),
+            _ => None,
+        };
+        // A skipped gate must still be trunk's gate, so this is asked before the skip.
+        let change = gate_change(repo, p.tree, target_tip)?;
         let report = match regate_decision(repo, gated_at, target_tip, &footprint)? {
-            Ok(why) => skipped(p.tree, gated_at.unwrap_or(target_tip), &why),
-            Err(overlap) => {
+            Ok(why) if change.is_none() => skipped(p.tree, gated_at.unwrap_or(target_tip), &why),
+            decision => {
+                let overlap = decision.err().unwrap_or_default();
                 let r = gate_with(repo, p.tree, target_tip, runner)?;
                 if !r.passed() {
                     let out = json!({
@@ -715,13 +891,15 @@ pub fn land_with(
                         "gate": r,
                         "attempts": attempts,
                     });
-                    println!("{out}");
-                    return Err(gate_refusal(&r));
+                    return Err(stopped(out, gate_refusal(&r)));
                 }
                 r
             }
         };
-        gated_at = Some(report.gated_at);
+        gated = Some(Gated {
+            trunk: report.gated_at,
+            tree: p.tree,
+        });
         projection_git::set_gated_at(repo, p.commit, report.gated_at)?;
 
         if opts.dry_run {
@@ -765,7 +943,7 @@ pub fn land_with(
                 last_cas = Some(e);
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
 
         // 5. the log and the dependent projections
@@ -817,7 +995,7 @@ pub fn land_with(
                         });
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 },
             }
         }
@@ -841,7 +1019,9 @@ pub fn land_with(
             "episode": episode,
         }));
     }
-    Err(last_cas.unwrap_or_else(|| SharpError::Git("land: retries exhausted".into())))
+    Err(last_cas
+        .unwrap_or_else(|| SharpError::Git("land: retries exhausted".into()))
+        .into())
 }
 
 /// After a push, the tracking ref follows the remote.
@@ -965,18 +1145,28 @@ pub fn fission_with(
     opts: &Options,
     runner: &dyn CheckRunner,
 ) -> Result<Value, SharpError> {
+    fission_report(repo, branch, target, opts, runner).map_err(|s| s.error)
+}
+
+/// [`fission_with`], keeping the report of a fission that stopped.
+pub fn fission_report(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    opts: &Options,
+    runner: &dyn CheckRunner,
+) -> Result<Value, Stopped> {
     let branch_ref = projection_git::full_ref(branch);
     let target_ref = projection_git::full_ref(target);
     if branch_ref == target_ref {
-        return Err(SharpError::Usage(format!(
-            "{branch_ref} cannot land into itself"
-        )));
+        return Err(SharpError::Usage(format!("{branch_ref} cannot land into itself")).into());
     }
     let deferred_ref = format!("{branch_ref}-deferred");
     if gitlib::ref_target(repo, &deferred_ref)?.is_some() {
         return Err(SharpError::Refused(format!(
             "{deferred_ref} exists; land or undo it before another fission of {branch}"
-        )));
+        ))
+        .into());
     }
     let branch_tip = gitlib::ref_target(repo, &branch_ref)?
         .ok_or_else(|| SharpError::RefNotFound(branch_ref.clone()))?;
@@ -988,9 +1178,9 @@ pub fn fission_with(
     let mut changesets = gitlib::rev_walk(repo, &[branch_tip], &[trunk])?;
     changesets.reverse(); // oldest first
     if changesets.is_empty() {
-        return Err(SharpError::Refused(format!(
-            "{branch} has no changeset that {target} lacks"
-        )));
+        return Err(
+            SharpError::Refused(format!("{branch} has no changeset that {target} lacks")).into(),
+        );
     }
 
     let mut landed: Vec<Landed> = Vec::new();
@@ -1068,7 +1258,7 @@ pub fn fission_with(
                         .ok_or_else(|| SharpError::RefNotFound(target_ref.clone()))?;
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         match (outcome, deferral) {
@@ -1085,7 +1275,8 @@ pub fn fission_with(
                     observed: gitlib::ref_target(repo, &target_ref)?
                         .map(|i| i.to_hex())
                         .unwrap_or_default(),
-                })
+                }
+                .into())
             }
         }
     }
@@ -1238,14 +1429,14 @@ pub fn fission_with(
                         "landed": landed, "deferred": deferred, "deferred_branch": deferred_json,
                         "target": projection_git::short_ref(&target_ref), "tip": trunk, "reason": why,
                     });
-                    println!("{out}");
-                    return Err(SharpError::RefCasFailed {
+                    let lost = SharpError::RefCasFailed {
                         ref_name: format!("{name}/{}", projection_git::short_ref(&target_ref)),
                         expected: trunk.to_hex(),
                         observed: "rejected".into(),
-                    });
+                    };
+                    return Err(stopped(out, lost));
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             },
         }
     }
@@ -1266,14 +1457,14 @@ pub fn fission_with(
         "episode": episode,
     });
     if nothing_landed {
-        // Every changeset was deferred: a dilemma by the §10 contract. The
-        // object goes to stdout, the error to stderr, exit 2.
-        println!("{out}");
-        return Err(SharpError::Dilemma(format!(
+        // Every changeset was deferred: a dilemma by the §10 contract. The verb prints the
+        // object on stdout and the error on stderr, exit 2.
+        let error = SharpError::Dilemma(format!(
             "nothing landed: every changeset of {} was deferred on {}",
             projection_git::short_ref(&branch_ref),
             deferred_ref
-        )));
+        ));
+        return Err(stopped(out, error));
     }
     Ok(out)
 }
@@ -1614,11 +1805,26 @@ mod tests {
         gitlib::update_ref_cas(&repo, "refs/heads/feat", feat, None, "t").unwrap();
         let pref = projection_git::projection_ref("main", "feat");
 
-        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), None);
+        assert_eq!(
+            remembered_gate(&repo, &pref, feat)
+                .unwrap()
+                .map(|g| g.trunk),
+            None
+        );
         let p = projection_git::compute(&repo, "feat", "main").unwrap();
-        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), None);
+        assert_eq!(
+            remembered_gate(&repo, &pref, feat)
+                .unwrap()
+                .map(|g| g.trunk),
+            None
+        );
         projection_git::set_gated_at(&repo, p.commit, base).unwrap();
-        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), Some(base));
+        assert_eq!(
+            remembered_gate(&repo, &pref, feat)
+                .unwrap()
+                .map(|g| g.trunk),
+            Some(base)
+        );
 
         // Trunk moved and the projection ref went with it (§6); the note on
         // the projection commit is still found through the operation log.
@@ -1626,7 +1832,12 @@ mod tests {
             projection_git::invalidate(&repo, "main").unwrap(),
             vec![pref.clone()]
         );
-        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), Some(base));
+        assert_eq!(
+            remembered_gate(&repo, &pref, feat)
+                .unwrap()
+                .map(|g| g.trunk),
+            Some(base)
+        );
         // A different branch tip does not inherit it.
         assert_eq!(remembered_gate(&repo, &pref, base).unwrap(), None);
     }

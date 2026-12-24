@@ -1,4 +1,5 @@
 pub mod access;
+pub mod attempt_proof;
 pub mod barrier;
 // Hero Pass synthesis proposal (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod batches;
@@ -45,6 +46,8 @@ pub mod flow_run;
 pub mod flowd_layout;
 pub mod flowd_unit;
 pub mod force_close;
+// Hero Pass candidate of the forge plan (inert; see docs/prototypes/forge-hero-pass/README.md).
+pub mod hosted_plan;
 pub mod job_evidence_gate;
 mod lease_batch;
 pub mod measures;

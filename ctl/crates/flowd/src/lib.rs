@@ -10,11 +10,16 @@
 #[cfg(test)]
 forge_core::scratch_home_ctor!();
 
+pub mod attempt_readers;
 pub mod attempt_state;
 pub mod bootstrap;
+pub mod build_store_mounts;
 pub mod capability;
 #[cfg(test)]
 mod capability_project_tests;
+pub mod check_reuse;
+pub mod check_reuse_inputs;
+pub mod closed_account;
 pub mod config;
 pub mod context_executor;
 pub mod context_host;
@@ -43,7 +48,9 @@ pub(crate) mod gate_trunk;
 mod gate_trunk_tests;
 #[cfg(test)]
 mod gate_trust_tests;
+pub mod git_apart;
 pub mod grants_inventory;
+pub mod hosted_projects;
 pub mod ledger;
 pub mod merge;
 pub mod network;
@@ -57,6 +64,7 @@ pub mod proxy;
 pub(crate) mod push_probe;
 pub mod receipt;
 pub mod reconcile;
+pub mod reuse_enforce;
 pub mod revocation;
 pub mod run_cancel;
 pub mod runtime_identity;
@@ -64,13 +72,16 @@ pub mod secret_delivery;
 pub mod secrets;
 pub mod selfcheck;
 pub mod server;
+pub mod sharp_selection;
 pub mod spawn;
 pub mod startup_timing;
 pub mod step_custody;
+pub mod step_fastenv;
 #[cfg(test)]
 mod test_containers;
 pub mod triggers;
 pub mod watchdog;
+pub mod workflow_versions;
 
 pub use forge_flowd_proto_grpc as proto_grpc;
 pub use tonic;

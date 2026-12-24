@@ -25,11 +25,15 @@
 //! wrong answer.
 
 pub mod args;
+pub mod cli;
 pub mod depinfo;
 pub mod evict;
 pub mod host;
 pub mod key;
+pub mod live_refs;
 pub mod paths;
 pub mod run;
 pub mod stats;
 pub mod store;
+pub mod uses;
+pub mod warm;

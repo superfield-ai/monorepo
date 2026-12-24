@@ -58,6 +58,19 @@ pub struct ExecutionSpec {
     pub max_runtime_seconds: u64,
     #[prost(message, optional, tag = "11")]
     pub resources: ::core::option::Option<ResourceLimits>,
+    /// A registered workflow version to run in place of the pinned gate flow
+    /// (flowd-workflow-registration-by-call). Empty runs the pin. A flowd that
+    /// predates the field runs the pin too, so a caller compares the resolved
+    /// manifest digest with the one it expects.
+    #[prost(string, tag = "12")]
+    pub workflow_version: ::prost::alloc::string::String,
+    /// The trunk commit Sharp's trace measures this run's change from. Empty
+    /// asks for no selection. A flowd that predates the field runs every step.
+    #[prost(string, tag = "13")]
+    pub selection_base_oid: ::prost::alloc::string::String,
+    /// The caller's words for why this run runs everything. Empty selects.
+    #[prost(string, tag = "14")]
+    pub selection_force_full: ::prost::alloc::string::String,
 }
 /// Session context carried for request correlation only.
 /// Authority, scope, constraints, and expiration live entirely within flowd's
@@ -78,7 +91,7 @@ pub struct ServerInfo {
     pub installation: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "4")]
     pub profiles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Qualified install profile: "developer" or "protected" (daemon.md §9).
+    /// Qualified install profile: "developer", "protected" or "protected-closed-account" (daemon.md §9).
     #[prost(string, tag = "5")]
     pub install_profile: ::prost::alloc::string::String,
     /// Supported workflow format_version values (workflow-version-envelope-wiring).
@@ -263,6 +276,12 @@ pub struct ExecutionState {
     pub workflow_digest: ::prost::alloc::string::String,
     #[prost(string, tag = "15")]
     pub receipt_json: ::prost::alloc::string::String,
+    /// The attempt record's step_runs as JSON text. Empty when it holds none.
+    #[prost(string, tag = "16")]
+    pub step_runs_json: ::prost::alloc::string::String,
+    /// The attempt record's selection as JSON text. Empty when the run asked for none.
+    #[prost(string, tag = "17")]
+    pub selection_json: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StepState {
@@ -470,6 +489,129 @@ pub struct RevokeSessionResponse {
     pub descendant_count: u32,
     #[prost(message, optional, tag = "4")]
     pub error: ::core::option::Option<ProtocolError>,
+}
+/// Register one workflow version of a project. The operator's policy names
+/// the sessions that may. flowd stamps the session it admitted, so the request
+/// carries no caller name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegisterWorkflowRequest {
+    #[prost(string, tag = "1")]
+    pub project_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    /// Repository path of the flow file, for the manifest.
+    #[prost(string, tag = "3")]
+    pub path: ::prost::alloc::string::String,
+    /// `sha256:` of `file`. It is the version's name.
+    #[prost(string, tag = "4")]
+    pub digest: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "5")]
+    pub file: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegisterWorkflowResponse {
+    #[prost(string, tag = "1")]
+    pub version: ::prost::alloc::string::String,
+    /// False when the version was registered before.
+    #[prost(bool, tag = "2")]
+    pub created: bool,
+    #[prost(string, tag = "3")]
+    pub registered_by: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "4")]
+    pub registered_at: u64,
+    #[prost(string, repeated, tag = "5")]
+    pub step_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// The manifest digest a run of one registered version at one commit will
+/// have. Nothing runs, and no repository is read.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResolveWorkflowRequest {
+    #[prost(string, tag = "1")]
+    pub project_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub version: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub source_oid: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResolveWorkflowResponse {
+    #[prost(string, tag = "1")]
+    pub manifest_digest: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "2")]
+    pub required_step_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, tag = "3")]
+    pub policy_version: ::prost::alloc::string::String,
+}
+/// Ask flowd to answer a request with an earlier run's result
+/// (flowd-reuse-receipt). The caller names no run and no fingerprint. An empty
+/// receipt means the request must run, for the reasons in `rerun_because`.
+/// flowd refuses this call by name today: reuse is in shadow only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RequestReuseRequest {
+    #[prost(string, tag = "1")]
+    pub project_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub source_oid: ::prost::alloc::string::String,
+    /// A registered workflow version, or empty for the pinned gate flow.
+    #[prost(string, tag = "3")]
+    pub workflow_version: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub idempotency_key: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RequestReuseResponse {
+    /// A `flowd.reuse-receipt.v1`: `{"payload", "signature"}`.
+    #[prost(string, tag = "1")]
+    pub receipt_json: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub manifest_digest: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "3")]
+    pub rerun_because: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// The workflow versions a project registered, newest first. It needs what
+/// registering needs: the action `workflow.register`, and a session the
+/// operator's policy names.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListWorkflowsRequest {
+    #[prost(string, tag = "1")]
+    pub project_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListedWorkflow {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub version: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub registered_by: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "5")]
+    pub registered_at: u64,
+    #[prost(string, repeated, tag = "6")]
+    pub step_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListWorkflowsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub workflows: ::prost::alloc::vec::Vec<ListedWorkflow>,
+    /// True when older versions were left out.
+    #[prost(bool, tag = "2")]
+    pub more: bool,
+}
+/// What flowd predicted in shadow about reusing earlier results
+/// (flowd-reuse-receipt). Every check still runs. A prediction is a log line,
+/// never evidence.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadReusePredictionsRequest {
+    #[prost(string, tag = "1")]
+    pub project_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadReusePredictionsResponse {
+    /// One `forge_host::ReusePredictions`.
+    #[prost(string, tag = "1")]
+    pub predictions_json: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ContextGuarantee {

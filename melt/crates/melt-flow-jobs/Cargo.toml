@@ -1,0 +1,16 @@
+# Hero Pass prototype (docs/prototypes/forge-hero-pass/README.md). No host links it. melt-flow links no runtime crate
+# (its tests/boundary.rs), so the command jobs live here.
+[package]
+name = "melt-flow-jobs"
+description = "Runs a flow's command steps as advisory forge jobs on the native provider, for a host that installs it."
+version = "0.6.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+melt-flow = { version = "0.6.0", path = "../melt-flow" }
+melt-runtime = { version = "0.6.0", path = "../melt-runtime" }
+# The id of a step's job, as a digest of its execution, step and attempt.
+sha2 = "0.11.0"

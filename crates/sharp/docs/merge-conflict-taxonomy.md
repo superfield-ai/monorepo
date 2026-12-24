@@ -356,6 +356,8 @@ function totalPrice(items: Item[]): number {
 
 **Owner decision, 2026-10-14 (review item 10):** a comment-only edit is whitespace-equivalent. Sharp's AST equivalence treats a change that only adds, removes or rewrites comments the same as a whitespace-only change, so A7 resolves `clean_ok` with both sides applied. `crates/sharp/src/ast_equivalence.rs` still compares comments as atomic nodes and calls such trees unequal. The code converges on this decision.
 
+Converged on 22 December 2026, compile only and untested: `tier1::try_whitespace_equivalent` and `textmerge.rs` apply a comment-only edit to the other side's text. An edit of a comment that something reads, such as a doc comment, stays a conflict (`src/meaning.rs`).
+
 ---
 
 ### A8. Line Ending Normalization Conflicts (CRLF vs. LF)

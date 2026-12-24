@@ -978,7 +978,12 @@ pub(super) fn execute(
                 );
                 return CommandOutcome::refused();
             }
+            let shared = db.records_shared;
+            let known = db.queue_position(&id).is_some();
             let pos = db.queue_add(&id, &branch, &sha, now);
+            if let Some(entry) = db.queue_entry_mut(&id).filter(|_| shared && !known) {
+                entry.entered_by = agent.map(str::to_string);
+            }
             println!("{}: queue position: {}", id, pos);
             CommandOutcome::changed()
         }
@@ -994,11 +999,11 @@ pub(super) fn execute(
             let mut reconciled =
                 forge_workflow::speculative_queue::reconcile_queue(db, repo_dir.as_deref());
             let queue_reconciled = reconciled.len();
-            // A batch that crashed after trunk moved finishes here too.
-            reconciled.extend(forge_workflow::batch::reconcile_batches(db));
             // An entry can leave the queue without admitting anything: that is
             // a change to save too.
             let stale = queued - db.merge_queue.len() - queue_reconciled;
+            // A batch that crashed after trunk moved finishes here too.
+            reconciled.extend(forge_workflow::batch::reconcile_batches(db));
             if stale > 0 {
                 println!("Removed {stale} stale queue entry(s)");
             }

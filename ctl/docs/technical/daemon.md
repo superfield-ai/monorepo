@@ -52,7 +52,8 @@ The claims are the system install's (§9.0), where flowd runs as its own
 `flowd` account. A same-user flowd (§5.0, the default) runs as the agent's
 uid: it still confines every CI step, but none of the **Prevented** claims
 hold against that uid, and it reports the `developer` profile (§9.1) so its
-evidence never satisfies a protected merge policy.
+evidence never satisfies a protected merge policy. The closed-account profile
+has its own, shorter list of claims (§9.5).
 
 **Prevented** (the agent's uid cannot do these at all):
 
@@ -369,6 +370,8 @@ Nothing inside flowd can bound an attempt when flowd itself is stuck or dead. `f
 - `BeginExecution`: after the slot is reserved and before any container (builder or step) exists, flowd arms `attempt_id`, the deterministic runtime name (`flowd-<instance>-<attempt>`) and the profile's attempt deadline. No `Armed`, no runtime: the attempt is refused by name (`no watchdog Armed ack (...)`) and the slot is given back. The record's `absolute_deadline` is exactly the armed horizon.
 - `SubmitRun`: before `Running(step)` is persisted, flowd renews the lease to the step deadline (`min(now + step timeout, horizon)`). A refusal means no independent bound would cover the step, so the step is not started and the attempt leaves through `Stopping(Interrupted)`.
 - `stop` (cancel, deadline, lease, failure, reconciliation): flowd disarms with `termination_confirmed = <its own supervisor said Absent>`.
+- **The attempt's lease and a long step.** The lease (`lease_seconds`, 600 by default) bounds the time a caller may leave an attempt between two submissions. While a step runs, flowd itself holds the attempt: the reaper leaves a `Running` attempt alone, and the step's own deadline and the watchdog bound it. When the step ends, flowd reads the clock again and sets the lease to the step's end plus `lease_seconds`. A caller that is gone submits no next step, so its attempt is still abandoned once that lease is over. Before 23 December 2026 the lease was counted from the moment the step was submitted. A step longer than the lease then left a lease that was already over, and the reaper abandoned an attempt whose step had just passed (attempt `40acfc2c` on the development host's demo, step 21 minutes, lease 600 seconds). Fixed in `submit_step` (`crates/flowd/src/execution.rs`). Compile only, untested. It ran once on the demo.
+- An attempt whose outcome is `Unknown` keeps its slot until its runtime is confirmed gone (`flowd-transports.md`: "Unknown is an unresolved outcome, not success or permission to replay; later verified evidence may resolve it"). The reaper and every start look at its runtime again without touching it. `CancelExecution` of the attempt asks the supervisor to end the runtime again and answers `unavailable` while it cannot be confirmed gone. Once it is confirmed gone, the attempt ends through `Stopping` as its recorded stop cause says (`failed`, `cancelled` or timed out), its workspace is removed and the slot is free. No path from `Unknown` reaches `Succeeded`, and nothing is run again: a retry is a new attempt. The reconcile budget runs from the moment the attempt's fate became uncertain, not from the start of the step. A refused `BeginExecution` names the holder and, when the holder is unknown, this call. Code: `resolve_unknown` in `crates/flowd/src/attempt_state.rs`. Compile only, untested, ran once on the forge demo on 23 December 2026.
 - Startup reconciliation reads `Status`: an attempt the watchdog lists as `degraded` is adopted as degraded `Reconciling { resumable: false }` (then `Unknown` once the budget is spent), its slot held, never a passing state; a watchdog that cannot be asked marks the executor degraded.
 
 **Enforcement timings** (healthy host): the ticker runs every 250 ms, so expiry is detected within ~1 s (measured: 133 ms); then `docker stop -t 5` (5 s grace), `docker kill`, `docker rm -f`, and `docker inspect` until absence is confirmed, within a further ~5 s (measured against a real `alpine sleep` container on this host: 3.2 s from detection to confirmed absence). Every docker call targets only the attempt's own containers: by the container id flowd reported, by the persisted runtime name, and by the `flowd.attempt=<id>` label the step and builder containers carry. The watchdog never renews on its own. If absence cannot be confirmed within the budget, the entry becomes `degraded`, `Status.degraded` is `true`, and the entry stays listed so capacity is retained; it is re-probed every tick and settles as `terminated` only once docker confirms absence. No hard bound is promised while the kernel or docker is failing.
@@ -514,7 +517,105 @@ control_plane:
   context_maintenance_concurrency: 1
 # Where the context service keeps namespace stores and its operation runtime.
 # context_root: <§5.0 default>       # ~/.local/state/flowd/context
+
+# PROTOTYPE ONLY (flowd-fastenv-sandbox-parity). What runs an attempt's steps. Absent is Docker.
+# step_runtime:
+#   kind: fastenv_exec
+#   program: /path/to/fastenv        # built with its command-line verbs: fork, exec, discard
+#   root: /path/to/fastenv-data      # the fastenv data root that holds the bases
+#   step_seconds: 900                # the runner stops a step after this long
+#   read_records: false              # true: each step leaves the record of the files it read in its checkout
+#   build_store:                     # each owner's store of compiled crates, bound into every step
+#     root: /path/to/build-store     # <root>/<owner>/store is read-only in a job
+#     wrapper: /path/to/forge-rustc-cache
+#     job_budget_bytes: 1073741824   # the size limit of an attempt's own store
+#   profile:                         # every step runs under FastEnv's named profile. Absent: no disk or CPU time bound
+#     name: ci-step
+#     disk_bytes: 2147483648         # over the checkout and the writable mounts. Observed, not a hard quota
+#     cpu_seconds: 3600              # CPU time of one step
+#   sharp_selection:                 # a run that names a trunk commit gets Sharp's trace before its first step
+#     program: /path/to/sharp        # bound read-only into the trace's own run
+#     toolchain: /path/to/toolchain  # optional: bin/cargo, bin/rust-analyzer and the standard library's source
+#     seconds: 300                   # Sharp gives up after this long, and everything runs
 ```
+
+## The prototype step runtime over FastEnv
+
+`step_runtime: {kind: fastenv_exec}` is for the forge prototype only (`docs/prototypes/forge-prototype-plan.md`,
+section 12). It ran once on the forge demo on 23 December 2026 and has no test.
+
+- It is off by default. flowd refuses to start with it unless the install is `developer`, and unless `fastenv probe`
+  passes. A receipt of such a run is a developer receipt.
+- Each attempt step is `fastenv fork`, `fastenv exec` and `fastenv discard`. ctl links no FastEnv crate
+  (`ctl/crates/sandbox/src/fastenv_exec.rs`, `ctl/crates/flowd/src/step_fastenv.rs`).
+- The project's `image` names a base of the fastenv data root as `fastenv:<base>`. Any other image is refused.
+- The job sees the workspace at `/workspace`, and flowd's clone of the project read-only at its own path.
+- Refused by name: a network other than `none` (`ci_step_network_refused`), a secret (`ci_step_secret_refused`), a
+  Docker socket (`ci_step_docker_api_refused`), an environment variable, a named volume, a `dockerfile:` image, and
+  an execution profile with `workspace_bytes`.
+- The runner keeps one file per running step under `<run_root>/fastenv-steps`. The attempt supervisor reads it
+  and stops the step's process group. No Docker call decides a step's fate.
+- Not covered: the independent watchdog of section 4.2 still looks for a Docker container, so it does not stop
+  such a step. The runner stops it after `step_seconds`. The v1 `run_step` path still runs Docker, and flowd still
+  refuses to start when `docker version` does not answer.
+- It is not the native backend of `ci-sandbox-backends.md`. That backend stays the way to parity.
+- `read_records: true` adds `--read-record <run_root>/step-reads/<execution>.json` to each `fastenv exec`. The
+  file is FastEnv's step read record (`crates/fastenv/src/forge_ci/step_reads.rs`): the files the step opened
+  and the folders it listed in its checkout, taken by inotify. It does not hold a stat, an existence test or a
+  failed lookup, a file of the image, the clock or a random number. `outside` is a digest of the base layer, the
+  command, the limits and the binds. flowd's shadow predictions read it (`check_reuse`, below). Off by default.
+  It ran on the forge demo on 23 December 2026 and has no test.
+- `profile` runs every step under FastEnv's named profile `ci-step` (`fastenv exec --profile`,
+  `crates/fastenv/src/exec.rs`). flowd passes the memory and process limits of its execution profile, `step_seconds`
+  as the wall clock, and the profile's `disk_bytes` and `cpu_seconds`. FastEnv refuses the profile when one of the
+  five bounds is missing, so no step runs half bounded. The disk bound counts the checkout and every writable mount.
+  FastEnv walks them about ten times a second, so it is observed and a step can pass it by a few megabytes. It is not
+  `workspace_bytes`, which promises a hard quota and stays refused here. A hard bound needs project quotas on the
+  volume, which an operator mounts as root.
+  FastEnv writes what the step used to `<run_root>/step-usage/<execution>.json` (`fastenv.exec-usage.v1`): CPU time,
+  peak memory, peak processes, bytes written, wall time and the bound that ended it. flowd keeps it in the attempt
+  record as `step_runs`, with the end of the step's scrubbed output (16 KiB), and `GetExecution` answers both as
+  `step_runs_json`. It is an account. It is not in the receipt. A step that a bound ended fails with a reason that
+  starts with `ci_step_disk_limit_exceeded`, `ci_step_memory_limit_exceeded`, `ci_step_cpu_time_limit_exceeded` or
+  `ci_step_time_limit_exceeded`. Under a profile the runner's own stop comes 600 seconds after `step_seconds`,
+  because FastEnv ends the step itself and then writes the account. Off by default. It ran on the forge demo on
+  23 December 2026 and has no test.
+- With this runtime `RegisterWorkflowVersion` refuses a flow file whose step asks for what FastEnv never gives a
+  job, by a stable name at the start of the refusal (`forge_sandbox::fastenv_exec::refused`). `secrets:` answers
+  `ci_step_secret_refused`: FastEnv's requirements keep a secret out of a job unless a broker hands it over
+  (`crates/fastenv/docs/prd.md`, section 4.6), and no broker is built for a step. `capabilities: docker_api` or
+  `nested_containers` answers `ci_step_docker_api_refused` (the same document, N-5, and
+  `redesign-architecture.md`, I-5). `capabilities: network` answers `ci_step_network_refused`: a job of
+  `fastenv exec` has loopback only, and FastEnv's one bounded way out is an endpoint an operator declares on its
+  version 1 server (`redesign-architecture.md`, I-3). `image` and `docker_arg` answer `ci_step_capability_refused`.
+  With Docker nothing changes: the operator's grants decide at run time. Both refusals of FastEnv's canon are
+  deduced from it, not decided by the owner.
+- `sharp_selection` gives a run Sharp's trace of its change (`ctl/crates/flowd/src/sharp_selection.rs`, forge plan
+  section 4.6 and owner decision 24). ctl links no Sharp crate: flowd runs the `sharp` program. A run of a
+  registered workflow version may name a trunk commit (`ExecutionSpec.selection_base_oid`), and words for a forced
+  full run (`selection_force_full`). Before the attempt's first step flowd then runs `sharp ci-trace` once in the
+  step runtime, with the program and the toolchain bound read-only and the project's own clone as the repository.
+  The trace is kept in the attempt record as the JSON text Sharp printed, and `GetExecution` answers it as
+  `selection_json`. A step whose flow file says `select: rust-tests` runs with `SUPERFIELD_SELECTION=all`, or with
+  `SUPERFIELD_SELECTION=selected` and one `cargo test` argument list a line in `SUPERFIELD_CARGO_TEST_ARGS`. With
+  an empty selection flowd does not start the step: it records exit 0, the runtime `not_reached` and one line of
+  output. Every other step runs as before. When Sharp gives no trace, flowd writes one that runs everything and
+  names the cause (`selection_not_configured`, `base_not_in_repository`, `sharp_did_not_run`,
+  `sharp_gave_no_trace`). The operator's pinned gate never selects. `select:` and `inputs:` on one step are
+  refused when the flow file is registered. The receipt is unchanged: it does not hold the trace, and a step that
+  did not run counts as passed in it. Off by default. It ran on the forge demo on 24 December 2026 and has no
+  test.
+- `build_store` binds a store of compiled crates into every step (`ctl/crates/flowd/src/build_store_mounts.rs`,
+  forge plan section 4.7). `<owner>` is the folder that holds the project's registered repository. A host program
+  outside every job makes and fills `<root>/<owner>/store` as a trunk-only store of `forge-rustc-cache`. flowd binds
+  it read-only at `/cache/rustc-store`, binds a store of the attempt's own read-write at `/cache/rustc-job`, binds
+  the wrapper read-only, and puts the wrapper's settings in front of the step's command. The read-only bind is the
+  protection: a job cannot write the shared store, whatever it sets. The attempt's own store is
+  `<root>/<owner>/flowd-jobs/<execution>/store`, with a `job.json` that says when its last step ended. The host
+  program counts it and removes it. One attempt of trunk's commit and the named workflow version takes the store
+  that the host program opened for a build of trunk (`<root>/<owner>/warm/<commit>.json`), once. An owner with no
+  trunk-only store gets no mount, and the step runs as before. Off by default. It ran on the forge demo on
+  23 December 2026 and has no test.
 
 ## Unavailable execution profiles
 
@@ -651,6 +752,118 @@ Both files are re-read from disk on every request. They are small; this
 bounds staleness of a revocation to zero requests rather than to a process
 lifetime (the gap `flowd.md` closed for `ci-worker`'s per-iteration
 re-read, applied to the daemon).
+
+**`check_reuse`** lists the steps whose earlier result might stand for a run
+(`flowd-reuse-receipt`, `crates/flowd/src/check_reuse.rs` and
+`reuse_enforce.rs`). Absent, nothing is predicted. `mode: shadow` runs every
+step and logs what a reuse would have done. `mode: enforce` is built and off,
+compile only, untested. It loads only when all of this holds, and each gap is a
+named refusal:
+
+- The entry holds an `owner_approval` that names the project, exactly the
+  entry's steps, the date, who approved, where the decision is written, and the
+  sample: its first and last second and the comparisons of each step.
+- flowd's own shadow log shows exactly that sample, with at least 14 days
+  between the first and the last comparison of each step.
+- No step has a miss since the sample began. A cleared miss still counts here.
+- No predicted reuse since the sample began lacks a result, unless flowd's own
+  record of the attempt shows that the step never started or exited with 0. The
+  refusal names the execution. After the sample, an attempt that is still open
+  when flowd starts does not refuse: a miss it records later stops the reuse.
+- The install qualified as `protected`.
+
+No approval exists, so nothing can turn it on today. In that mode each request
+checks every precondition again, and one unknown means that the gate runs. A
+reuse covers the whole gate or nothing. The signed `flowd.reuse-receipt.v1`
+names the source run and the fingerprint. Platform takes it only for a project
+with `reuse_decided_in`, only when it holds the source run's own receipt, and
+never to land.
+Open flake audits are unknown to flowd unless `flake_audits` names a file that
+lists them, no older than one hour. Nothing writes that file today.
+
+`registered_workflows: true` on a shadow entry also predicts for runs of a
+registered workflow version (`crates/flowd/src/check_reuse_inputs.rs`). `steps`
+may then be empty. Such a prediction is by declared inputs and is shadow only:
+
+- A step of a flow file may declare `inputs:`, a list of paths of the checkout.
+  A folder ends in a slash, `./` is the whole checkout, and no wildcard, absolute
+  path or `..` is taken. At most 64. Registration refuses a bad declaration.
+  A step that declares nothing is never predicted.
+- Before a step runs, flowd digests the declared paths of the commit (path, mode
+  and blob). It predicts a reuse when an earlier run of the same workflow version
+  in the same environment passed the step on the same digest, and that run's
+  step read record is usable: no open outside the declaration, no open of a file
+  the commit does not hold, and no gap other than the ambient one and flowd's own
+  read-only clone mount.
+- The step always runs. After it, flowd records the read record, the time and
+  the outcome: `hit`, `miss` or `ran`. A miss is written under `reuse-misses`
+  with what flowd can say of its cause, and stops predictions for that step.
+- It never sets `would_reuse`, so `mode: enforce` cannot read such a prediction,
+  and `owner_approval` cannot name one. Canon lets only the operator's pinned
+  gate be reused. `ReadReusePredictions` reports both samples under `approval`,
+  with what the approval rule still misses.
+
+`hosted_projects.images: {<project id>: <image>}` gives one hosted project an image that is not the template's.
+The operator names each one. It ran on the forge demo on 23 December 2026 and has no test.
+
+`hosted_projects.check_reuse: {max_age_hours: N}` gives every hosted project
+that shadow entry. It has no mode. `ReadReusePredictions` also answers a session
+with `operation.read` that may read the project's attempts, such as a project's
+plan service. Before, it asked for `run.submit` and refused that session. All
+of this ran on the forge demo on 23 December 2026 and has no test.
+
+**`attempt_readers`** lets a named session read a project's attempts without
+having begun them (`crates/flowd/src/attempt_readers.rs`). Absent, only the
+session that began an attempt reads it.
+
+```yaml
+attempt_readers:
+  - project_id: acme
+    sessions: [forge-plan]
+```
+
+It opens two calls that only read: `GetExecution`, and `ResolveWorkflow`, which
+says what manifest a registered version has at a commit. The session still needs
+the action `operation.read`, and it does not need `run.submit`. Without an entry
+`ResolveWorkflow` needs `run.submit`, as before. It is how
+`forgectl-hosted-plan` reads the attempt it admits on without the session that
+runs the attempts. Implemented, compile only, untested.
+
+**`hosted_projects`** admits a project that no `projects` entry names
+(`crates/flowd/src/hosted_projects.rs`). It is for a host program that makes
+projects by itself, such as Platform (forge prototype plan, owner decision 21).
+Absent, flowd knows only the projects the file names.
+
+```yaml
+hosted_projects:
+  admissions_dir: /srv/platform/flowd-admissions
+  repositories_root: /srv/platform/repos
+  parent_sessions: [forge-hosted-plan, forge-hosted-executor]
+  template:
+    protected_destination: refs/heads/main
+    image: <image>
+    policy_version: "ci-policy/1"
+    execution_profile: <profile>
+```
+
+- The host program writes `<admissions_dir>/<project id>.json` with `project_id`
+  and `repository`, a path under `repositories_root`. The project id is a UUID.
+  flowd reads the file on the project's first use and keeps the answer until it
+  restarts. A path that leaves the root is refused.
+- `template` is a `projects` entry without `project_id` and `repository`. Every
+  admitted project gets it. `application` in a template is refused at load.
+- A session registers workflows for such a project and reads its attempts only
+  when three things hold: its parent is in `parent_sessions`, flowd bound it to
+  that project at `CreateChildSession`, and it is not revoked. The parent
+  sessions are enrolled by the operator with `may_delegate` and no project.
+- `forgectl-hosted-plan --flowd-parent-credential <file>` and
+  `flowd_platform_executor --per-project-sessions` make such a child per project
+  and never show flowd the parent's token for a project call.
+- The v1 gate reads `projects` only, so an admitted project has no v1 gate.
+- A child that replaces another cannot continue or cancel the first one's
+  attempt. The attempt holds the project's slot until its lease ends.
+
+Implemented, compile only, untested. It ran once on the development host's demo.
 
 ## 6. Run step: the exact sequence
 
@@ -1017,7 +1230,7 @@ design and nothing in §9.4 applies to it.
 
 ### 9.1 Install profiles (`protected-install-profile`)
 
-Three named install profiles exist, and `scripts/install-flowd.sh --profile
+Four named install profiles exist, and `scripts/install-flowd.sh --profile
 <name>` lays down one of them:
 
 | Profile | Installer does | Who runs flowd |
@@ -1025,6 +1238,7 @@ Three named install profiles exist, and `scripts/install-flowd.sh --profile
 | `user` (default) | the §3 same-user layout under `HOME` and the XDG directories, owned by the invoking user; flowd, forgectl and workctl in `~/.local/bin`; a `systemctl --user` unit. No account, no root (§5.0). | the invoking user |
 | `protected` (`--system`) | the system install of §9.0: the `flowd` user and the `flowd`/`flowd-clients` groups; the §9.0 system table with its owners and modes, key custody included; the system `flowd.service`, the `flowd-watchdog` binary and `flowd-watchdog.service` (§4.2; wanted by `flowd.service`, enable it with `systemctl enable --now flowd-watchdog`), and the watchdog registry directory. Root only, and only with `--reason`. | the `flowd` account, under systemd |
 | `developer` | the same-user path of [`lazy-spawn.md`](lazy-spawn.md) §8: the §3 layout under a required `--prefix`, owned by the invoking user, no account, no unit, no root. | the invoking user, usually lazy-spawned |
+| `closed-account` | the system install with no account of flowd's own (§9.5). Root only, and only with `--account` and `--reason`. It creates no user and no group. | the one product account, which is closed, under systemd |
 
 `--dry-run` prints the plan for either profile (`plan: <kind> <path>
 <owner:group> <mode>` lines) without root, a built binary, or any change to
@@ -1259,6 +1473,153 @@ under the old operator are gone with it and are re-enrolled from the new
 credential. The choice of mechanism was the implementing agent's, within the
 constraint that recovery needs root and revokes the old tree.
 
+### 9.5 The closed-account profile (`flowd-protected-install-on-hosted-platform`)
+
+Implemented in `crates/flowd/src/closed_account.rs`, compile only, untested. It
+is off until `config.yaml` holds a `closed_account` block. Every other profile
+is unchanged by it, and a host that qualifies as `protected` today still does.
+
+**Why.** The owner decided on 25 November 2026 that no product asks for a
+second user id. Platform accepts only a protected receipt (forge plan decision
+2). This profile runs flowd as the one account the product already has, and
+relies on that account being closed: nobody logs in as it, and only root's
+units start processes as it. Whether a closed account meets the owner's rule is
+the owner's to say. It has not been asked.
+
+**Its receipts name it.** `install_profile` says `protected-closed-account`
+when every check held up to the signature, and `developer` when one did not. It
+never says `protected`, because the two promise different things. No verifier
+takes it by default:
+
+- Platform takes it from the one key that `PLATFORM_CI_CLOSED_ACCOUNT_KEY`
+  names. Without that setting it is `receipt_profile_not_accepted`.
+- `forgectl-hosted-plan` takes it from the one key that
+  `--landing-closed-account-key` names.
+- This flowd's own gate takes a receipt of this profile or a stronger one, and
+  no developer receipt.
+
+**A developer receipt, for the forge prototype only.** A `developer` receipt is
+advisory, and every verifier refuses it for a landing. The forge prototype has
+one exception, off by default, by owner decisions 12 and 14 of
+`docs/prototypes/forge-prototype-plan.md` and the owner's answer of
+23 December 2026 ("we don't need protected install nor dedicated ci host"):
+
+- `forgectl-hosted-plan --prototype-only-landing-unprotected-key <id>` names
+  one of the keys of `--landing-receipt-keys`. An attempt of a `developer`
+  install then admits a candidate when that key signed its receipt. Without the
+  flag the program refuses it with "is a developer install, not a protected
+  one", as before. The program logs at its start that the flag is set.
+- Platform has its own setting for the same receipt,
+  `prototype_only_accept_unprotected_flowd_receipt`, and a landing needs both.
+- Every other check stays in both: the attempt, the commit, the landing
+  workflow, the signature, the policy, the trunk and the age.
+- This flowd's own gate still takes no developer receipt.
+
+It is no product setting. It compiles and is untested.
+
+flowd also records its verdict as an event of each attempt:
+`{"protection": "protected-closed-account", "held": ..., "because": ...}`. It
+signs no reuse receipt under this profile.
+
+**The declaration.** `closed_account: {trusted_units: [...]}`. It names each
+system unit that may run processes as the account, `flowd.service` among them.
+`flowd-git.service` is needed too. A unit name with `@` is refused, so a user
+manager is never trusted. A
+declaration that the host does not keep is a refusal to start that names every
+failed check. It never falls back to another profile.
+
+**The key.** `flowd receipt-key new --out <path>` makes it once, as root. It
+lies in `/etc/flowd/keys`, which only root can enter. systemd opens it
+(`OpenFile=`, version 253 or newer) and hands flowd the descriptor. flowd takes
+it before it does anything else, seals its own memory (`PR_SET_DUMPABLE`), and
+never looks for the key by a path.
+
+**Git.** flowd holds the Docker group, and whoever holds it can become root.
+flowd's clones belong to the account, and git runs what their `config` and
+`hooks/` name. So flowd's unit runs no git (`crates/flowd/src/git_apart.rs`).
+Root's folder `/usr/local/libexec/flowd` comes first on the unit's `PATH`, and
+its one entry, `git`, is a link to the flowd program. Called by that name, flowd
+hands the arguments, the folder, the `GIT_*` variables and the three streams to
+`flowd git-helper` in `flowd-git.service`. That unit runs as the same account
+with no Docker group, and refuses to start with one. When it does not answer,
+the git call fails.
+
+| Check | What must hold | When |
+|---|---|---|
+| `system_unit` | flowd runs in `/system.slice/flowd.service` as one ordinary uid, with no capability, in the host's own pid and user namespaces | start |
+| `account_closed` | one name for the uid, no login shell, no `.ssh`, no user manager, no linger, no subordinate ids | start |
+| `runtime_closed` | the Docker socket is `root:docker` and closed to others, the docker group has no member in the group database, the account is in no group that leads to root, `docker_api` is unset | start |
+| `key_custody` | the descriptor is root's own file, read-only, and flowd's account cannot open its path | start |
+| `process_sealed` | the program was unreadable for the account when it started, no core file, memory sealed | start, then live |
+| `ptrace_closed` | `kernel.yama.ptrace_scope` is 1 or more, so no process of the account can enter a running `docker` client, which holds the Docker group | start |
+| `git_apart` | `git` is root's link to this program, and `flowd-git.service` answers and holds no Docker group | start |
+| `program_custody`, `config_custody`, `policy_custody` | root alone can write each file and every directory above it. The programs of flowd and of the watchdog are unreadable for the account | start |
+| `state_custody` | every state root is the account's alone | start |
+| `session_callers` | the old socket is off, and TLS is configured | start |
+| `no_push_key` | no push key on this host | start |
+| `sole_occupant` | every process at this uid is in a trusted unit, or in a container that Docker lists as an attempt of this flowd. No other process holds the docker group | live |
+| `job_boundary` | see below | each attempt |
+
+The live checks run every two seconds on a thread of their own, around each
+step, and directly before each signature. The first failure is final until a
+restart. An attempt that this flowd process did not begin is never protected,
+so an attempt that spans a restart is not.
+
+**The job.** A step runs as flowd's own uid, never as the owner of a path, with
+no capability and a read-only root. flowd reads the final `docker` arguments
+and starts nothing whose host paths are other than the attempt's workspace,
+the project's clone (read-only) and the attempt's secrets (read-only). A
+project with a `dockerfile:` image, a registered cache or a host network is
+refused. An image that is not pinned by digest runs, and is not protected.
+
+**What it protects against.** Code under test cannot read the receipt key,
+flowd's memory or flowd's config, and cannot reach Docker. A stray process at
+the account's uid ends the protection when it is seen. It has no known way to
+Docker, and so none to root, the key or flowd's memory: that rests on the checks
+above, and nobody has tried to break it. The Docker group would be the way. Any
+process that gets it can read the key, and the guard may not see it.
+
+**After a loss.** When flowd logs that the profile is lost, an operator treats
+the key as read. The stolen key would sign green receipts long after the loss,
+and a restart does not change that. Before the next start:
+
+1. Take the key's id out of `PLATFORM_CI_CLOSED_ACCOUNT_KEY`,
+   `PLATFORM_CI_RECEIPT_KEYS`, `--landing-closed-account-key` and
+   `--landing-receipt-keys`.
+2. Move the key file away, and make a new one with `flowd receipt-key new`.
+3. Empty flowd's `repos` folder. What a stray process planted in a clone would
+   run again in `flowd-git.service`, which is a trusted unit.
+
+Nothing enforces these steps. flowd qualifies again after a restart without them.
+
+**What it does not protect against.**
+
+- Root, a kernel fault, or an escape from the container.
+- A trusted unit that is taken over. It shares flowd's uid, so it can write
+  flowd's state, use the TLS key and fake a result. A clone whose `config` a
+  process of the account changed takes over `flowd-git.service` in this way.
+- A process that appears and ends between two scans.
+- What only the installer checks, and only once: the password lock, `sshd`,
+  sudoers, cron and `at`.
+- Accounts that `getent` does not list, such as those of a directory service.
+- Secrets in files and the TLS key. Every process at the uid can read them.
+
+**Where it is never protected.** An owner's own machine, or any host where an
+agent or a person runs at the account's uid. A host where workloads, a deploy
+or a forward run at that uid outside the named units. A host that runs
+`fastenv serve` as this account, because it needs a user manager. A host with
+the account in the docker group database. A host whose context service runs
+confined commands (`context-service.md`), because their containers are not attempts. The
+profile covers Docker jobs only. FastEnv jobs, where the plan puts CI, have no
+such profile: a process of the same uid can join them.
+
+**Installing it.** `sudo scripts/install-flowd.sh --profile closed-account
+--account <name> --reason <why>`. It refuses an account that does not exist, is
+root, is the one you logged in with, or is open. It names what is open and
+changes nothing. `--dry-run` prints the plan. `flowd bootstrap operator
+--privileged` works in the session store as the store's owner and not as root,
+so a link the account put there leads root nowhere.
+
 ## 10. What forgectl and workctl change
 
 `forgectl` (`flowd-switch-run-executor`, `flowd-gate-authority`):
@@ -1339,6 +1700,8 @@ constraint that recovery needs root and revokes the old tree.
 | §4, `flowd-transports.md` §6, §10: migrate forge-ci and forgectl to v2 client over gRPC/TLS, gate retry with the same idempotency key on timeout (the server returns the recorded result), sequential attempt slot and step execution, gate exit codes without false "flowd is not running" | `flowd-v2-client-migration` |
 | §3.1, §9, `flowd-transports.md` §9: qualify portable v2 client on Linux, macOS and Windows against Linux authority; deliberate IPv4/IPv6 loopback and container bridge provisioning; launcher policy forbidding auto-spawn of external authorities or writable binaries; honest support matrix; macOS Docker Desktop boundary reduction to developer mode; WSL classified as Linux support | `flowd-v2-platform-qualification` |
 | §3.3, `flowd-transports.md` §3.3 & §10: retire ambient OS UID authority; enforce opaque session credentials for all v2 operations; legacy listener modes (`disabled`, `session_routed`, `legacy_uid`); downgrade and fallback prohibition across all failure scenarios; isolated credential protection | `flowd-v2-retire-uid-authority` |
+| §9.5: the closed-account profile, its key by descriptor, its checks and its guard (compile only, untested) | `flowd-protected-install-on-hosted-platform` |
+| §5.2 `check_reuse`: shadow predictions, and enforcement that no record turns on (compile only, untested) | `flowd-reuse-receipt` |
 | §7.5, `flowd-transports.md` §11: final v2 production conformance audit; record single carrier, library versions, rationale, maintenance policies, budgets, rotation runbooks, test vectors, platform matrix, and durable store risk analysis amendment | `flowd-v2-decisions-recorded` |
 
 ## 13. Open questions

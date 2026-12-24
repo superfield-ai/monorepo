@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 37;
+pub const SCHEMA_VERSION: i32 = 40;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -342,6 +342,8 @@ pub fn seed() -> &'static Seed {
             .chain(crate::refs::REFS_DDL)
             .chain(crate::billing::BILLING_DDL)
             .chain(crate::payments::PAYMENTS_DDL)
+            // The pre-alpha grants of fake credit, empty unless the operator turns them on (`pre_alpha.rs`).
+            .chain(crate::pre_alpha::DDL)
             // Dave's conversations and turns, keyed by tenant.
             .chain(crate::dave::DAVE_DDL)
             // Service requests (audit, CI, task, deployment), keyed by tenant and idempotency key.

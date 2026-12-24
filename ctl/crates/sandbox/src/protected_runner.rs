@@ -3,6 +3,15 @@
 use forge_core::evidence::CandidateBinding;
 use std::num::NonZeroU64;
 
+// Plan: flowd-protected-install-on-hosted-platform (docs/prototypes/forge-prototype-plan.md §5 ctl; decision 2).
+//       This id is filed in the plan store. The other ids of that document are not.
+// Intent: every green on a hosted forge is backed by a receipt from a protected flowd install.
+// Approach: no second user id, as the owner decided on 25 November 2026. flowd runs as the one product account, which
+//           is closed, and root holds the receipt key. The seam is `forge_flowd::closed_account`, laid down by
+//           `scripts/install-flowd.sh --profile closed-account` (daemon.md §9.5).
+// Status: implemented, compile only, untested, and off. Its receipts say `protected-closed-account`. Platform and ctl's
+//         hosted plan each take that from one key an operator names, and from none by default. Nothing below grants or
+//         installs.
 // Plan: runtime-grant-profile-release-evidence
 // Intent: keep operator provisioning and exact-candidate protected evidence separate from proposals.
 // Approach: carry independently supplied runner/policy digests, the versioned foundation evidence contract

@@ -211,7 +211,16 @@ pub struct Dispatcher {
     audit: Option<Arc<AuditLog>>,
     /// The flowd receipt keys a green CI result must be signed by (`ci_runs.rs`).
     ci_keys: Arc<ci_runs::TrustedKeys>,
+    /// PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): the projects whose forge configuration has
+    /// `prototype_only_accept_unprotected_flowd_receipt`. Empty without it, and then no developer receipt counts.
+    prototype_unprotected_projects: Arc<Vec<String>>,
+    /// PROTOTYPE ONLY: the same question for a project that is in no list, such as one that got its plan service after
+    /// this worker started (owner decision 21). The forge's configuration answers it.
+    prototype_unprotected_rule: Option<UnprotectedRule>,
 }
+
+/// Says whether a project takes a developer receipt (PROTOTYPE ONLY, `prototype_unprotected_rule`).
+type UnprotectedRule = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// One record joined with its request, as a step reads it.
 struct Row {
@@ -242,6 +251,10 @@ struct Outcome {
     artifacts: Vec<(String, String, Vec<u8>, String)>,
     /// A succeeded CI outcome's verified receipt, recorded with the result (`ci_runs.rs`).
     ci_receipt: Option<ci_runs::Verified>,
+    /// What the executor says ran the steps and what each used, cut down to the known fields (`ci_runs::facts_of`).
+    ci_run: Option<Value>,
+    /// Sharp's trace of a CI request that asked for a selection, with its summary and digest (`ci_runs::trace_of`).
+    ci_trace: Option<(Value, Value, String)>,
 }
 
 impl Outcome {
@@ -252,6 +265,8 @@ impl Outcome {
             logs,
             artifacts: Vec::new(),
             ci_receipt: None,
+            ci_run: None,
+            ci_trace: None,
         }
     }
 }
@@ -291,10 +306,27 @@ impl Dispatcher {
             claim_ttl,
             audit: None,
             ci_keys: Arc::default(),
+            prototype_unprotected_projects: Arc::default(),
+            prototype_unprotected_rule: None,
         })
     }
 
     /// The same dispatcher, trusting `keys` for CI receipts.
+    /// PROTOTYPE ONLY: the projects that take an unprotected flowd receipt (`forge/config.rs`).
+    pub fn with_prototype_unprotected_projects(mut self, projects: Vec<String>) -> Dispatcher {
+        self.prototype_unprotected_projects = Arc::new(projects);
+        self
+    }
+
+    /// PROTOTYPE ONLY: a rule that says whether a project outside the list takes an unprotected flowd receipt.
+    pub fn with_prototype_unprotected_rule(
+        mut self,
+        rule: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) -> Dispatcher {
+        self.prototype_unprotected_rule = Some(rule);
+        self
+    }
+
     pub fn with_ci_keys(mut self, keys: Arc<ci_runs::TrustedKeys>) -> Dispatcher {
         self.ci_keys = keys;
         self
@@ -311,6 +343,23 @@ impl Dispatcher {
     pub fn reconcile_cancel(&self, c: &mut Connection, request_id: &str) -> Result<(), Answer> {
         cancellation::reconcile(c, self.executor.as_ref(), request_id)?;
         cancellation::audit_outcomes(c, self.audit.as_deref())
+    }
+
+    /// Pass a cancel on to the executor for a CI request that already has its result. The result does not change.
+    /// The executor asks flowd to end the attempt the run left, when flowd has not reported it ended.
+    pub fn cancel_leftover(&self, c: &mut Connection, request_id: &str) -> Result<(), String> {
+        let r = c
+            .query(
+                "select d.operation_id from service_request_dispatches d
+                 join service_requests r on r.request_id = d.request_id
+                 where d.request_id = $1::uuid and r.kind = 'ci' and d.submit_outcome is not null",
+                &[Some(request_id)],
+            )
+            .map_err(|e| e.to_string())?;
+        match r.rows.first().and_then(|row| row[0].clone()) {
+            Some(operation) => self.executor.cancel(&operation),
+            None => Ok(()),
+        }
     }
 
     /// Visit every record that has work: create records for queued requests that lack one, then step each pending
@@ -644,17 +693,36 @@ impl Dispatcher {
         }
         match report.status.as_str() {
             "queued" | "running" => {
+                // An operation that has not started may say what it waits for. The request's document shows it as
+                // `waiting` (`requests.rs`), so a run behind a held slot is not a silent queue.
+                let waiting = report
+                    .summary
+                    .as_deref()
+                    .filter(|s| report.status == "queued" && s.starts_with("waiting "))
+                    .map(requests::scrub_secrets_and_paths);
                 c.query(
-                    "update service_request_dispatches set last_error = null, updated_at = now()
+                    "update service_request_dispatches set last_error = $2, updated_at = now()
                      where dispatch_id = $1::uuid and status = 'submitted'",
-                    &[Some(&d.dispatch_id)],
+                    &[Some(d.dispatch_id.as_str()), waiting.as_deref()],
                 )
                 .map_err(dave::pg)?;
                 Ok(())
             }
             "succeeded" | "failed" => {
                 let receipt = report.receipt.clone();
+                // A CI report's account of what ran. It is kept whatever the outcome, and it decides nothing.
+                let ran = report
+                    .run
+                    .as_ref()
+                    .filter(|_| d.kind == "ci")
+                    .and_then(ci_runs::facts_of);
+                // Sharp's trace, for a request whose admission asked for a selection. Kept whatever the outcome.
+                let trace = (d.kind == "ci")
+                    .then(|| ci_runs::trace_of(&d.params, &d.commit_sha, report.selection.as_ref()))
+                    .flatten();
                 let mut outcome = verify(d, report);
+                outcome.ci_run = ran;
+                outcome.ci_trace = trace;
                 if d.kind == "ci" && outcome.status == "succeeded" {
                     outcome = self.check_ci_receipt(d, receipt.as_ref(), outcome);
                 }
@@ -676,10 +744,24 @@ impl Dispatcher {
             &d.commit_sha,
             &d.params,
             &d.policy_version,
+            d.project_id.as_ref().is_some_and(|p| {
+                self.prototype_unprotected_projects.contains(p)
+                    || self
+                        .prototype_unprotected_rule
+                        .as_ref()
+                        .is_some_and(|rule| rule(p))
+            }),
         ) else {
             return Outcome::failed("ci_receipt_refused: request_unbound", String::new());
         };
-        match ci_runs::verify(receipt, &binding, &self.ci_keys, ci_runs::now_secs()) {
+        // Only a request that admission pinned for it takes a reuse. For any other one `verify` refuses that schema.
+        let takes_reuse = d.params[ci_runs::REUSE_FIELD].as_bool() == Some(true);
+        let now = ci_runs::now_secs();
+        let verified = match receipt.filter(|r| takes_reuse && ci_runs::is_reuse(r)) {
+            Some(reuse) => ci_runs::verify_reuse(reuse, &binding, &self.ci_keys, now),
+            None => ci_runs::verify(receipt, &binding, &self.ci_keys, now),
+        };
+        match verified {
             Ok(v) => Outcome {
                 ci_receipt: Some(v),
                 ..outcome
@@ -744,15 +826,23 @@ impl Dispatcher {
             }
             // A CI receipt makes one request green. One already used by another request fails this one, and
             // nothing the executor sent is published.
-            let replayed;
-            let outcome = match &outcome.ci_receipt {
-                Some(v) if !ci_runs::record(c, &d.tenant, &d.request_id, v)? => {
-                    replayed =
-                        Outcome::failed("ci_receipt_refused: receipt_replayed", String::new());
-                    &replayed
-                }
-                _ => outcome,
+            let refusal = match &outcome.ci_receipt {
+                Some(v) => ci_runs::record(c, &d.tenant, &d.request_id, v)?,
+                None => None,
             };
+            let refused = refusal
+                .map(|why| Outcome::failed(&format!("ci_receipt_refused: {why}"), String::new()));
+            if let Some(facts) = &outcome.ci_run {
+                ci_runs::record_facts(c, &d.tenant, &d.request_id, facts)?;
+            }
+            if let Some(trace) = &outcome.ci_trace {
+                ci_runs::record_trace(c, &d.tenant, &d.request_id, trace)?;
+            }
+            let outcome = refused.as_ref().unwrap_or(outcome);
+            let reused = outcome
+                .ci_receipt
+                .as_ref()
+                .is_some_and(|v| v.reused.is_some());
             let mut names = Vec::new();
             for (name, mime, bytes, sha) in &outcome.artifacts {
                 requests::store_artifact(
@@ -782,6 +872,8 @@ impl Dispatcher {
                 30,
             );
             let last_error = match recorded {
+                // Nothing ran, so nothing is billed (`billing.md`, "A reused result"). The reservation is released below.
+                Ok(_) if outcome.status == "succeeded" && reused => None,
                 Ok(_) if outcome.status == "succeeded" => {
                     // A finished run is billed once, under the usage identity admission pinned.
                     requests::record_completion_usage(c, &d.request_id)?;
@@ -886,6 +978,8 @@ fn verify(d: &Row, report: Report) -> Outcome {
             logs: report.logs,
             artifacts,
             ci_receipt: None,
+            ci_run: None,
+            ci_trace: None,
         }
     } else {
         Outcome {
@@ -894,6 +988,8 @@ fn verify(d: &Row, report: Report) -> Outcome {
             logs: report.logs,
             artifacts,
             ci_receipt: None,
+            ci_run: None,
+            ci_trace: None,
         }
     }
 }

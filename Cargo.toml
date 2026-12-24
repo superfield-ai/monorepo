@@ -51,6 +51,7 @@ members = [
     "ctl/crates/flowd-protocol",
     "ctl/crates/flowd-watchdog",
     "ctl/crates/git",
+    "ctl/crates/hosted-plan",
     "ctl/crates/oci",
     "ctl/crates/rust-hygiene",
     "ctl/crates/rustc-cache",

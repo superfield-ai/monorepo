@@ -859,6 +859,10 @@ pub struct Capabilities {
     /// the encoding when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub map_user: bool,
+    /// The provider makes a mount point the pinned image lacks, outside the pinned tree. A provider that does not
+    /// say so refuses such a mount. Omitted from the encoding when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub makes_mount_points: bool,
 }
 
 /// The most bytes one `launch_env` value may hold. Linux caps one environment string (`NAME=value`) at 128 KiB

@@ -68,6 +68,9 @@ pub fn compose_batch(
             "{name}: not a usable batch name ({branch} is not a valid branch)"
         ));
     }
+    if db.records_shared {
+        forge_core::plan::schema::validate_entity_id("batch", name)?;
+    }
     if db.features.contains_key(name) {
         return Err(format!(
             "{name}: is a feature id; a batch needs a name of its own"
@@ -170,6 +173,7 @@ pub fn compose_batch(
         evidence: None,
         composed_at: now,
         landed: None,
+        composer: None,
     })
 }
 
@@ -710,6 +714,8 @@ pub fn complete_batch(db: &mut Database, name: &str, new_trunk: &str) -> Vec<(St
             f.status = FeatureStatus::Merged;
             forge_core::release_claim(f);
         }
+        // A member of a hosted queue's candidate is in the line until it lands (`crate::hosted_queue`).
+        db.queue_remove(&member.id);
         landed.push((member.id.clone(), member.branch.clone()));
     }
     record.landed = Some(AdmissionRecord {

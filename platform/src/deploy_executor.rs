@@ -2067,6 +2067,8 @@ impl DeployExecutor {
         };
         let report = Report {
             operation_id: r.operation_id.clone(),
+            run: None,
+            selection: None,
             status: status.into(),
             tool_version: Some(r.tool_version.clone()),
             policy_version: Some(r.policy_version.clone()),
@@ -2113,6 +2115,8 @@ impl DeployExecutor {
         let canceling = r.cancel_requested && !r.route_promoted;
         Report {
             operation_id: r.operation_id.clone(),
+            run: None,
+            selection: None,
             status: if canceling { "canceling" } else { "running" }.into(),
             tool_version: Some(r.tool_version.clone()),
             policy_version: Some(r.policy_version.clone()),

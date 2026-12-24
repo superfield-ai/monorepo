@@ -10,62 +10,53 @@
 //!   manifest the caller expects. Platform pins it, with the commit, the project, the CI policy version, and the
 //!   sandbox Platform selects today (`docker`).
 //! - The receipt is flowd's `flowd.execution-receipt.v2` (`ctl/docs/technical/daemon.md` section 7.4). Platform
-//!   never links ctl's crates (`scripts/product-deps.toml`), so it keeps its own verifier of that wire format: the
+//!   never links ctl's crates (`scripts/product-deps.toml`), so it keeps its own verifier of that wire format, in the
+//!   library (`ci_receipt.rs`), where the forge's proof of green is made from it (`forge/ci.rs`, `ProtectedGreen`): the
 //!   RFC 8785 canonical bytes of the payload, after the domain prefix, under Ed25519 (`ring`, the library flowd
 //!   signs with). The unit tests pin flowd's own golden vector, so a drift in either side fails here.
 //! - Checks run in a fixed order. The versions first. Then the key: an unknown key id is refused before its
 //!   signature is examined. Then the signature, before any field is believed. Then the install profile: only
-//!   `protected` counts. Then freshness, the project, the commit, the workflow digest, the policy version, and a
+//!   `protected` counts, and `protected-closed-account` from the one key `PLATFORM_CI_CLOSED_ACCOUNT_KEY` names. Then
+//!   freshness, the project, the commit, the workflow digest, the policy version, and a
 //!   whole successful attempt with cleanup confirmed.
 //! - One receipt makes one request green. Its attempt ID and digest are unique across every tenant, so a receipt
 //!   replayed onto another request is refused, even one for the same commit and workflow.
+//! - A reuse receipt (`flowd.reuse-receipt.v1`) counts only for a request admitted with [`REUSE_FIELD`], and only when
+//!   the run it names made another request of this project green here. It is stored beside that run's ids, it bills
+//!   nothing, and it never lands a candidate (`forge/ci.rs`). No request has the field unless the project's forge
+//!   configuration says where the owner decided it.
 //! - A refused receipt fails the request with `ci_receipt_refused: <reason>`. Nothing the executor sent is
 //!   published, and nothing is billed.
 //! - A CI result comes only through the dispatcher. No customer route uploads an artifact or publishes a result.
 //!
 //! The trusted receipt keys come from `PLATFORM_CI_RECEIPT_KEYS`, a comma-separated list of `<key_id>:<hex public
-//! key>`. They name which flowd installations Platform trusts. No setting relaxes a check: a trusted key's
-//! developer receipt is still refused.
-
-use std::collections::BTreeSet;
+//! key>`. They name which flowd installations Platform trusts. No setting makes a developer receipt count. One setting,
+//! `PLATFORM_CI_CLOSED_ACCOUNT_KEY`, takes flowd's closed-account profile from one of those keys. Unset, that profile is
+//! `receipt_profile_not_accepted`.
 
 use melt_pg::Connection;
-use ring::signature::{UnparsedPublicKey, ED25519};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+pub use superfield_platform::ci_receipt::{
+    is_reuse, verify, verify_reuse, Binding, TrustedKeys, Verified, CLOSED_ACCOUNT_KEY_ENV,
+    KEYS_ENV,
+};
 
 use crate::dave::{self, Answer};
 use crate::defeat::{self, Hook};
 
-/// The receipt schema Platform verifies: flowd's context string and payload version.
-pub const RECEIPT_SCHEMA: &str = "flowd.execution-receipt.v2";
-/// The bytes before the canonical payload in the signed message.
-pub const RECEIPT_DOMAIN_PREFIX: &[u8] = b"flowd.execution-receipt.v2\0";
-/// The only receipt signature algorithm.
-pub const RECEIPT_ALGORITHM: &str = "ed25519";
-/// The canonicalizer version a payload must name (flowd's `jcs::JCS_VERSION`).
-pub const CANON_VERSION: u32 = 1;
-/// The install profile a green receipt must name.
-pub const PROTECTED: &str = "protected";
-/// The Git object format Superfield repositories use.
-pub const OBJECT_FORMAT: &str = "sha1";
-/// The oldest receipt Platform accepts, in seconds since it was created.
-pub const FRESHNESS_SECS: u64 = 24 * 60 * 60;
-/// How far in the future a receipt's creation time may be, for clock skew.
-pub const FUTURE_SKEW_SECS: u64 = 300;
-/// The CI sandbox Platform selects. Native FastEnv CI is not at parity yet, so every CI operation names Docker
-/// explicitly and nothing falls back to anything else.
+/// The CI sandbox admission pins on every CI operation, and the one the executor's contract names. It is what
+/// Platform asks for. It is not a record of what ran: an operator may point flowd at another step runtime
+/// (`step_runtime` in flowd's config), and the run's view then says what flowd reported (`facts_of`, `doc`).
 pub const SANDBOX: &str = "docker";
 /// The body field that pins the workflow.
 pub const WORKFLOW_FIELD: &str = "workflow_digest";
-/// The setting that names the trusted receipt keys.
-pub const KEYS_ENV: &str = "PLATFORM_CI_RECEIPT_KEYS";
+/// The body field that names a registered workflow in place of a digest. Known only while the forge is on.
+pub const WORKFLOW_VERSION_FIELD: &str = "workflow_version";
+/// The pinned parameter that takes a reuse receipt in place of a run. ctl's flowd adapter reads it from the operation, and
+/// the dispatcher reads it back when the report comes.
+pub const REUSE_FIELD: &str = "accept_reuse_receipt";
 /// The settings the API hands its worker for CI.
-pub const WORKER_ENV: &[&str] = &[KEYS_ENV];
-/// The largest integer the restricted canonical layer accepts (2^53 - 1).
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-
+pub const WORKER_ENV: &[&str] = &[KEYS_ENV, CLOSED_ACCOUNT_KEY_ENV];
 /// One verified receipt per green CI request. The attempt ID and the receipt digest are unique, so a receipt never
 /// makes two requests green.
 pub const DDL: &[&str] = &["create table if not exists ci_receipts (
@@ -76,7 +67,7 @@ pub const DDL: &[&str] = &["create table if not exists ci_receipts (
         execution_id text not null,
         key_id text not null,
         issuer text not null,
-        install_profile text not null check (install_profile = 'protected'),
+        install_profile text not null,
         project_id text not null,
         source_oid text not null check (source_oid ~ '^[0-9a-f]{40}$'),
         manifest_digest text not null,
@@ -85,7 +76,385 @@ pub const DDL: &[&str] = &["create table if not exists ci_receipts (
         receipt_created_at bigint not null,
         receipt jsonb not null,
         verified_at timestamptz not null default now()
+    )",
+    // A database seeded before version 38 holds a check that knows `protected` alone.
+    "do $$
+    begin
+        if exists (select 1 from pg_constraint where conname = 'ci_receipts_install_profile_check'
+                and conrelid = 'ci_receipts'::regclass
+                and pg_get_constraintdef(oid) not like '%closed-account%') then
+            alter table ci_receipts drop constraint ci_receipts_install_profile_check;
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'ci_receipts_install_profile_check'
+                and conrelid = 'ci_receipts'::regclass) then
+            alter table ci_receipts add constraint ci_receipts_install_profile_check
+                check (install_profile in ('protected', 'protected-closed-account'));
+        end if;
+    end $$",
+    // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): a project with the forge setting
+    // `prototype_only_accept_unprotected_flowd_receipt` stores a `developer` receipt, so the row says what it is.
+    "do $$
+    begin
+        if exists (select 1 from pg_constraint where conname = 'ci_receipts_install_profile_check'
+                and conrelid = 'ci_receipts'::regclass
+                and pg_get_constraintdef(oid) not like '%developer%') then
+            alter table ci_receipts drop constraint ci_receipts_install_profile_check;
+            alter table ci_receipts add constraint ci_receipts_install_profile_check
+                check (install_profile in ('protected', 'protected-closed-account', 'developer'));
+        end if;
+    end $$",
+    // The run a reuse receipt stands on. Both are null for a request that ran. A reuse names no execution profile.
+    "alter table ci_receipts alter column execution_profile drop not null",
+    "alter table ci_receipts add column if not exists reused_receipt_digest text",
+    "alter table ci_receipts add column if not exists reused_execution_id text",
+    "do $$
+    begin
+        if not exists (select 1 from pg_constraint where conname = 'ci_receipts_ran_or_reused'
+                and conrelid = 'ci_receipts'::regclass) then
+            alter table ci_receipts add constraint ci_receipts_ran_or_reused
+                check ((reused_receipt_digest is null) = (reused_execution_id is null)
+                    and (execution_profile is null) = (reused_receipt_digest is not null));
+        end if;
+    end $$",
+    // What the executor said really ran each CI request's steps, and what each step used (`facts_of`). One row per
+    // request that reported it. It is an account for a reader. No decision reads it.
+    "create table if not exists ci_run_facts (
+        request_id uuid primary key references service_requests (request_id),
+        tenant_id uuid not null references tenants (tenant_id),
+        facts jsonb not null,
+        recorded_at timestamptz not null default now()
+    )",
+    // Sharp's trace of a CI request that asked for a selection (`trace_of`). One row per request. `summary` is the
+    // part a list shows. `digest` is the SHA-256 of the stored trace's text, the name a landing record points to.
+    "create table if not exists ci_run_traces (
+        request_id uuid primary key references service_requests (request_id),
+        tenant_id uuid not null references tenants (tenant_id),
+        trace jsonb not null,
+        summary jsonb not null,
+        digest text not null,
+        recorded_at timestamptz not null default now()
     )"];
+
+// Plan: forge prototype plan §12 and owner decision 4 (docs/prototypes/forge-prototype-plan.md); checklist "Next, in
+//       order" item 4 (docs/prototypes/forge-build-checklist.md).
+// Intent: a CI run's record says what really ran its steps, under which bounds, and what each step used. Before
+//         this the record said `"sandbox":"docker"` for every run, also when flowd ran the steps another way.
+// Approach: the executor's terminal report may carry `run`. `facts_of` keeps only the names and number shapes it
+//           knows, so no host path and no free text of the executor reaches a reader. The dispatcher stores it in
+//           the result transaction. `doc` shows it, and shows the admission pin apart as `sandbox_asked`.
+//           Nothing here is billed: `billing.md` has one CI meter, the run.
+// Status: prototype. Ran on the forge demo, no test.
+/// The step runtimes a report may name. `not_reached` is a step that Sharp's trace left out: nothing ran it.
+const RUNTIMES: [&str; 3] = ["docker", "fastenv_exec", "not_reached"];
+/// The most steps one run's facts hold.
+const MAX_FACT_STEPS: usize = 64;
+
+fn short_name(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    })
+}
+
+/// The members of `from` named in `numbers` that are whole numbers, and those in `names` that are short names.
+fn picked(from: &Value, numbers: &[&str], names: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in numbers {
+        if let Some(n) = from.get(key).and_then(Value::as_u64) {
+            out.insert((*key).to_string(), n.into());
+        }
+    }
+    for key in names {
+        if let Some(s) = from.get(key).and_then(short_name) {
+            out.insert((*key).to_string(), s.into());
+        }
+    }
+    Value::Object(out)
+}
+
+/// The known part of an executor's `run`: the runtime, and for each step the profile, its limits, what it used and
+/// the bound that ended it. `None` when the report names no runtime Platform knows.
+pub fn facts_of(run: &Value) -> Option<Value> {
+    let runtime = run
+        .get("runtime")
+        .and_then(short_name)
+        .filter(|r| RUNTIMES.contains(r))?;
+    let mut steps = Vec::new();
+    for step in run
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_FACT_STEPS)
+    {
+        let Some(id) = step.get("step").and_then(short_name) else {
+            continue;
+        };
+        let account = step.get("account").unwrap_or(&Value::Null);
+        let mut out = json!({
+            "step": id,
+            "runtime": step.get("runtime").and_then(short_name).filter(|r| RUNTIMES.contains(r)),
+            "output_bytes": step.get("output_bytes").and_then(Value::as_u64),
+        });
+        if account.is_object() {
+            out["profile"] = account.get("profile").and_then(short_name).into();
+            out["network"] = account.get("network").and_then(short_name).into();
+            // How many secrets the runtime handed the step.
+            out["secrets"] = account.get("secrets").and_then(Value::as_u64).into();
+            out["disk_bound"] = account.get("disk_bound").and_then(short_name).into();
+            out["exit_code"] = account.get("exit_code").and_then(Value::as_i64).into();
+            out["wall_millis"] = account.get("wall_millis").and_then(Value::as_u64).into();
+            out["exit_was_late"] = account.get("exit_was_late").and_then(Value::as_bool).into();
+            out["limits"] = picked(
+                &account["limits"],
+                &[
+                    "memory_bytes",
+                    "pids",
+                    "wall_clock_secs",
+                    "cpu_seconds",
+                    "disk_bytes",
+                ],
+                &[],
+            );
+            if let Some(cpus) = account["limits"].get("cpus").and_then(Value::as_f64) {
+                out["limits"]["cpus"] = cpus.into();
+            }
+            out["usage"] = picked(
+                &account["usage"],
+                &[
+                    "cpu_usec",
+                    "memory_peak_bytes",
+                    "oom_kills",
+                    "io_read_bytes",
+                    "io_write_bytes",
+                    "pids_peak",
+                ],
+                &[],
+            );
+            out["usage"]["not_measured"] = account["usage"]["missing"]
+                .as_array()
+                .map(|m| m.iter().filter_map(short_name).take(8).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into();
+            out["disk"] = picked(
+                &account["disk"],
+                &["bytes_before", "bytes_after", "bytes_written"],
+                &[],
+            );
+            out["stopped"] = match &account["stopped"] {
+                s if s.is_object() => picked(
+                    s,
+                    &["limit_bytes", "used_bytes", "limit_secs", "used_secs"],
+                    &["limit"],
+                ),
+                _ => Value::Null,
+            };
+        }
+        steps.push(out);
+    }
+    Some(json!({ "runtime": runtime, "steps": steps }))
+}
+
+/// Keep `facts` for `request_id`. Runs inside the dispatcher's result transaction. The first record stands.
+pub fn record_facts(
+    c: &mut Connection,
+    tenant: &str,
+    request_id: &str,
+    facts: &Value,
+) -> Result<(), Answer> {
+    c.query(
+        "insert into ci_run_facts (request_id, tenant_id, facts) values ($1::uuid, $2::uuid, $3::jsonb)
+         on conflict do nothing",
+        &[Some(request_id), Some(tenant), Some(&facts.to_string())],
+    )
+    .map_err(dave::pg)?;
+    Ok(())
+}
+
+// Plan: forge prototype plan section 4.6 and owner decision 24 (docs/prototypes/forge-prototype-plan.md); checklist
+//       "Next, in order" item 2 (docs/prototypes/forge-build-checklist.md).
+// Intent: a CI run's record says which checks ran, which were not reached, and why, by Sharp's trace of the change.
+//         Nothing of an earlier run is in it.
+// Approach: admission pins `params.selection` with the project's trunk, when the project turned selection on
+//           (`requests.rs`). The executor's terminal report then carries `selection`: what was asked, and Sharp's
+//           trace as flowd kept it. `trace_of` keeps a trace only when it names the pinned trunk commit and the
+//           request's own commit. It keeps the members it knows, scrubs every text, and bounds every list. A run
+//           that asked and reported no such trace gets a record that says so. The dispatcher stores it in the
+//           result transaction. `doc` shows the whole trace, and a list shows `summary`.
+// Status: prototype, off unless the project turns it on. Ran on the forge demo, no test. The receipt does not hold
+//         the trace. The trace is an account by flowd and Sharp: Platform checks its two commits and nothing else.
+/// The field of `params` that asks for a selection: `{ "base_oid", "force_full" }`.
+pub const SELECTION_FIELD: &str = "selection";
+/// The most bytes of one stored trace.
+const MAX_TRACE_BYTES: usize = 512 * 1024;
+/// The most items of one list of a trace.
+const MAX_TRACE_ITEMS: usize = 2000;
+/// The members of a trace Platform keeps.
+const TRACE_MEMBERS: [&str; 16] = [
+    "schema",
+    "written_by",
+    "mode",
+    "everything_because",
+    "map",
+    "changed",
+    "changed_left_out",
+    "boundaries_fired",
+    "reach",
+    "tests",
+    "checks",
+    "graph_walked",
+    "items_visited",
+    "elapsed_ms",
+    "base_oid",
+    "head_oid",
+];
+
+/// `v` with every text scrubbed and cut, and every list cut. `cut` is set when anything was cut.
+fn bounded(v: &Value, depth: usize, cut: &mut bool) -> Value {
+    match v {
+        Value::String(s) => {
+            let clean = crate::requests::scrub_secrets_and_paths(s);
+            if clean.chars().count() > 600 {
+                *cut = true;
+                clean.chars().take(600).collect::<String>().into()
+            } else {
+                clean.into()
+            }
+        }
+        Value::Array(items) if depth > 0 => {
+            if items.len() > MAX_TRACE_ITEMS {
+                *cut = true;
+            }
+            items
+                .iter()
+                .take(MAX_TRACE_ITEMS)
+                .map(|i| bounded(i, depth - 1, cut))
+                .collect::<Vec<_>>()
+                .into()
+        }
+        Value::Object(members) if depth > 0 => Value::Object(
+            members
+                .iter()
+                .filter(|(k, _)| k.len() <= 64)
+                .map(|(k, v)| (k.clone(), bounded(v, depth - 1, cut)))
+                .collect(),
+        ),
+        Value::Array(_) | Value::Object(_) => {
+            *cut = true;
+            Value::Null
+        }
+        other => other.clone(),
+    }
+}
+
+/// What a list shows of a trace: the mode, the causes, each check, and the counts.
+fn trace_summary(trace: &Value, digest: &str) -> Value {
+    let count = |v: &Value| v.as_array().map(Vec::len);
+    json!({
+        "mode": trace["mode"],
+        "everything_because": trace["everything_because"].as_array().map(|causes| {
+            causes.iter().map(|c| c["cause"].clone()).collect::<Vec<_>>()
+        }),
+        "checks": trace["checks"].as_array().map(|checks| {
+            checks.iter().take(MAX_FACT_STEPS).map(|c| json!({ "id": c["id"], "run": c["run"] })).collect::<Vec<_>>()
+        }),
+        "tests_selected": count(&trace["tests"]["selected"]),
+        "tests_in_tree_by_text_scan": trace["tests"]["in_tree_by_text_scan"],
+        "boundaries_fired": trace["boundaries_fired"].as_array().map(|fired| {
+            fired.iter().map(|b| b["name"].clone()).collect::<Vec<_>>()
+        }),
+        "trace_millis": trace["trace_millis"],
+        "trace_digest": digest,
+    })
+}
+
+/// The trace to keep for a CI request whose `params` asked for a selection, with its summary and digest. `None`
+/// when the request asked for none. `selection` is the executor's report of it, if it reported one.
+pub fn trace_of(
+    params: &Value,
+    commit_sha: &str,
+    selection: Option<&Value>,
+) -> Option<(Value, Value, String)> {
+    let asked = params.get(SELECTION_FIELD).filter(|a| a.is_object())?;
+    let base = asked["base_oid"].as_str().unwrap_or_default();
+    let not_reported = |why: &str| {
+        json!({
+            "schema": "platform.ci-trace-missing.v1",
+            "written_by": "platform",
+            "mode": "not_reported",
+            "base_oid": base,
+            "head_oid": commit_sha,
+            "not_reported_because": why,
+        })
+    };
+    let reported = selection.map(|s| &s["trace"]).filter(|t| t.is_object());
+    let mut trace = match reported {
+        None => not_reported("the runner reported no trace for this run, so nothing says which checks it left out"),
+        Some(t) if t["base_oid"] != base || t["head_oid"] != commit_sha => not_reported(
+            "the runner's trace names another trunk commit or another commit than this run's, so it is not kept",
+        ),
+        Some(t) if !matches!(t["mode"].as_str(), Some("selected" | "everything")) => {
+            not_reported("the runner's trace has a mode this server does not know, so it is not kept")
+        }
+        Some(t) => {
+            let mut cut = false;
+            let mut kept = serde_json::Map::new();
+            for name in TRACE_MEMBERS {
+                if let Some(member) = t.get(name) {
+                    kept.insert(name.to_string(), bounded(member, 8, &mut cut));
+                }
+            }
+            let mut kept = Value::Object(kept);
+            kept["cut"] = cut.into();
+            kept["trace_millis"] = selection.and_then(|s| s["millis"].as_u64()).into();
+            kept
+        }
+    };
+    trace["force_full_run"] = asked["force_full"]
+        .as_str()
+        .is_some_and(|w| !w.is_empty())
+        .into();
+    if trace.to_string().len() > MAX_TRACE_BYTES {
+        // Too long to keep whole. What ran is kept, and what it reached is not.
+        for name in ["changed", "reach", "tests", "changed_left_out"] {
+            trace[name] = Value::Null;
+        }
+        trace["cut"] = true.into();
+        trace["too_long"] = true.into();
+    }
+    let digest = format!(
+        "sha256:{}",
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            trace.to_string().as_bytes()
+        ))
+    );
+    let summary = trace_summary(&trace, &digest);
+    Some((trace, summary, digest))
+}
+
+/// Keep the trace of `request_id`. Runs inside the dispatcher's result transaction. The first record stands.
+pub fn record_trace(
+    c: &mut Connection,
+    tenant: &str,
+    request_id: &str,
+    trace: &(Value, Value, String),
+) -> Result<(), Answer> {
+    c.query(
+        "insert into ci_run_traces (request_id, tenant_id, trace, summary, digest)
+         values ($1::uuid, $2::uuid, $3::jsonb, $4::jsonb, $5) on conflict do nothing",
+        &[
+            Some(request_id),
+            Some(tenant),
+            Some(&trace.0.to_string()),
+            Some(&trace.1.to_string()),
+            Some(trace.2.as_str()),
+        ],
+    )
+    .map_err(dave::pg)?;
+    Ok(())
+}
 
 /// A workflow digest: `sha256:` and 64 lowercase hex digits.
 pub fn valid_workflow_digest(text: &str) -> bool {
@@ -96,332 +465,20 @@ pub fn valid_workflow_digest(text: &str) -> bool {
     })
 }
 
-// ---- The receipt wire format (flowd `forge_flowd_protocol::receipts`) ----
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StepResult {
-    step_id: String,
-    status: String,
-    exit_code: Option<i64>,
-    started_at: u64,
-    finished_at: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BuildProvenance {
-    recipe_digest: String,
-    context: String,
-    base_image: String,
-    result_image: String,
-    result_digest: Option<String>,
-    entrypoint: Vec<String>,
-    platform: String,
-}
-
-/// The signed payload. Every field is required: an absent one is a parse error, never a default.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Payload {
-    schema: String,
-    algorithm: String,
-    canon_version: u32,
-    issuer: String,
-    key_id: String,
-    project_id: String,
-    source_oid: String,
-    object_format: String,
-    expected_trunk_oid: String,
-    execution_id: String,
-    attempt_id: String,
-    manifest_digest: String,
-    manifest_format: u32,
-    manifest_schema: String,
-    policy_version: String,
-    required_step_results: Vec<StepResult>,
-    build: Option<BuildProvenance>,
-    platform: String,
-    execution_profile: String,
-    install_profile: String,
-    created_at: u64,
-    started_at: u64,
-    finished_at: u64,
-    outcome: String,
-    cleanup_confirmed: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    payload: Payload,
-    /// Hex Ed25519 signature over [`RECEIPT_DOMAIN_PREFIX`] and the canonical payload.
-    signature: String,
-    /// The public manifest flowd publishes beside the receipt. Platform does not rely on it: the payload binds its
-    /// digest.
-    #[serde(default)]
-    #[allow(dead_code)]
-    manifest: Option<Value>,
-}
-
-/// RFC 8785 canonical JSON of `value`, restricted to what a receipt holds: objects with ASCII keys, arrays,
-/// strings, booleans, null, and integers within 2^53 - 1. Anything else is refused.
-fn canonical(value: &Value, out: &mut String) -> Result<(), &'static str> {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                if u > MAX_SAFE_INTEGER {
-                    return Err("integer_out_of_range");
-                }
-                out.push_str(&u.to_string());
-            } else if let Some(i) = n.as_i64() {
-                if i.unsigned_abs() > MAX_SAFE_INTEGER {
-                    return Err("integer_out_of_range");
-                }
-                out.push_str(&i.to_string());
-            } else {
-                return Err("non_integer_number");
-            }
-        }
-        // serde_json escapes exactly what RFC 8785 escapes: the quote, the backslash, and control characters, with
-        // the short forms and lowercase `\u00xx`.
-        Value::String(s) => out.push_str(&serde_json::to_string(s).map_err(|_| "unencodable")?),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canonical(item, out)?;
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            // RFC 8785 sorts keys by UTF-16 code units. With ASCII keys that is byte order.
-            if map.keys().any(|k| !k.is_ascii()) {
-                return Err("non_ascii_key");
-            }
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(k).map_err(|_| "unencodable")?);
-                out.push(':');
-                canonical(&map[k], out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
-fn canonical_payload(p: &Payload) -> Result<String, &'static str> {
-    let value = serde_json::to_value(p).map_err(|_| "unencodable")?;
-    let mut out = String::new();
-    canonical(&value, &mut out)?;
-    Ok(out)
-}
-
-// ---- Trusted keys ----
-
-/// The flowd receipt keys Platform trusts: key ID and raw 32-byte Ed25519 public key.
-#[derive(Debug, Clone, Default)]
-pub struct TrustedKeys {
-    keys: Vec<(String, Vec<u8>)>,
-}
-
-impl TrustedKeys {
-    /// Parse `<key_id>:<64 hex>` entries, comma separated. A malformed or repeated entry is an error.
-    pub fn parse(text: &str) -> Result<TrustedKeys, String> {
-        let mut keys = Vec::new();
-        let mut seen = BTreeSet::new();
-        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            let Some((id, hex_key)) = entry.split_once(':') else {
-                return Err(format!("{KEYS_ENV} entries are <key_id>:<hex public key>"));
-            };
-            let id_ok = id.strip_prefix("rk-").is_some_and(|h| {
-                !h.is_empty() && h.len() <= 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-            if !id_ok {
-                return Err(format!(
-                    "{KEYS_ENV} names a key ID that is not rk-<hex>: {id}"
-                ));
-            }
-            let bytes = hex::decode(hex_key)
-                .ok()
-                .filter(|b| b.len() == 32)
-                .ok_or_else(|| format!("{KEYS_ENV}: the key {id} is not 32 bytes of hex"))?;
-            if !seen.insert(id.to_string()) {
-                return Err(format!("{KEYS_ENV} names the key {id} twice"));
-            }
-            keys.push((id.to_string(), bytes));
-        }
-        Ok(TrustedKeys { keys })
-    }
-
-    /// The keys from `PLATFORM_CI_RECEIPT_KEYS`, or none when it is unset. A bad setting stops the worker.
-    pub fn from_env() -> Result<TrustedKeys, String> {
-        match std::env::var(KEYS_ENV) {
-            Err(_) => Ok(TrustedKeys::default()),
-            Ok(v) => TrustedKeys::parse(&v),
-        }
-    }
-
-    fn get(&self, key_id: &str) -> Option<&[u8]> {
-        self.keys
-            .iter()
-            .find(|(id, _)| id == key_id)
-            .map(|(_, k)| k.as_slice())
-    }
-}
-
-// ---- Verification ----
-
-/// What admission pinned for one CI request. The receipt must name each.
-#[derive(Debug, Clone)]
-pub struct Binding<'a> {
-    /// The Platform project, which is the flowd project the receipt names.
-    pub project_id: &'a str,
-    pub commit_sha: &'a str,
-    pub workflow_digest: &'a str,
-    pub policy_version: &'a str,
-}
-
-/// A receipt that passed every check, with what it establishes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Verified {
-    /// `sha256:` of the canonical payload.
-    pub digest: String,
-    pub key_id: String,
-    pub issuer: String,
-    pub install_profile: String,
-    pub execution_id: String,
-    pub attempt_id: String,
-    pub project_id: String,
-    pub source_oid: String,
-    pub manifest_digest: String,
-    pub policy_version: String,
-    pub execution_profile: String,
-    pub created_at: u64,
-    /// The payload and signature, as stored.
-    pub receipt: Value,
-}
-
-/// Verify `receipt` against what admission pinned. Answers the refusal reason on failure. `now` is in seconds since
-/// the Unix epoch.
-pub fn verify(
-    receipt: Option<&Value>,
-    binding: &Binding,
-    keys: &TrustedKeys,
-    now: u64,
-) -> Result<Verified, &'static str> {
-    let Some(raw) = receipt.filter(|v| !v.is_null()) else {
-        return Err("receipt_missing");
-    };
-    let r: Receipt = serde_json::from_value(raw.clone()).map_err(|_| "receipt_malformed")?;
-    let p = &r.payload;
-
-    // 1. Versions.
-    if p.schema != RECEIPT_SCHEMA
-        || p.algorithm != RECEIPT_ALGORITHM
-        || p.canon_version != CANON_VERSION
-    {
-        return Err("receipt_unsupported_version");
-    }
-    // 2. The key: an unknown key ID is refused before its signature is looked at.
-    let Some(public_key) = keys.get(&p.key_id) else {
-        return Err("receipt_untrusted_key");
-    };
-    // 3. The signature, before any field is believed.
-    let canonical = canonical_payload(p).map_err(|_| "receipt_malformed")?;
-    let signature = hex::decode(&r.signature)
-        .ok()
-        .filter(|s| s.len() == 64)
-        .ok_or("receipt_bad_signature")?;
-    let mut message = Vec::with_capacity(RECEIPT_DOMAIN_PREFIX.len() + canonical.len());
-    message.extend_from_slice(RECEIPT_DOMAIN_PREFIX);
-    message.extend_from_slice(canonical.as_bytes());
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(&message, &signature)
-        .map_err(|_| "receipt_bad_signature")?;
-    // 4. Only a protected install's receipt counts. A developer receipt verifies and is still refused.
-    if p.install_profile != PROTECTED {
-        return Err("receipt_developer_profile");
-    }
-    // 5. Freshness.
-    if p.created_at > now.saturating_add(FUTURE_SKEW_SECS) {
-        return Err("receipt_from_the_future");
-    }
-    if now > p.created_at.saturating_add(FRESHNESS_SECS) {
-        return Err("receipt_stale");
-    }
-    // 6. The bindings admission pinned.
-    if p.project_id != binding.project_id {
-        return Err("receipt_wrong_project");
-    }
-    if p.source_oid != binding.commit_sha || p.object_format != OBJECT_FORMAT {
-        return Err("receipt_wrong_commit");
-    }
-    if p.manifest_digest != binding.workflow_digest {
-        return Err("receipt_wrong_workflow");
-    }
-    if p.policy_version != binding.policy_version {
-        return Err("receipt_wrong_policy");
-    }
-    // 7. One whole successful attempt, cleaned up.
-    let steps_ok = !p.required_step_results.is_empty()
-        && p.required_step_results
-            .iter()
-            .all(|s| s.status == "succeeded" && s.exit_code == Some(0));
-    if p.outcome != "succeeded" || !p.cleanup_confirmed || !steps_ok {
-        return Err("receipt_not_succeeded");
-    }
-    if !valid_operation_id(&p.attempt_id) || !valid_operation_id(&p.execution_id) {
-        return Err("receipt_malformed");
-    }
-
-    Ok(Verified {
-        digest: format!(
-            "sha256:{}",
-            hex::encode(Sha256::digest(canonical.as_bytes()))
-        ),
-        key_id: p.key_id.clone(),
-        issuer: p.issuer.clone(),
-        install_profile: p.install_profile.clone(),
-        execution_id: p.execution_id.clone(),
-        attempt_id: p.attempt_id.clone(),
-        project_id: p.project_id.clone(),
-        source_oid: p.source_oid.clone(),
-        manifest_digest: p.manifest_digest.clone(),
-        policy_version: p.policy_version.clone(),
-        execution_profile: p.execution_profile.clone(),
-        created_at: p.created_at,
-        receipt: json!({ "payload": serde_json::to_value(p).unwrap_or(Value::Null), "signature": r.signature }),
-    })
-}
-
-/// flowd operation IDs are UUIDs.
-fn valid_operation_id(id: &str) -> bool {
-    uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
-}
-
 /// The binding of one CI request, from its stored record, or `None` when the record lacks a part of it.
 pub fn binding<'a>(
     project_id: Option<&'a str>,
     commit_sha: &'a str,
     params: &'a Value,
     policy_version: &'a str,
+    prototype_unprotected_ok: bool,
 ) -> Option<Binding<'a>> {
     Some(Binding {
         project_id: project_id?,
         commit_sha,
         workflow_digest: params[WORKFLOW_FIELD].as_str()?,
         policy_version,
+        prototype_unprotected_ok,
     })
 }
 
@@ -436,21 +493,49 @@ pub fn now_secs() -> u64 {
 // ---- Storage and the public view ----
 
 /// Record `v` as the receipt that makes `request_id` green. Runs inside the dispatcher's result transaction.
-/// Answers `false` when the receipt already made another request green: a replay.
+/// Answers the refusal when it cannot: the receipt already made another request green (a replay), or it reuses a run
+/// that made no request of this project green here.
 pub fn record(
     c: &mut Connection,
     tenant: &str,
     request_id: &str,
     v: &Verified,
-) -> Result<bool, Answer> {
+) -> Result<Option<&'static str>, Answer> {
+    if let Some(from) = &v.reused {
+        // flowd says which run it reuses. Platform holds that run's own verified receipt, or the reuse does not count. The
+        // row must be a run's and not another reuse's, so a result is always one step from a real run.
+        let source = c
+            .query(
+                "select 1 from ci_receipts
+                 where receipt_digest = $1 and tenant_id = $2::uuid and project_id = $3 and key_id = $4
+                   and execution_id = $5 and attempt_id = $6 and source_oid = $7 and manifest_digest = $8
+                   and install_profile = 'protected' and reused_receipt_digest is null",
+                &[
+                    Some(&from.receipt_digest),
+                    Some(tenant),
+                    Some(&v.project_id),
+                    Some(&from.key_id),
+                    Some(&from.execution_id),
+                    Some(&from.attempt_id),
+                    Some(&from.source_oid),
+                    Some(&from.manifest_digest),
+                ],
+            )
+            .map_err(dave::pg)?;
+        if source.rows.is_empty() {
+            return Ok(Some("receipt_reuse_source_unknown"));
+        }
+    }
+    let reused = v.reused.as_ref();
     let created = v.created_at.to_string();
     let receipt = v.receipt.to_string();
     let r = c
         .query(
             "insert into ci_receipts (request_id, tenant_id, receipt_digest, attempt_id, execution_id, key_id, issuer,
                 install_profile, project_id, source_oid, manifest_digest, policy_version, execution_profile,
-                receipt_created_at, receipt)
-             values ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::bigint, $15::jsonb)
+                receipt_created_at, receipt, reused_receipt_digest, reused_execution_id)
+             values ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::bigint, $15::jsonb,
+                $16, $17)
              on conflict do nothing
              returning 1",
             &[
@@ -466,13 +551,15 @@ pub fn record(
                 Some(&v.source_oid),
                 Some(&v.manifest_digest),
                 Some(&v.policy_version),
-                Some(&v.execution_profile),
+                reused.is_none().then_some(v.execution_profile.as_str()),
                 Some(&created),
                 Some(&receipt),
+                reused.map(|r| r.receipt_digest.as_str()),
+                reused.map(|r| r.execution_id.as_str()),
             ],
         )
         .map_err(dave::pg)?;
-    Ok(!r.rows.is_empty())
+    Ok(r.rows.is_empty().then_some("receipt_replayed"))
 }
 
 /// The CI view of a request: whether it is green, what it is bound to, and the receipt that made it green.
@@ -485,13 +572,14 @@ pub fn doc(
     let r = c
         .query(
             "select receipt_digest, key_id, issuer, install_profile, execution_id, attempt_id, project_id, source_oid,
-                    manifest_digest, policy_version, execution_profile, receipt_created_at::text, verified_at::text
+                    manifest_digest, policy_version, execution_profile, receipt_created_at::text, verified_at::text,
+                    reused_receipt_digest, reused_execution_id
              from ci_receipts where request_id = $1::uuid",
             &[Some(request_id)],
         )
         .map_err(dave::pg)?;
     let receipt = r.rows.first().map(|row| {
-        json!({
+        let mut doc = json!({
             "digest": row[0],
             "key_id": row[1],
             "issuer": row[2],
@@ -505,23 +593,73 @@ pub fn doc(
             "execution_profile": row[10],
             "created_at": row[11].as_deref().and_then(|s| s.parse::<u64>().ok()),
             "verified_at": row[12],
-        })
+        });
+        // The checks did not run for this request. flowd let an earlier run's result stand.
+        if row[13].is_some() {
+            doc["reused"] = json!({ "receipt_digest": row[13], "execution_id": row[14] });
+        }
+        doc
     });
     // Green needs a succeeded request and its verified receipt. Only the defeat hook takes a success claim alone.
     let green =
         status == "succeeded" && (receipt.is_some() || defeat::on(Hook::TrustCiSuccessClaim));
-    Ok(json!({
+    // What flowd reported really ran the steps. A run recorded before the report carried it has none.
+    let r = c
+        .query(
+            "select facts::text from ci_run_facts where request_id = $1::uuid",
+            &[Some(request_id)],
+        )
+        .map_err(dave::pg)?;
+    let ran: Option<Value> = r
+        .rows
+        .first()
+        .and_then(|row| row[0].as_deref())
+        .and_then(|text| serde_json::from_str(text).ok());
+    let mut doc = json!({
         "green": green,
         "workflow_digest": params[WORKFLOW_FIELD],
-        "sandbox": params["sandbox"],
+        // What ran the steps, as flowd reported it: `docker` or `fastenv_exec`. Null when nothing was reported:
+        // the run has not ended, never started a step, or ended before Platform recorded this.
+        "sandbox": ran.as_ref().map(|f| f["runtime"].clone()),
+        // What admission pinned on the operation. It is the ask, not what ran.
+        "sandbox_asked": params["sandbox"],
+        // Each step that ran: its profile, limits, what it used, and the bound that ended it. An account by the
+        // runtime. It is not in the receipt and it is not billed.
+        "steps": ran.as_ref().map(|f| f["steps"].clone()),
         "receipt": receipt,
-    }))
+    });
+    // Only a run filed for a registered workflow has one.
+    if let Some(version) = params.get(WORKFLOW_VERSION_FIELD) {
+        doc[WORKFLOW_VERSION_FIELD] = version.clone();
+    }
+    // Only a run of a project that turned check selection on has one (`trace_of`). `asked` is what admission
+    // pinned. `trace` is Sharp's account of what changed, what it reached and which checks ran. It is null until
+    // the run ends.
+    if let Some(asked) = params.get(SELECTION_FIELD) {
+        let r = c
+            .query(
+                "select trace::text, digest from ci_run_traces where request_id = $1::uuid",
+                &[Some(request_id)],
+            )
+            .map_err(dave::pg)?;
+        let row = r.rows.first();
+        doc["selection"] = json!({
+            "asked": asked,
+            "trace": row.and_then(|row| row[0].as_deref()).and_then(|t| serde_json::from_str::<Value>(t).ok()),
+            "trace_digest": row.and_then(|row| row[1].clone()),
+            "nothing_reused": "no result of an earlier run is in this run. A check listed as not_reached did not run, because the trace found nothing of this change that it reaches",
+        });
+    }
+    Ok(doc)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use superfield_platform::ci_receipt::{
+        canonical, FRESHNESS_SECS, FUTURE_SKEW_SECS, RECEIPT_DOMAIN_PREFIX,
+    };
 
     /// flowd's golden payload (`forge_flowd_protocol::receipt_canon::vectors::GOLDEN_CANONICAL`).
     const GOLDEN_CANONICAL: &str = concat!(
@@ -566,6 +704,7 @@ mod tests {
             workflow_digest:
                 "sha256:0000000000000000000000000000000000000000000000000000000000000001",
             policy_version: "v1",
+            prototype_unprotected_ok: false,
         }
     }
 
@@ -651,6 +790,7 @@ mod tests {
                     .into_boxed_str(),
             ),
             policy_version: "ci-policy/1",
+            prototype_unprotected_ok: false,
         };
         let now = p["created_at"].as_u64().unwrap() + 1;
         (receipt, keys, binding, now)
@@ -854,7 +994,7 @@ mod tests {
 
     #[test]
     fn trusted_keys_are_parsed_strictly() {
-        assert!(TrustedKeys::parse("").unwrap().keys.is_empty());
+        assert!(TrustedKeys::parse("").unwrap().is_empty());
         assert!(TrustedKeys::parse(&format!("{KEY_ID}:{TEST_PUBLIC_KEY}")).is_ok());
         assert!(TrustedKeys::parse(&format!(
             "{KEY_ID}:{TEST_PUBLIC_KEY},{KEY_ID}:{TEST_PUBLIC_KEY}"

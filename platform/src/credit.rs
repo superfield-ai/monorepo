@@ -770,14 +770,62 @@ pub fn ledger(c: &mut Connection, tenant: &str) -> Result<Value> {
             "eligible": s(3) == "true",
         })
     });
-    Ok(json!({
+    let mut doc = json!({
         "currency": currency,
         "advance": advance,
         "owed_minor": owed,
         "prepaid_balance_minor": balance.max(0),
         "decision": decision,
-    }))
+    });
+    // A pre-alpha grant is part of the balance above and is named here as what it is (`pre_alpha.rs`).
+    if let Some((granted, granted_in)) = crate::pre_alpha::granted(c, tenant)? {
+        doc["pre_alpha_grant"] = json!({
+            "granted_minor": granted, "currency": granted_in, "note": crate::pre_alpha::NOTE,
+        });
+    }
+    // Plan: forge prototype, checklist "Next, in order" item 1 (three agents of one organization, 23 December 2026);
+    //       `docs/billing.md`: "The agent-visible billing API ... must display these figures", and the ledger shows the
+    //       charges.
+    // Intent: an agent sees what each run cost, that its organization is billed, and which agent the row names.
+    // Approach: the newest rows of the usage ledger, read as every other read of it counts them (`TENANT_ROWS`).
+    // Status: implemented, compile only, untested. Ran once on the development host's demo.
+    let used = c.query(
+        &format!(
+            "select idempotency_key, agent_id::text, service, unit, quantity::text, unit_price_minor::text,
+                    amount_minor::text, currency, recorded_at::text
+             from usage_ledger where {} order by recorded_at desc limit {USAGE_SHOWN}",
+            crate::billing::TENANT_ROWS
+        ),
+        &[Some(tenant)],
+    )?;
+    let usage: Vec<Value> = used
+        .rows
+        .iter()
+        .map(|row| {
+            let s = |i: usize| row[i].clone().unwrap_or_default();
+            let n = |i: usize| s(i).parse::<i64>().unwrap_or(0);
+            json!({
+                // A request's usage row is keyed `usage:<request_id>`.
+                "request_id": s(0).strip_prefix("usage:"),
+                "usage_identity": s(0),
+                "agent_id": row[1],
+                "service": s(2), "unit": s(3), "quantity": n(4),
+                "unit_price_minor": n(5), "amount_minor": n(6), "currency": s(7),
+                "recorded_at": s(8),
+            })
+        })
+        .collect();
+    doc["billed_to"] = json!({ "tenant_id": tenant });
+    doc["usage"] = usage.into();
+    doc["usage_note"] = format!(
+        "The newest {USAGE_SHOWN} usage rows. The organization is billed for each one, and agent_id is the agent the row names: for a queue's run, the agent that entered the ticket. A row is written when its run succeeds. amount_minor is quantity times the price of the row's price version, and a price of 0 bills nothing."
+    )
+    .into();
+    Ok(doc)
 }
+
+/// How many usage rows `ledger` shows.
+const USAGE_SHOWN: usize = 50;
 
 // ---- The worker's operations ----
 

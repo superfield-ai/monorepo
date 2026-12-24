@@ -226,7 +226,7 @@ impl Host {
     }
 
     fn melt(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new((&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak()))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .arg("deploy")
             .args(args)
             .arg(self.spec_file())
@@ -241,7 +241,7 @@ impl Host {
     }
 
     fn restore(&self, label: &str) -> (i32, String, String) {
-        let out = Command::new((&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak()))
+        let out = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak())
             .args(["deploy", "restore"])
             .arg(self.spec_file())
             .arg(label)

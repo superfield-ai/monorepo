@@ -58,6 +58,10 @@ use melt_quic::Call;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use superfield_platform::forge::api::{self, Standing};
+use superfield_platform::forge::pages;
+use superfield_platform::forge::tickets::DEFAULT_TEMPLATE_FIELDS;
+use superfield_platform::forge::views;
 
 use crate::dave::{self, Answer};
 use crate::edge::{Api, SCOPE_AGENT_SELF};
@@ -122,6 +126,9 @@ pub struct Policy {
     pub scopes: BTreeSet<String>,
     /// Whether a model provider is configured, which Dave's routes need.
     pub dave: bool,
+    /// Whether the forge is on for this caller: `PLATFORM_FORGE_CONFIG` is set, and a browser reads some project of
+    /// the tenant.
+    pub forge: bool,
     pub projects: Vec<ProjectView>,
 }
 
@@ -472,6 +479,17 @@ const OPERATIONS: &[OpDef] = &[
         )
     },
     OpDef {
+        authority: "none, or a session for the caller's own state",
+        ..op(
+            "guide.read",
+            Audience::Member,
+            "GET",
+            "/v1/guide",
+            Effect::Read,
+            "Everything in one document: what you did and the exact next calls, every service with its operations and an example, what each refusal means, and what this server does not have. JSON, or markdown with Accept: text/markdown.",
+        )
+    },
+    OpDef {
         authority: "session",
         ..op(
             "catalog.get",
@@ -585,6 +603,15 @@ fn request_schema(name: &str) -> Value {
         json!({ "type": "object", "additionalProperties": false,
                 "properties": props, "required": required })
     };
+    // The default ticket template: the fields the plan holds for a feature.
+    let ticket_fields = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": DEFAULT_TEMPLATE_FIELDS
+            .iter()
+            .map(|f| (f.to_string(), json!({ "type": "string" })))
+            .collect::<Map<String, Value>>(),
+    });
     match name {
         "project.create" => object(json!({ "name": text(name_pattern) }), &[]),
         "project.attach" => object(json!({ "repository": text(name_pattern) }), &["repository"]),
@@ -639,6 +666,107 @@ fn request_schema(name: &str) -> Value {
             }),
             &["tenant_id", "action", "public_key"],
         ),
+        "forge.ticket.open" => object(
+            json!({ "ticket": text(json!({})), "branch": text(json!({})), "fields": ticket_fields }),
+            &["ticket", "branch", "fields"],
+        ),
+        "forge.ticket.edit" => object(
+            json!({ "revision": text(json!({})), "fields": ticket_fields }),
+            &["revision", "fields"],
+        ),
+        "forge.ticket.at" => object(json!({ "revision": text(json!({})) }), &["revision"]),
+        "forge.ticket.withdrawal" => object(
+            json!({ "revision": text(json!({})), "reason": text(json!({})) }),
+            &["revision", "reason"],
+        ),
+        "forge.criterion.at" => object(
+            json!({ "revision": text(json!({})), "group": text(json!({})), "item": text(json!({})) }),
+            &["revision", "group", "item"],
+        ),
+        "forge.criterion.evidence" => object(
+            json!({ "revision": text(json!({})), "group": text(json!({})), "item": text(json!({})),
+                    "evidence": text(json!({})) }),
+            &["revision", "group", "item", "evidence"],
+        ),
+        "forge.workflow.register" => object(
+            json!({ "name": text(json!({})), "path": text(json!({})),
+                    "file": text(json!({ "description": "the flow file, byte for byte, at most 256 KiB" })) }),
+            &["name", "path", "file"],
+        ),
+        // `request.ci` while the forge is on: a run may name a registered workflow in place of a manifest digest.
+        "forge.request.ci" => object(
+            json!({ "repository": text(name_pattern.clone()), "commit_sha": text(json!({})), "operation": text(json!({})),
+                    "workflow_digest": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$",
+                        "description": "the manifest digest flowd resolves; give this or workflow_version" })),
+                    "workflow_version": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$",
+                        "description": "a registered workflow; give this or workflow_digest" })),
+                    "force_full_run": { "type": "boolean",
+                        "description": "run every check, whatever Sharp's trace would select. It changes a run only in a project with check selection on (ci.set_selection)" } }),
+            &["repository", "commit_sha", "operation"],
+        ),
+        "forge.queue.land" => object(
+            json!({ "candidate_oid": text(json!({ "pattern": "^[0-9a-f]{40}$" })), "request_id": text(json!({})) }),
+            &["candidate_oid", "request_id"],
+        ),
+        "forge.queue.finish_landing" => object(
+            json!({ "candidate_oid": text(json!({ "pattern": "^[0-9a-f]{40}$" })) }),
+            &["candidate_oid"],
+        ),
+        "forge.queue.enter" => object(
+            json!({ "ticket": text(json!({})), "head_oid": text(json!({ "pattern": "^[0-9a-f]{40,64}$" })) }),
+            &["ticket", "head_oid"],
+        ),
+        "forge.queue.answer" => object(
+            json!({ "term": text(json!({})), "resolution_blob": text(json!({ "pattern": "^[0-9a-f]{40,64}$" })) }),
+            &["term", "resolution_blob"],
+        ),
+        "forge.queue.policy" => object(
+            json!({ "policy": { "type": "string", "enum": ["serial"] },
+                    "split_budget": { "type": ["integer", "null"], "minimum": 0 },
+                    "lock_out_older_forgectl": { "type": "boolean" } }),
+            &["policy"],
+        ),
+        "forge.ci.selection" => object(
+            json!({ "prototype_select_checks": { "type": "boolean" } }),
+            &["prototype_select_checks"],
+        ),
+        "forge.queue.landing_workflow" => object(
+            json!({ "workflow_version": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$" })) }),
+            &["workflow_version"],
+        ),
+        "forge.cache.budget" => object(
+            json!({ "bytes": { "type": "integer", "minimum": 1 } }),
+            &["bytes"],
+        ),
+        // Owner decision 22. `pages.read` answers the whole vocabulary of `style` and `board`.
+        "forge.pages.document" => object(
+            json!({
+                "format": { "type": "integer", "enum": [1] },
+                "style": object(json!({
+                    "scheme": { "type": "string", "enum": views::SCHEMES },
+                    "accent": { "type": "string", "enum": views::ACCENTS },
+                    "density": { "type": "string", "enum": views::DENSITIES },
+                }), &[]),
+                "board": { "type": "object", "description": "A Chord runtimeVersion 1 domain spec with no action, made of stack, heading, text, badge, key-value, list, timeline and data-table. pages.read answers its whole vocabulary." },
+            }),
+            &["format"],
+        ),
+        "forge.pages.publish" => object(
+            json!({
+                "digest": { "type": ["string", "null"], "description": "sha256: and 64 hex digits of a stored version, or null for the fixed pages alone" },
+                "expect_live": { "type": ["string", "null"], "description": "the digest that is live now, as pages.read answers it, or null when none is" },
+            }),
+            &["digest", "expect_live"],
+        ),
+        "forge.pages.entry" => object(
+            json!({
+                "topic": text(json!({ "pattern": "^[a-z0-9-]{1,40}$" })),
+                "title": text(json!({ "minLength": 1, "maxLength": views::MAX_ENTRY_TITLE })),
+                "detail": text(json!({ "maxLength": views::MAX_ENTRY_DETAIL })),
+                "state": { "type": "string", "enum": views::STATES },
+            }),
+            &["topic", "title"],
+        ),
         _ => json!({}),
     }
 }
@@ -663,8 +791,88 @@ fn entity_schema(name: &str) -> Value {
             "name": "BillingPage",
             "fields": [field("currency", "text"), field("owed_minor", "integer"), field("balance_minor", "integer")],
         }),
-        _ => json!({ "name": name, "fields": [] }),
+        _ => {
+            let fields: Vec<Value> = forge_entities()
+                .find(|e| e.name == name)
+                .map(|e| e.fields.iter().map(|f| field(f.name, "text")).collect())
+                .unwrap_or_default();
+            json!({ "name": name, "fields": fields })
+        }
     }
+}
+
+// Plan: the platform-forge-* features with a route (docs/prototypes/forge-prototype-plan.md §4.10, §4.8 "Scaffold for
+//       the end state")
+// Intent: each forge read and command is a row of this catalog, so a generated surface can draw the forge pages.
+// Approach: the rows are made from the library's one table, `forge::api::OPERATIONS`, which also makes the routes. A
+//           read is a row for a member and one for a browser. A command is a row for a member only.
+// Status: implemented, compile only, untested. The rows join only when `Policy::forge` is set, so the catalog and its
+//         digest are unchanged while the forge is off. A row the forge refuses today is left out.
+/// The forge's operations as catalog rows.
+fn forge_operations() -> &'static [OpDef] {
+    static ROWS: OnceLock<Vec<OpDef>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        let mut rows = Vec::new();
+        for o in api::OPERATIONS
+            .iter()
+            .filter(|o| o.standing == Standing::Served)
+        {
+            let path: Vec<String> = o
+                .path
+                .split('/')
+                .map(|seg| match seg.strip_prefix(':') {
+                    Some("id") => "{project_id}".to_string(),
+                    Some(name) => format!("{{{name}}}"),
+                    None => seg.to_string(),
+                })
+                .collect();
+            // Built once for the life of the process, as `seed.rs` builds its statements.
+            let path: &'static str = Box::leak(path.join("/").into_boxed_str());
+            let entity = forge_entities()
+                .find(|e| e.read_operation == o.id)
+                .map(|e| e.name);
+            let row = |audience, authority| OpDef {
+                entity,
+                authority,
+                ..op(
+                    o.id,
+                    audience,
+                    o.method,
+                    path,
+                    match o.effect {
+                        api::Effect::Read => Effect::Read,
+                        api::Effect::Command => Effect::Write,
+                    },
+                    o.summary,
+                )
+            };
+            rows.push(OpDef {
+                scope: o.scope,
+                body: o.body,
+                ..row(Audience::Member, "session, tenant")
+            });
+            if api::offered_to_browser(o) {
+                rows.push(row(Audience::Browser, "project reader role on the project"));
+            }
+        }
+        rows
+    })
+}
+
+/// The entities the forge's pages read, with their fields.
+fn forge_entities() -> impl Iterator<Item = &'static melt_ui::read_only_page::EntityModel> {
+    // The entries an agent posts for a board are an entity too (owner decision 22). Its read is a `pages` row, so no
+    // catalog names it while the `pages` block is off.
+    pages::PAGES
+        .into_iter()
+        .flat_map(|p| p.entities)
+        .chain([&melt_ui::read_only_page::BOARD_ENTRY])
+}
+
+/// Whether a forge row is listed now. A `pages` row needs the `pages` block of the forge's file: the catalog lists an
+/// operation only when its route would reach its own work.
+fn forge_row_listed(d: &OpDef) -> bool {
+    crate::next::pages_on() || api::operation(d.id).is_none_or(|o| o.area != api::PAGES_AREA)
 }
 
 /// Whether `policy` lets its audience use `def`. Mirrors the gate each real route applies.
@@ -698,6 +906,104 @@ fn permitted_ids(policy: &Policy) -> BTreeSet<&'static str> {
         .filter(|d| permitted(d, policy))
         .map(|d| d.id)
         .collect()
+}
+
+/// One operation as the catalog shows it. `forge` says whether the forge is on, which changes the body of `ci.submit`.
+fn op_json(d: &OpDef, forge: bool) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(d.id));
+    m.insert("method".into(), json!(d.method));
+    m.insert("path".into(), json!(d.path));
+    m.insert(
+        "effect".into(),
+        json!(if d.effect == Effect::Write {
+            "write"
+        } else {
+            "read"
+        }),
+    );
+    m.insert("summary".into(), json!(d.summary));
+    m.insert("authority".into(), json!(d.authority));
+    if let Some(s) = d.scope {
+        m.insert("requires_scope".into(), json!(s));
+    }
+    if let Some(s) = d.service {
+        m.insert("requires_service".into(), json!(s));
+    }
+    if let Some(e) = d.entity {
+        m.insert("entity".into(), json!(e));
+    }
+    if let Some(b) = d.body {
+        let b = if forge && b == "request.ci" {
+            "forge.request.ci"
+        } else {
+            b
+        };
+        m.insert("request".into(), request_schema(b));
+    }
+    let forge_command = api::operation(d.id)
+        .is_some_and(|o| o.standing == Standing::Served && o.effect == api::Effect::Command);
+    if d.method == "POST"
+        && (forge_command
+            || matches!(
+                d.id,
+                "audits.submit" | "ci.submit" | "tasks.submit" | "deployments.submit"
+            ))
+    {
+        m.insert("idempotency_key".into(), json!("required"));
+    }
+    Value::Object(m)
+}
+
+// Plan: forge prototype plan, owner decisions 16 and 17 (every reply names the next calls, and one guide holds them)
+// Intent: a `next` list, the guide and this catalog describe a call with the same words, so they cannot disagree.
+// Approach: `next.rs` and `guide.rs` name an operation by its id and take its method, path, body and summary from here.
+// Status: implemented, compile only, untested.
+/// The operation `id` as an agent calls it, in the catalog's own shape. `None` for an id no agent or owner row has, and
+/// for a forge operation while the forge is off.
+pub(crate) fn describe(id: &str, forge: bool) -> Option<Value> {
+    let rows = OPERATIONS.iter().chain(
+        forge_operations()
+            .iter()
+            .filter(|d| forge && forge_row_listed(d)),
+    );
+    let mut found: Option<&OpDef> = None;
+    for d in rows.filter(|d| d.id == id) {
+        match d.audience {
+            Audience::Member => return Some(op_json(d, forge)),
+            Audience::Owner => found = found.or(Some(d)),
+            _ => {}
+        }
+    }
+    found.map(|d| op_json(d, forge))
+}
+
+/// The member operation that `method` and `path` call, with the values its path names, such as `project_id`. Only the
+/// operations of the table above are looked at: a forge reply says its own next steps in the worker.
+pub(crate) fn member_operation(
+    method: &str,
+    path: &str,
+) -> Option<(&'static str, Vec<(&'static str, String)>)> {
+    let asked: Vec<&str> = path.split('/').collect();
+    OPERATIONS
+        .iter()
+        .filter(|d| matches!(d.audience, Audience::Member) && d.method == method)
+        .find_map(|d| {
+            let shape: Vec<&'static str> = d.path.split('/').collect();
+            if shape.len() != asked.len() {
+                return None;
+            }
+            let mut named = Vec::new();
+            for (want, got) in shape.iter().zip(&asked) {
+                match want.strip_prefix('{').and_then(|w| w.strip_suffix('}')) {
+                    Some(name) if !got.is_empty() => named.push((name, got.to_string())),
+                    Some(_) => return None,
+                    None if want == got => {}
+                    None => return None,
+                }
+            }
+            Some((d.id, named))
+        })
 }
 
 // ---- The pinned Chord vocabulary ----
@@ -747,48 +1053,20 @@ fn chord() -> Result<&'static ChordPin, &'static str> {
 /// Derive the catalog `policy` entitles its audience to. `Err` is a refusal code.
 pub fn derive(policy: &Policy) -> Result<Value, &'static str> {
     let chord = chord()?;
-    let ops: Vec<&OpDef> = OPERATIONS.iter().filter(|d| permitted(d, policy)).collect();
-
-    let operations: Vec<Value> = ops
+    let forge = if policy.forge {
+        forge_operations()
+    } else {
+        &[]
+    };
+    let ops: Vec<&OpDef> = OPERATIONS
         .iter()
-        .map(|d| {
-            let mut m = Map::new();
-            m.insert("id".into(), json!(d.id));
-            m.insert("method".into(), json!(d.method));
-            m.insert("path".into(), json!(d.path));
-            m.insert(
-                "effect".into(),
-                json!(if d.effect == Effect::Write {
-                    "write"
-                } else {
-                    "read"
-                }),
-            );
-            m.insert("summary".into(), json!(d.summary));
-            m.insert("authority".into(), json!(d.authority));
-            if let Some(s) = d.scope {
-                m.insert("requires_scope".into(), json!(s));
-            }
-            if let Some(s) = d.service {
-                m.insert("requires_service".into(), json!(s));
-            }
-            if let Some(e) = d.entity {
-                m.insert("entity".into(), json!(e));
-            }
-            if let Some(b) = d.body {
-                m.insert("request".into(), request_schema(b));
-            }
-            if d.method == "POST"
-                && matches!(
-                    d.id,
-                    "audits.submit" | "ci.submit" | "tasks.submit" | "deployments.submit"
-                )
-            {
-                m.insert("idempotency_key".into(), json!("required"));
-            }
-            Value::Object(m)
-        })
+        .chain(forge)
+        .filter(|d| permitted(d, policy))
+        // A forge row that needs a block this server's file does not have is left out (`forge_row_listed`).
+        .filter(|d| api::operation(d.id).is_none() || forge_row_listed(d))
         .collect();
+
+    let operations: Vec<Value> = ops.iter().map(|d| op_json(d, policy.forge)).collect();
 
     let entity_names: BTreeSet<&str> = ops.iter().filter_map(|d| d.entity).collect();
     let entities: Vec<Value> = entity_names.iter().map(|n| entity_schema(n)).collect();
@@ -1234,6 +1512,7 @@ async fn member_op(config: &Config, input: Value) -> Result<Answer, Answer> {
         return Err(dave::fail(503, "catalog_unavailable"));
     };
     let dave_on = config.dave.is_some();
+    let forge_on = config.forge.is_some();
     let pool = ledger.pool.clone();
     dave::blocking(move || {
         let agent = input["agent"].as_str().unwrap_or("");
@@ -1257,6 +1536,7 @@ async fn member_op(config: &Config, input: Value) -> Result<Answer, Answer> {
             tenant,
             scopes,
             dave: dave_on,
+            forge: forge_on,
             projects,
         })
     })
@@ -1295,6 +1575,7 @@ async fn browser_op(config: &Config, input: Value) -> Result<Answer, Answer> {
         return Err(dave::fail(503, "catalog_unavailable"));
     };
     let pool = ledger.pool.clone();
+    let forge = config.forge.clone();
     dave::blocking(move || {
         let address = input["address"].as_str().unwrap_or("");
         let scopes: Vec<String> = input["scopes"]
@@ -1307,11 +1588,16 @@ async fn browser_op(config: &Config, input: Value) -> Result<Answer, Answer> {
             .unwrap_or_default();
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         let tenant = browser_tenant(&mut c, address, &scopes)?;
+        let reads_forge = match &forge {
+            Some(f) => crate::forge_worker::catalog_shows_reads(&mut c, f, &tenant, address)?,
+            None => false,
+        };
         derived(&Policy {
             audience: Audience::Browser,
             tenant,
             scopes: BTreeSet::new(),
             dave: false,
+            forge: reads_forge,
             projects: Vec::new(),
         })
     })
@@ -1421,6 +1707,7 @@ async fn owner_op(config: &Config, input: Value) -> Result<Answer, Answer> {
             tenant: owner.tenant,
             scopes: BTreeSet::new(),
             dave: false,
+            forge: false,
             projects: Vec::new(),
         })
     })
@@ -1449,6 +1736,7 @@ mod tests {
             tenant: "11111111-1111-4111-8111-111111111111".into(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             dave,
+            forge: false,
             projects,
         }
     }
@@ -1512,6 +1800,7 @@ mod tests {
             tenant: "t".into(),
             scopes: BTreeSet::new(),
             dave: true,
+            forge: false,
             projects: vec![],
         });
         let owner = ids(&Policy {
@@ -1519,6 +1808,7 @@ mod tests {
             tenant: "t".into(),
             scopes: BTreeSet::new(),
             dave: true,
+            forge: false,
             projects: vec![],
         });
         assert!(browser.contains("billing.checkout") && !member.contains("billing.checkout"));

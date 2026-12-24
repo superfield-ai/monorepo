@@ -215,6 +215,8 @@ mod bench {
                 lifecycle: None,
                 lifecycle_history: Vec::new(),
                 runtime_name: None,
+                step_runs: Vec::new(),
+                selection: None,
             })
         }
         fn cancel_attempt(

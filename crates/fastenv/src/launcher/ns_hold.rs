@@ -10,7 +10,9 @@
 //!
 //! What it mounts. `JobMounts::root` is the job's root: the pinned, verified image tree. The launcher passes
 //! `--pinned-root`, so fastenv-ns makes the root bind read-only before any other mount and mounts only onto
-//! directories the tree already holds (`ns::require_under`). `JobMounts::binds` are the volumes, bound
+//! directories the tree already holds (`ns::require_under`). Where the operator turned on
+//! `make_mount_points` and the tree lacks one, the tree is an overlay's lower layer instead
+//! (`mount_points`), and the job's root is read-only all the same. `JobMounts::binds` are the volumes, bound
 //! inside the job's own mount namespace, read-only exactly where the daemon said so. A job with no admitted
 //! image keeps a fresh empty scratch root plus the operator's `host_binds`.
 //!
@@ -37,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::barrier::{read_line, Held, HoldLauncher, JobDelivery, JobMounts};
+use super::mount_points;
 use crate::ns::{self, Bind, RunSpec};
 use crate::relay::{AgentSpec, RELAY_FD_BASE};
 
@@ -63,6 +66,9 @@ pub struct NsHold {
     pub scratch: PathBuf,
     /// Read-only host binds for a job with no admitted image (the operator's choice, empty by default).
     pub host_binds: Vec<Bind>,
+    /// Make a mount point the pinned image lacks, in an overlay of the one launch (`mount_points`). Off by
+    /// default, and then such a mount is refused. `wire_serve` sets it from the operator's `ci` section.
+    pub make_mount_points: bool,
     /// What the installed launcher printed for `features`, or why it could not be asked.
     features: Result<Vec<String>, String>,
     next: AtomicU64,
@@ -85,6 +91,7 @@ impl NsHold {
             workspace,
             scratch,
             host_binds: Vec::new(),
+            make_mount_points: false,
             features,
             next: AtomicU64::new(0),
             own_process_group: false,
@@ -105,6 +112,7 @@ impl NsHold {
             workspace,
             scratch,
             host_binds: Vec::new(),
+            make_mount_points: false,
             features: Ok(features.split_whitespace().map(str::to_owned).collect()),
             next: AtomicU64::new(0),
             own_process_group: false,
@@ -305,9 +313,37 @@ impl NsHold {
         let mut made: Vec<PathBuf> = scratch_root.iter().cloned().collect();
         let cleanup = |made: &[PathBuf]| {
             for d in made {
+                mount_points::unlock(d);
                 let _ = std::fs::remove_dir_all(d);
             }
         };
+        // An image that lacks a mount point is the lower layer of an overlay only this launch has. fastenv-ns
+        // takes an overlay or `--pinned-root`, and with either the job's root is read-only before it runs.
+        if let Some(lower) = mounts.root.as_deref().filter(|_| self.make_mount_points) {
+            use std::os::unix::fs::DirBuilderExt;
+            let files = delivery.files.iter().map(|f| f.path.as_path());
+            let missing = mount_points::missing(mounts, files)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            if missing {
+                let n = self.next.fetch_add(1, Ordering::SeqCst);
+                let dir = self
+                    .scratch
+                    .join(format!("points-{}-{n}", std::process::id()));
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+                made.push(dir.clone());
+                match mount_points::overlay(&dir, lower) {
+                    Ok((root, overlay)) => {
+                        spec.root = root;
+                        spec.overlay = Some(overlay);
+                        spec.pinned_root = false;
+                    }
+                    Err(e) => {
+                        cleanup(&made);
+                        return Err(e);
+                    }
+                }
+            }
+        }
         if let Some(dir) = &files_dir {
             use std::os::unix::fs::DirBuilderExt;
             if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(dir) {
@@ -334,6 +370,7 @@ impl NsHold {
                     held.wait = Box::new(move || {
                         let code = inner();
                         for d in &made {
+                            mount_points::unlock(d);
                             let _ = std::fs::remove_dir_all(d);
                         }
                         code
@@ -520,6 +557,10 @@ impl HoldLauncher for NsHold {
 
     fn mounts_job_root_and_volumes(&self) -> bool {
         self.missing_features().is_empty()
+    }
+
+    fn makes_mount_points(&self) -> bool {
+        self.make_mount_points
     }
 
     // fastenv-ns sets `PR_SET_PDEATHSIG` (owner decision of 6 November 2026, "A job ends with its server").

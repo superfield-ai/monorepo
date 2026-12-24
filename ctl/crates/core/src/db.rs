@@ -384,6 +384,22 @@ impl Database {
         self.store.borrow_mut().bound.push(set);
     }
 
+    /// Make the queue and batch records plan files, so every writer of the plan sees the same ones
+    /// ([`crate::plan::shared`]). Takes effect at the next save. There is no way back: a node that went back would
+    /// hold a line nobody else sees.
+    pub fn share_records(&mut self) {
+        if !self.records_shared {
+            self.records_shared = true;
+            self.store.borrow_mut().sidecars.moving = true;
+        }
+    }
+
+    /// Give the next plan commit its own subject and trailers. A save that
+    /// makes no commit leaves the note for the one that does.
+    pub fn note_next_commit(&self, note: crate::plan::CommitNote) {
+        self.store.borrow_mut().note = Some(note);
+    }
+
     /// Whether a save refused a bound set as a whole, and forget it. The change
     /// it held is still in memory next to a disk that has moved on, and every
     /// retry is refused again: a long-lived session reloads.

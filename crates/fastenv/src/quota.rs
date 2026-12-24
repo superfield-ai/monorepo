@@ -21,6 +21,7 @@
 pub mod admission;
 pub mod bounded_scratch;
 pub mod durable;
+pub mod projects;
 pub mod volume;
 
 pub use bounded_scratch::{
@@ -196,21 +197,41 @@ pub fn walk_upper_stats(upper_dir: &Path) -> Result<(u64, u64)> {
 fn walk_dir_stats_inner(dir: &Path, bytes: &mut u64, inodes: &mut u64) -> Result<()> {
     // An unreadable directory returns Err. The disk limit (exec.rs `Watch::over`) counts that as over the
     // limit, never as zero. Callers that only report usage (service.rs du, ci_executor, gc) read it as 0.
-    let entries = std::fs::read_dir(dir).with_context(|| format!("read_dir: {}", dir.display()))?;
+    //
+    // An entry that is gone by the time it is looked at holds no bytes, so it is skipped and is no error. A build
+    // makes and removes files all the time: on the forge demo, 24 December 2026, a `cargo test` step was ended as
+    // over its disk limit after half a second, with "the run's disk use could not be measured". Only "not found"
+    // is skipped. A directory that cannot be read still counts as over. Compile only: ran on the demo, no test.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if gone(&e) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read_dir: {}", dir.display())),
+    };
 
     for entry in entries {
-        let entry = entry.with_context(|| format!("read dir entry in {}", dir.display()))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if gone(&e) => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("read dir entry in {}", dir.display()))
+            }
+        };
         let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("file_type: {}", path.display()))?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e).with_context(|| format!("file_type: {}", path.display())),
+        };
 
         if file_type.is_dir() {
             walk_dir_stats_inner(&path, bytes, inodes)?;
         } else if file_type.is_file() {
-            let meta = entry
-                .metadata()
-                .with_context(|| format!("metadata: {}", path.display()))?;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(e).with_context(|| format!("metadata: {}", path.display())),
+            };
             *bytes += meta.len();
             *inodes += 1;
         }

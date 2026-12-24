@@ -25,6 +25,10 @@ mod edge;
 mod engine_promotion;
 mod eula;
 mod executor;
+mod forge_queue;
+mod forge_routes;
+mod forge_store;
+mod forge_worker;
 mod git_audit;
 mod keys;
 mod listen;
@@ -33,11 +37,14 @@ mod moves;
 mod offhost_copy;
 mod pairing;
 // A vendor adapter behind `PaymentProvider`. Nothing selects it by configuration yet (`docs/billing.md`).
+mod guide;
+mod next;
 #[cfg_attr(not(test), allow(dead_code))]
 mod payment_adapter_stripe;
 mod payment_http;
 mod payments;
 mod pki;
+mod pre_alpha;
 mod projects;
 mod quota;
 mod refs;
@@ -63,6 +70,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use melt_quic::{Client, Identity, Trust};
+// The forge is the library's code. The executable never declares it as a module, so it cannot make the proofs the
+// library keeps private (`forge/mod.rs`).
+use superfield_platform::forge::config::ForgeConfig;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -258,6 +268,19 @@ async fn run_worker() -> BoxResult<()> {
     let ci_keys = Arc::new(
         ci_runs::TrustedKeys::from_env().map_err(|e| format!("worker refuses to start: {e}"))?,
     );
+    // PROTOTYPE ONLY (forge prototype plan, owner decisions 12 and 14): the projects whose forge configuration takes an
+    // unprotected flowd receipt. Empty unless the operator wrote `prototype_only_accept_unprotected_flowd_receipt`.
+    let prototype_forge = ForgeConfig::from_env()?.map(Arc::new);
+    let prototype_unprotected = prototype_forge
+        .as_ref()
+        .map(|f| f.prototype_unprotected_projects())
+        .unwrap_or_default();
+    // The same for a project that gets its plan service later (owner decision 21): asked at each receipt.
+    let prototype_rule: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |project: &str| {
+        prototype_forge
+            .as_ref()
+            .is_some_and(|f| f.prototype_accepts_unprotected_receipt(project))
+    });
     let (registry, challenges, ledger, payments, audit, dispatcher) =
         match registry::options_from_env() {
             Some(opts) => {
@@ -281,6 +304,19 @@ async fn run_worker() -> BoxResult<()> {
                             .map_err(|e| format!("audit key: {e:?}"))?,
                     ),
                 ));
+                // Pre-alpha only: an opening balance of fake credit for every organization, off unless set
+                // (`pre_alpha.rs`).
+                if let Some(amount) =
+                    pre_alpha::from_env().map_err(|e| format!("worker refuses to start: {e}"))?
+                {
+                    pre_alpha::spawn(
+                        melt_pg::Pool::new(
+                            registry::options_from_env().ok_or("MELT_DB_* changed")?,
+                            1,
+                        ),
+                        amount,
+                    );
+                }
                 let sweep_every = sweep_interval()?;
                 let drainer = ledger.clone();
                 let sweep_audit = audit.clone();
@@ -312,7 +348,9 @@ async fn run_worker() -> BoxResult<()> {
                             dispatch::Dispatcher::from_env(data_root().await?, executor, timeout)
                                 .map_err(|e| format!("worker refuses to start: {e}"))?
                                 .with_audit(audit.clone())
-                                .with_ci_keys(ci_keys),
+                                .with_ci_keys(ci_keys)
+                                .with_prototype_unprotected_projects(prototype_unprotected)
+                                .with_prototype_unprotected_rule(prototype_rule),
                         );
                         dispatch::spawn_loop(
                             d.clone(),
@@ -363,7 +401,11 @@ async fn run_worker() -> BoxResult<()> {
         dispatcher,
         blueprint: blueprint_release,
         deploys,
+        // A bad file stops the worker, so the API refuses to start.
+        forge: ForgeConfig::from_env()?.map(Arc::new),
     };
+    // The catalog rows of the `pages` operations exist only with the `pages` block (owner decision 22).
+    next::set_pages(config.forge.as_ref().is_some_and(|f| f.pages().is_some()));
     // Dave's expired messages are deleted on a schedule, audited (`conversation_retention.rs`).
     if let (Some(d), Some(_)) = (&config.dave, &config.billing) {
         conversation_retention::spawn_sweep(
@@ -371,6 +413,31 @@ async fn run_worker() -> BoxResult<()> {
             d.retention_days,
             conversation_retention::sweep_interval()
                 .map_err(|e| format!("worker refuses to start: {e}"))?,
+        );
+    }
+    // The head of each configured line is composed and tested, when the forge's file asks for it (`forge_queue.rs`).
+    if let (Some(forge), Some(ledger)) = (&config.forge, &config.billing) {
+        forge_queue::spawn(
+            ledger.pool.clone(),
+            forge.clone(),
+            requests::Admitter {
+                root: config.root.clone(),
+                blueprint: config.blueprint.clone(),
+                forge: config.forge.clone(),
+            },
+        );
+    }
+    // The build stores are metered and freed on a schedule, when the forge's file has any (`forge_store.rs`).
+    if let (Some(forge), Some(ledger)) = (&config.forge, &config.billing) {
+        forge_store::spawn_sweep(
+            ledger.pool.clone(),
+            forge.clone(),
+            config.root.join("repos"),
+            requests::Admitter {
+                root: config.root.clone(),
+                blueprint: config.blueprint.clone(),
+                forge: config.forge.clone(),
+            },
         );
     }
     worker::run(config, &bundle).await
@@ -403,6 +470,14 @@ async fn run_api() -> BoxResult<()> {
     // The open onboarding routes are rate limited per source, and the push rate per tenant.
     let open_rate = quota::OpenRouteRate::from_env()?;
     let push_rate = quota::PushRate::from_env()?;
+    // The forge is off unless its file is named. The file is checked whole here, so a bad one stops the API at startup.
+    let forge_file = ForgeConfig::from_env()?;
+    let forge = forge_file.is_some();
+    next::set_forge(forge);
+    // The board's path and the `pages` rows of the catalog exist only with the `pages` block (owner decision 22).
+    next::set_pages(forge_file.as_ref().is_some_and(|f| f.pages().is_some()));
+    // A bad pre-alpha setting stops the API at startup, as it stops the worker.
+    pre_alpha::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
     // Bind before anything reads the address: with port 0 the kernel picks the port, and nobody else can
@@ -535,8 +610,16 @@ async fn run_api() -> BoxResult<()> {
     .into_iter()
     .chain(melt_pg::CONFIG_KEYS)
     .chain(quota::WORKER_ENV)
+    // The pre-alpha grant of fake credit, off unless set (`pre_alpha.rs`).
+    .chain(pre_alpha::WORKER_ENV.iter().copied())
     // The flowd receipt keys a green CI result must be signed by (`ci_runs.rs`).
     .chain(ci_runs::WORKER_ENV.iter().copied())
+    // The forge's one setting. The worker reads the same file.
+    .chain(
+        superfield_platform::forge::config::WORKER_ENV
+            .iter()
+            .copied(),
+    )
     // The armed defeat hooks. Empty in the shipped build (`defeat.rs`).
     .chain(defeat::WORKER_ENV.iter().copied())
     {
@@ -613,6 +696,7 @@ async fn run_api() -> BoxResult<()> {
         push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
         audit: audit.clone(),
         bootstrap: token.clone(),
+        forge,
     });
     let mut server = edge::server(api, &token, authenticator, audit, open_rate.limiter())
         .map_err(|e| format!("PLATFORM_PUBLIC_ORIGIN: {e}"))?;

@@ -771,6 +771,7 @@ mod tests {
             incarnation_root_pid: false,
             launch_env: false,
             map_user: false,
+            makes_mount_points: false,
             provider: "test".into(),
             backend_version: 1,
             protocol_versions: vec![fastenv::backend::PROTOCOL_VERSION],

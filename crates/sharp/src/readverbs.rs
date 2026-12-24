@@ -25,6 +25,11 @@ pub fn command() -> Command {
 pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let rev = matches.get_one::<String>("ref").expect("required");
     let path = matches.get_one::<String>("path").expect("required");
+    read(repo, rev, path)
+}
+
+/// The library entry behind `read`: one file at `rev`.
+pub fn read(repo: &Repo, rev: &str, path: &str) -> Result<Value, SharpError> {
     let path = path.trim_matches('/');
     let tree = gitlib::resolve_tree(repo, rev)?;
     let entry = gitlib::tree_lookup(repo, tree, path)?
@@ -80,9 +85,14 @@ pub fn tree_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> 
     let rev = matches.get_one::<String>("ref").expect("required");
     let path = matches
         .get_one::<String>("path")
-        .map(|s| s.trim_matches('/'))
+        .map(String::as_str)
         .unwrap_or("");
-    let recursive = matches.get_flag("recursive");
+    tree(repo, rev, path, matches.get_flag("recursive"))
+}
+
+/// The library entry behind `tree`: the listing of `path` (empty for the root) at `rev`.
+pub fn tree(repo: &Repo, rev: &str, path: &str, recursive: bool) -> Result<Value, SharpError> {
+    let path = path.trim_matches('/');
     let root = gitlib::resolve_tree(repo, rev)?;
     let entry = gitlib::tree_lookup(repo, root, path)?
         .ok_or_else(|| SharpError::ObjectNotFound(format!("{rev}:{path}")))?;

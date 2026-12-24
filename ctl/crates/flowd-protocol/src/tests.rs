@@ -23,6 +23,7 @@ fn execution_spec_serializes() {
     let spec = ExecutionSpec {
         project_id: "test-project".to_string(),
         workflow_digest: "sha256:abc".to_string(),
+        workflow_version: String::new(),
         source_oid: "oid123".to_string(),
         execution_profile: "ci-unprivileged".to_string(),
         commands: vec!["echo hello".to_string()],
@@ -32,6 +33,8 @@ fn execution_spec_serializes() {
         cache: vec![],
         max_runtime_seconds: 900,
         resources: ResourceLimits::default(),
+        selection_base_oid: String::new(),
+        selection_force_full: String::new(),
     };
     let json = serde_json::to_string(&spec).unwrap();
     let parsed: ExecutionSpec = serde_json::from_str(&json).unwrap();
@@ -327,6 +330,8 @@ fn attempt_record_names_only_the_next_step() {
         lifecycle: None,
         lifecycle_history: Vec::new(),
         runtime_name: None,
+        step_runs: Vec::new(),
+        selection: None,
     };
     assert_eq!(record.next_step_id(), Some("test"));
     assert_eq!(record.next_step_index(), Some(1));

@@ -1982,3 +1982,12 @@ Choice:
   - Not run: a repeat of the package job to prove that it reuses passes.
 - Tests that passed only on a retry: five in the full job. `fastenv::runtime_journal` and `fastenv::wire_lifecycle` (one test each) hit the 30 minute limit while another build shared the disk, then passed in 15 and 14 minutes. One test of `melt-cli::deploy_pg_rotation`, `the_broker_serves_past_the_session_bound_and_a_core_restart_rebinds_it`, failed because a renewal call to CCSD got no answer in time (`Resource temporarily unavailable`) in the same period. Both tests of `superfield-platform::key_loss_recovery` failed because the `superfield-platform` program was replaced while they ran, so their git hook found no file.
 Alternatives: 0.5.1 (not taken: public items are removed). The fast gate alone, as for `melt/v0.5.0` (not taken: the code under the version had no green package job).
+
+## 2026-12-24: the read-only board is in `melt-ui`, next to the read-only page
+
+Status: deduced from canon, not an owner decision. Built on the forge prototype branch, compile only, run on the development host's demo with no test. The requirement is owner decision 22 of `docs/prototypes/forge-prototype-plan.md` (23 December 2026): "include the ability for the agent to style the pages and extend components for the human to view and follow along."
+Choice:
+- `melt_ui::read_only_page::ReadOnlyBoard` maps a bounded Chord spec to wire nodes for `render_html`. It uses the pinned validator, the role-scoped surface and the wire model that `melt-ui` already holds, and adds no dependency.
+- It lives in Melt because Melt must accept the spec and cannot link Platform, the reason the read-only page model is there (forge prototype plan, section 4.8). Step 7 of "Buy versus build" in `docs/engineering-strategy.md` places a mapper from Chord to Melt's wire model in Melt.
+- Platform owns everything a host owns: storage, versions, who publishes, the frame, the policy header and the style sheet.
+Alternatives: the mapper in Platform (not taken: a second reader of the Chord contract outside the crate that pins it). The Studio renderer (not taken: Studio's TypeScript harness does not run, and `scripts/product-deps.toml` gives Platform no path to it at run time). A new component kind in the wire model (not taken: the eight existing node kinds draw every board component).

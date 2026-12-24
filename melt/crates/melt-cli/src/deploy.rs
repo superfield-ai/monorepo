@@ -3519,6 +3519,9 @@ pub struct Observed {
     pub health: Health,
 }
 
+/// The reason [`needs_deploy`] gives for a service that runs the right image and configuration and fails its probe.
+const NOT_HEALTHY: &str = "it is not healthy";
+
 /// Why a service needs a deploy, or `None` when it is as the release says.
 pub fn needs_deploy(
     fingerprint: &str,
@@ -3531,7 +3534,7 @@ pub fn needs_deploy(
         (Some(r), _) if r != fingerprint => Some("its configuration changed"),
         (_, None) => Some("it has never run"),
         (_, Some(o)) if o.current.as_ref() != Some(digest) => Some("it runs another image"),
-        (_, Some(o)) if o.health != Health::Healthy => Some("it is not healthy"),
+        (_, Some(o)) if o.health != Health::Healthy => Some(NOT_HEALTHY),
         _ => None,
     }
 }
@@ -3747,6 +3750,16 @@ fn run_to_end(
 
 fn observe(rt: &Runtime, name: &str) -> Option<Observed> {
     rt.status(name).ok().map(|s| Observed {
+        current: s.current,
+        health: s.health,
+    })
+}
+
+/// [`observe`] for the two checks that end a container: whether a service needs a deploy, and whether it is healthy
+/// after the rollout. A live service whose probe fails is probed again for its health deadline first, so one slow
+/// probe on a loaded host does not restart a database (docs/design/deploy.md, "One run", step 2).
+fn observe_settled(rt: &Runtime, name: &str) -> Option<Observed> {
+    rt.settled_status(name).ok().map(|s| Observed {
         current: s.current,
         health: s.health,
     })
@@ -4121,7 +4134,17 @@ fn deploy_held(spec: &Spec) -> Result<Report, String> {
             .as_ref()
             .and_then(|r| r.services.get(&w.name))
             .map(|(f, _)| f.as_str());
-        if let Some(why) = needs_deploy(&fp, &w.digest(), before, observe(rt, &w.name).as_ref()) {
+        let mut why = needs_deploy(&fp, &w.digest(), before, observe(rt, &w.name).as_ref());
+        if why == Some(NOT_HEALTHY) {
+            // Nothing else calls for a deploy, so a failed probe alone would end the container. Probe again first.
+            why = needs_deploy(
+                &fp,
+                &w.digest(),
+                before,
+                observe_settled(rt, &w.name).as_ref(),
+            );
+        }
+        if let Some(why) = why {
             changed.push((i, why));
         }
         fingerprints.insert(w.name.clone(), fp);
@@ -4242,7 +4265,7 @@ fn deploy_held(spec: &Spec) -> Result<Report, String> {
     if failure.is_none() {
         // Postflight: every service must still be healthy with the whole release in place.
         for w in &spec.services {
-            let ok = observe(rt, &w.name).is_some_and(|o| o.health == Health::Healthy);
+            let ok = observe_settled(rt, &w.name).is_some_and(|o| o.health == Health::Healthy);
             if !ok {
                 failure = Some(format!("{}: unhealthy after the rollout", w.name));
                 break;

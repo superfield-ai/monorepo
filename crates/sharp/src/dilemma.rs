@@ -17,6 +17,7 @@
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{json, Value};
 
+use crate::cargo_check::{CheckRunner, SandboxedCheck};
 use crate::changeset::{self, FileInput, Provenance};
 use crate::error::SharpError;
 use crate::gitlib::{self, Repo};
@@ -39,7 +40,18 @@ pub fn command() -> Command {
 pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let branch = matches.get_one::<String>("branch").expect("required");
     let target = projection::target_or_default(repo, matches.get_one::<String>("target"))?;
-    let p = projection::ensure(repo, branch, &target)?;
+    dilemma(repo, branch, &target, &SandboxedCheck::from_env())
+}
+
+/// The library entry behind `dilemma`: the open terms of `branch` over `target`, each with its three sides.
+/// `runner` runs the gate command when the projection has to be recomputed.
+pub fn dilemma(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    runner: &dyn CheckRunner,
+) -> Result<Value, SharpError> {
+    let p = projection::ensure_with(repo, branch, target, runner)?;
     let mut terms = Vec::with_capacity(p.note.terms.len());
     for t in &p.note.terms {
         terms.push(term_json(repo, t)?);
@@ -99,17 +111,36 @@ pub fn resolve_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpErro
     let term_id = matches.get_one::<String>("term").expect("required");
     let file = matches.get_one::<String>("file").expect("required");
     let bytes = std::fs::read(file)?;
+    resolve(
+        repo,
+        term_id,
+        bytes,
+        matches.get_one::<String>("branch").map(String::as_str),
+        matches.get_one::<String>("target"),
+        &SandboxedCheck::from_env(),
+    )
+}
 
+/// The library entry behind `resolve`: record `bytes` as the answer to `term_id` on the branch that holds it.
+/// It appends a resolution changeset, so it moves that branch.
+pub fn resolve(
+    repo: &Repo,
+    term_id: &str,
+    bytes: Vec<u8>,
+    branch: Option<&str>,
+    target: Option<&String>,
+    runner: &dyn CheckRunner,
+) -> Result<Value, SharpError> {
     // Find the term in a stored projection.
-    let (branch, target, term) = match matches.get_one::<String>("branch") {
+    let (branch, target, term) = match branch {
         Some(b) => {
-            let target = projection::target_or_default(repo, matches.get_one::<String>("target"))?;
-            let p = projection::ensure(repo, b, &target)?;
+            let target = projection::target_or_default(repo, target)?;
+            let p = projection::ensure_with(repo, b, &target, runner)?;
             let term = p
                 .note
                 .terms
                 .iter()
-                .find(|t| t.term == *term_id)
+                .find(|t| t.term == term_id)
                 .cloned()
                 .ok_or_else(|| {
                     SharpError::Usage(format!(
@@ -121,7 +152,7 @@ pub fn resolve_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpErro
         None => {
             let mut found = None;
             for (_, _, note) in projection::list(repo)? {
-                if let Some(t) = note.terms.iter().find(|t| t.term == *term_id) {
+                if let Some(t) = note.terms.iter().find(|t| t.term == term_id) {
                     found = Some((note.branch.clone(), note.target.clone(), t.clone()));
                     break;
                 }
@@ -203,7 +234,7 @@ pub fn resolve_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpErro
     }
 
     // 4. recompute
-    let p = projection::compute(repo, &branch, &target)?;
+    let p = projection::compute_with(repo, &branch, &target, runner)?;
     Ok(json!({
         "term": term.term,
         "path": term.path,

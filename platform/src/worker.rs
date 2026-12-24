@@ -56,6 +56,9 @@ pub struct Config {
     pub blueprint: Option<Arc<crate::blueprint::Release>>,
     /// The customer deployment executor, for the application list, health and removal calls (`live_traffic.rs`).
     pub deploys: Option<Arc<crate::deploy_executor::DeployExecutor>>,
+    /// The forge's configuration, from `PLATFORM_FORGE_CONFIG`. `None` while the forge is off, and every `forge.*`
+    /// operation is then an unknown one (`forge_worker.rs`).
+    pub forge: Option<Arc<superfield_platform::forge::config::ForgeConfig>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -159,6 +162,7 @@ async fn handle(config: Arc<Config>, call: Call) {
         "catalog.member" | "catalog.browser" | "catalog.owner" => {
             crate::api_catalog::worker_op(&config, call).await
         }
+        "guide.read" => crate::guide::worker_op(&config, call).await,
         "surface.create"
         | "surface.list"
         | "surface.catalog"
@@ -175,9 +179,14 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "dataset.get" | "model.train" | "model.get" => {
             crate::eula::worker_op(&config, call).await
         }
-        _ => {
-            let _ = call.respond(404, b"unknown operation").await;
-        }
+        op => match &config.forge {
+            Some(forge) if op.starts_with("forge.") => {
+                crate::forge_worker::worker_op(&config, forge, call).await
+            }
+            _ => {
+                let _ = call.respond(404, b"unknown operation").await;
+            }
+        },
     }
 }
 
@@ -229,9 +238,10 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
     })
     .await;
     let revoked = matches!(state, Ok(Ok(State::Revoked)));
+    let claimed = matches!(state, Ok(Ok(State::Claimed(_))));
     let (status, expires_at) = match state {
         Ok(Ok(State::Created(t))) => (201, t),
-        Ok(Ok(State::Live(t))) => (200, t),
+        Ok(Ok(State::Live(t) | State::Claimed(t))) => (200, t),
         Ok(Ok(State::Expired)) => (410, 0),
         Ok(Ok(State::Revoked)) => (410, 0),
         Ok(Ok(State::Unknown)) => (404, 0),
@@ -243,6 +253,7 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
         expires_at,
         claims: !revoked && config.challenges.is_some(),
         revoked,
+        claimed,
     };
     let _ = call
         .respond(status, wire::to_body(&answer).as_bytes())
@@ -565,13 +576,38 @@ async fn create_on_disk(config: &Config, owner: &str, name: &str) -> u16 {
         .args(["config", "http.receivepack", "true"])
         .output()
         .await;
-    match failed(cfg) {
-        None => 201,
-        Some(why) => {
-            eprintln!("repo.create {owner}/{name}: git config: {why}");
-            500
-        }
+    if let Some(why) = failed(cfg) {
+        eprintln!("repo.create {owner}/{name}: git config: {why}");
+        return 500;
     }
+    if config.forge.is_some() {
+        return close_to_sharp_refs(repo, owner, name).await;
+    }
+    201
+}
+
+// Plan: platform-forge-serial-queue (docs/prototypes/forge-prototype-plan.md §4.5); the verb is Sharp's
+//       (sharp-forge-plain-push-merge)
+// Intent: the merge engine trusts its own refs, so no push may ever have written them.
+// Approach: a repository is closed to such a push before its first one. A new repository belongs to no project yet, so
+//           this runs for each one while the forge is on. A repository made earlier is closed when a ticket of it
+//           first enters the queue (`forge_worker.rs`), or refused there by name.
+// Status: implemented, compile only, untested. It does nothing while the forge is off.
+/// Close a repository this request just made to pushes of Sharp's own refs. One that cannot be closed is taken away
+/// again, so its name is free and nobody uses it unguarded.
+async fn close_to_sharp_refs(repo: std::path::PathBuf, owner: &str, name: &str) -> u16 {
+    let dir = repo.clone();
+    let closed = tokio::task::spawn_blocking(move || sharp::forge::prepare_plain_push(&dir)).await;
+    let why = match closed {
+        Ok(Ok(())) => return 201,
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => e.to_string(),
+    };
+    eprintln!("repo.create {owner}/{name}: prepare_plain_push: {why}");
+    if let Err(e) = tokio::fs::remove_dir_all(&repo).await {
+        eprintln!("repo.create {owner}/{name}: the unguarded repository stays on disk: {e}");
+    }
+    500
 }
 
 /// Why a Git command failed, with its own words, or `None` when it succeeded.
@@ -659,6 +695,7 @@ async fn git_backend(config: &Config, call: Call) {
     }
     // A push runs the protected-ref hook. Git skips a missing hook without a word, so a missing one refuses.
     let mut named = Vec::new();
+    let mut forge_on = false;
     if path.ends_with("/git-receive-pack") {
         if !crate::refs::hook_installed(&config.root) {
             audit.refused(500).await;
@@ -667,8 +704,22 @@ async fn git_backend(config: &Config, call: Call) {
         }
         if let Some(registry) = config.registry.clone() {
             let (o, n) = (owner.clone(), repo.clone());
-            match tokio::task::spawn_blocking(move || registry.protected_refs(&o, &n)).await {
-                Ok(Ok(refs)) => named = refs,
+            let forge = config.forge.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                let named = registry.protected_refs(&o, &n)?;
+                // Asked only while the forge is on for the host. A failed lookup refuses the push.
+                let governed = match forge {
+                    Some(forge) => registry
+                        .projects_beside(&o, &n)?
+                        .iter()
+                        .any(|project| forge.guards_trunk(project, &n)),
+                    None => false,
+                };
+                Ok::<_, melt_pg::PgError>((named, governed))
+            })
+            .await;
+            match found {
+                Ok(Ok(found)) => (named, forge_on) = found,
                 _ => {
                     audit.refused(500).await;
                     reject(responder, 500, b"registry unavailable").await;
@@ -677,7 +728,7 @@ async fn git_backend(config: &Config, call: Call) {
             }
         }
     }
-    let Ok(hook_env) = crate::refs::hook_env(&config.root, &named) else {
+    let Ok(hook_env) = crate::refs::hook_env(&config.root, &named, forge_on) else {
         audit.refused(500).await;
         reject(responder, 500, b"protected-ref hook unavailable").await;
         return;

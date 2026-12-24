@@ -91,6 +91,9 @@ pub struct PairingState {
     pub expires_at: u64,
     pub claims: bool,
     pub revoked: bool,
+    /// An agent claimed the address and no recovery revoked it.
+    #[serde(default)]
+    pub claimed: bool,
 }
 
 /// `recovery.challenge`.

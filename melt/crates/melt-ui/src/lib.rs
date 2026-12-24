@@ -15,6 +15,8 @@ pub mod assets;
 pub mod authority;
 pub mod html;
 pub mod pin;
+// Hero Pass candidate of the forge plan (docs/prototypes/forge-hero-pass/README.md). No route serves it.
+pub mod read_only_page;
 pub mod service;
 pub mod surface;
 pub mod validator;

@@ -1133,6 +1133,7 @@ fn operator_config(integrations: &Integrations, root: &Path, launcher: &Path) ->
         controllers: integrations.controllers.clone(),
         cgroup_root: None,
         profile_evidence: None,
+        ci: None,
     }
 }
 

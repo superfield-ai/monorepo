@@ -2337,6 +2337,24 @@ name = "forge-git"
 version = "0.26.0"
 
 [[package]]
+name = "forge-hosted-plan"
+version = "0.25.0"
+dependencies = [
+ "forge-ci",
+ "forge-core",
+ "forge-flowd",
+ "forge-flowd-client",
+ "forge-flowd-protocol",
+ "forge-git",
+ "forge-sandbox",
+ "forge-workflow",
+ "forgectl",
+ "libc",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "forge-oci"
 version = "0.26.0"
 dependencies = [
@@ -4972,6 +4990,15 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "melt-flow-jobs"
+version = "0.6.0"
+dependencies = [
+ "melt-flow",
+ "melt-runtime",
+ "sha2 0.11.0",
 ]
 
 [[package]]
@@ -7861,6 +7888,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sharp",
  "subtle",
  "tar",
  "time",

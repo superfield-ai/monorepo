@@ -439,6 +439,30 @@ pub const PROVABLE_PROFILES: [&str; 1] = ["native-service"];
 /// recorded run here: the gate covers only what a run adds.
 pub const DEFAULT_PROFILE: &str = "native-worker";
 
+/// What stands behind a profile on one live server. Advertised is not proven: the default profile is served with no
+/// recorded run, and its catalog still holds cases with no body, so no run of it could pass today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileStanding {
+    /// The server does not advertise it. A job that asks for it is refused.
+    NotServed,
+    /// Advertised by default, with no recorded run. A job runs, and nothing it shows is proof.
+    ServedUnproven,
+    /// Advertised, and a server advertises it only on a run that passed the gate above.
+    ServedOnRecordedRun,
+}
+
+/// The standing of `profile` where a server advertises `advertised`.
+pub fn profile_standing(advertised: &[String], profile: &str) -> ProfileStanding {
+    if !advertised.iter().any(|p| p == profile) {
+        ProfileStanding::NotServed
+    } else if PROVABLE_PROFILES.contains(&profile) {
+        ProfileStanding::ServedOnRecordedRun
+    } else {
+        ProfileStanding::ServedUnproven
+    }
+}
+
 /// Why a profile is not advertised, or why an advertised profile is not accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileRefusal {

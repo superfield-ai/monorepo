@@ -86,6 +86,29 @@ pub trait AttemptStepRuntime: Send + Sync {
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities::enforcing_all()
     }
+
+    /// What runs a step, for the attempt record (`StepRunFacts::runtime`). The prototype step runtime answers
+    /// `fastenv_exec`.
+    fn kind(&self) -> &'static str {
+        "docker"
+    }
+
+    /// The runtime's own account of the step that just ended under `label`, as JSON text, taken once. `None`
+    /// when the runtime writes none.
+    fn take_account(&self, _label: &str) -> Option<String> {
+        None
+    }
+
+    /// Refuse a step of a flow file that asks this runtime for something it never gives, by a stable name.
+    /// `None` when the runtime decides such an ask at run time, as Docker does through the operator's grants.
+    fn refuse_asks(
+        &self,
+        _step: &str,
+        _secrets: &[String],
+        _capabilities: &[String],
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// What running one step produced.
@@ -116,39 +139,15 @@ impl AttemptStepRuntime for ConfinedStepRunner {
         label: &str,
         max_output_bytes: u64,
     ) -> Result<StepRun, String> {
-        let request = forge_core::bound::wire::RunStepRequest {
-            protocol: 1,
-            kind: "run_step".to_string(),
-            step_id: "manifest-step".to_string(),
-            capabilities: Vec::new(),
-            secrets: Vec::new(),
-            sandbox: Some(sandbox.clone()),
-            commands: vec![command.to_string()],
-            workdir: workspace.display().to_string(),
-            env: env.to_vec(),
-            cache: Vec::new(),
-            cache_root: None,
-            run_id: label.to_string(),
-            project: String::new(),
-            sha: String::new(),
-            workflow_hash: String::new(),
-            workflow_source: String::new(),
-            group: String::new(),
-            dry_run: false,
-            session_token: None,
-            // A manifest step is flowd's own work, not a client's run: there
-            // is no caller trace to join.
-            traceparent: None,
-        };
-        let result =
-            crate::spawn::run_step_commands(&request, sandbox, workspace, label, max_output_bytes)?;
-        Ok(StepRun {
-            exit_code: result.exit_code,
-            stdout: result.stdout,
-            stderr: result.stderr,
-            failed_command: result.failed_command,
-            output_exhausted: result.output_exhausted,
-        })
+        confined_run(
+            command,
+            workspace,
+            sandbox,
+            env,
+            label,
+            max_output_bytes,
+            None,
+        )
     }
 
     /// Probed once per process: `docker info` does not change under a
@@ -159,6 +158,57 @@ impl AttemptStepRuntime for ConfinedStepRunner {
             .get_or_init(RuntimeCapabilities::probe_docker)
             .clone()
     }
+}
+
+/// Run one attempt command in its container. `approve` sees the final argv first.
+pub(crate) fn confined_run(
+    command: &str,
+    workspace: &Path,
+    sandbox: &SandboxConfig,
+    env: &[(String, String)],
+    label: &str,
+    max_output_bytes: u64,
+    approve: Option<crate::spawn::ApproveArgv<'_>>,
+) -> Result<StepRun, String> {
+    let request = forge_core::bound::wire::RunStepRequest {
+        protocol: 1,
+        kind: "run_step".to_string(),
+        step_id: "manifest-step".to_string(),
+        capabilities: Vec::new(),
+        secrets: Vec::new(),
+        sandbox: Some(sandbox.clone()),
+        commands: vec![command.to_string()],
+        workdir: workspace.display().to_string(),
+        env: env.to_vec(),
+        cache: Vec::new(),
+        cache_root: None,
+        run_id: label.to_string(),
+        project: String::new(),
+        sha: String::new(),
+        workflow_hash: String::new(),
+        workflow_source: String::new(),
+        group: String::new(),
+        dry_run: false,
+        session_token: None,
+        // A manifest step is flowd's own work, not a client's run: there
+        // is no caller trace to join.
+        traceparent: None,
+    };
+    let result = crate::spawn::run_attempt_commands(
+        &request,
+        sandbox,
+        workspace,
+        label,
+        max_output_bytes,
+        approve,
+    )?;
+    Ok(StepRun {
+        exit_code: result.exit_code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        failed_command: result.failed_command,
+        output_exhausted: result.output_exhausted,
+    })
 }
 
 /// In-memory engine state rebuilt from the durable store at startup.
@@ -173,13 +223,13 @@ pub struct AttemptEngine {
     projects: Arc<HashMap<String, RegisteredProject>>,
     pub(crate) durable: Arc<DurableStore>,
     repos_root: PathBuf,
-    run_root: PathBuf,
+    pub(crate) run_root: PathBuf,
     pub(crate) state: Mutex<EngineState>,
     /// Serialize submissions and cancellation for each attempt. Without
     /// this, cancellation could free a slot and delete a workspace while a
     /// submitted step was still running in it.
     attempt_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
-    step_runner: Arc<dyn AttemptStepRuntime>,
+    pub(crate) step_runner: Arc<dyn AttemptStepRuntime>,
     pub(crate) docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
@@ -211,12 +261,33 @@ pub struct AttemptEngine {
     workspace_removal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
-    install_profile: forge_flowd_protocol::InstallProfile,
+    pub(crate) install_profile: forge_flowd_protocol::InstallProfile,
+    /// The operator's `workflow_registration` entries, and the versions calls registered under them
+    /// (`crate::workflow_versions`).
+    pub(crate) registration_grants: Vec<crate::workflow_versions::RegistrationGrant>,
+    pub(crate) versions: crate::workflow_versions::VersionStore,
+    /// The operator's `workflow_secrets` entries. Without one, a registered version gets no secret.
+    pub(crate) workflow_secret_grants: Vec<crate::workflow_versions::WorkflowSecretGrant>,
+    /// The operator's `check_reuse` entries (`crate::check_reuse`).
+    pub(crate) reuse_grants: Vec<crate::check_reuse::ReuseGrant>,
+    /// The operator's `attempt_readers` entries (`crate::attempt_readers`).
+    pub(crate) attempt_readers: Vec<crate::attempt_readers::AttemptReaders>,
+    /// The operator's `hosted_projects` rule (`crate::hosted_projects`). `None` without one: nothing is admitted late.
+    pub(crate) hosted: Option<crate::hosted_projects::HostedProjects>,
+    /// Set only by the closed-account profile (`crate::closed_account`).
+    pub(crate) protection: Option<Arc<crate::closed_account::ProtectionGuard>>,
+    /// The projects whose `mode: enforce` was admitted at load (`crate::reuse_enforce`). Empty today.
+    pub(crate) reuse_enforced: Vec<crate::reuse_enforce::EnforcedProject>,
+    /// The commit this daemon was built from, an input of every reuse fingerprint.
+    pub(crate) build_stamp: String,
     /// The configured execution profiles (`crate::profile_limits`); a
     /// project's `execution_profile` must name one of these at admission.
     profiles: ExecutionProfiles,
     /// Where manifest cache mounts live; `None` mounts no cache.
     cache_root: Option<PathBuf>,
+    pub(crate) build_store: Option<crate::build_store_mounts::BuildStoreMounts>,
+    /// `step_runtime.sharp_selection` ([`crate::sharp_selection`]). `None` runs every step of every run.
+    pub(crate) sharp_selection: Option<crate::sharp_selection::SharpSelection>,
     /// `forgectl-ci-image-named-build-contexts`: the node's grant of named
     /// build contexts (flowd config `build_contexts`), name to host directory.
     build_context_grants: std::collections::BTreeMap<String, String>,
@@ -255,7 +326,19 @@ impl AttemptEngine {
             crate::watchdog::LocalAttemptWatchdog::in_dir(durable.storage_dir())
                 .expect("local watchdog registry"),
         );
+        let versions = crate::workflow_versions::VersionStore::new(
+            durable.storage_dir().join("workflow-versions"),
+        );
         AttemptEngine {
+            registration_grants: Vec::new(),
+            workflow_secret_grants: Vec::new(),
+            reuse_grants: Vec::new(),
+            attempt_readers: Vec::new(),
+            hosted: None,
+            protection: None,
+            reuse_enforced: Vec::new(),
+            build_stamp: forge_core::GIT_COMMIT.to_string(),
+            versions,
             projects: Arc::new(projects),
             durable,
             repos_root,
@@ -280,12 +363,32 @@ impl AttemptEngine {
             install_profile: forge_flowd_protocol::InstallProfile::default(),
             profiles: ExecutionProfiles::default(),
             cache_root: None,
+            build_store: None,
+            sharp_selection: None,
             build_context_grants: Default::default(),
             #[cfg(test)]
             gate_port_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             gate_hooks: Mutex::new(GateHooks::default()),
         }
+    }
+
+    /// Run Sharp's trace for a run that names a trunk commit ([`crate::sharp_selection`]).
+    pub fn with_sharp_selection(
+        mut self,
+        selection: Option<crate::sharp_selection::SharpSelection>,
+    ) -> Self {
+        self.sharp_selection = selection;
+        self
+    }
+
+    /// Bind each owner's store of compiled crates into every step ([`crate::build_store_mounts`]).
+    pub fn with_build_store(
+        mut self,
+        store: Option<crate::build_store_mounts::BuildStoreMounts>,
+    ) -> Self {
+        self.build_store = store;
+        self
     }
 
     /// Mount manifest caches under `cache_root`, partitioned by project and
@@ -313,7 +416,7 @@ impl AttemptEngine {
     /// The profile a record was admitted under. Admission guarantees the
     /// name resolves; a record from before profiles existed gets the
     /// built-in default rather than no limit.
-    fn profile_for(&self, name: &str) -> ExecutionProfile {
+    pub(crate) fn profile_for(&self, name: &str) -> ExecutionProfile {
         self.profiles
             .get(name)
             .cloned()
@@ -341,6 +444,41 @@ impl AttemptEngine {
     /// (`protected-install-profile`); every attempt record carries it.
     pub fn with_install_profile(mut self, profile: forge_flowd_protocol::InstallProfile) -> Self {
         self.install_profile = profile;
+        self
+    }
+
+    /// Run every attempt under the closed-account profile: its own step runner, and a verdict before each signature.
+    pub fn with_protection(mut self, guard: Arc<crate::closed_account::ProtectionGuard>) -> Self {
+        self.step_runner = Arc::new(crate::closed_account::ClosedStepRunner::new(
+            Arc::clone(&guard),
+            self.run_root.clone(),
+            self.repos_root.clone(),
+        ));
+        self.protection = Some(guard);
+        self
+    }
+
+    /// State the commit this daemon was built from (tests). Production keeps the build's own stamp.
+    pub fn with_build_stamp(mut self, stamp: &str) -> Self {
+        self.build_stamp = stamp.to_string();
+        self
+    }
+
+    /// Take the operator's `workflow_registration`, `check_reuse` and `attempt_readers` entries. Without one, no call
+    /// registers a workflow, no reuse is predicted, and only its owner reads an attempt.
+    pub fn with_policy(mut self, policy: &crate::config::PolicyConfig) -> Self {
+        self.registration_grants = policy.workflow_registration.clone();
+        self.workflow_secret_grants = policy.workflow_secrets.clone();
+        self.reuse_grants = policy.check_reuse.clone();
+        self.attempt_readers = policy.attempt_readers.clone();
+        // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects (`crate::hosted_projects`).
+        // Intent: the engine admits a project that a trusted host started after flowd did.
+        // Approach: the rule travels with the rest of the policy. Absent, `hosted` stays `None`.
+        // Status: implemented, compile only, untested.
+        self.hosted = policy
+            .hosted_projects
+            .clone()
+            .map(crate::hosted_projects::HostedProjects::new);
         self
     }
 
@@ -409,10 +547,29 @@ impl AttemptEngine {
         &self.watchdog_manager
     }
 
-    fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
-        self.projects.get(project_id).ok_or_else(|| {
-            ProtocolError::PolicyDenied(format!("project not registered: {}", project_id))
-        })
+    pub(crate) fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
+        if let Some(project) = self.projects.get(project_id) {
+            return Ok(project);
+        }
+        // Plan: forge prototype plan, owner decision 21 (23 December 2026): hosted projects (`crate::hosted_projects`).
+        // Intent: a project of `projects:` always wins. Only a miss asks the hosted rule.
+        // Approach: the rule answers `None` for an id that cannot be a hosted project's, and the refusal is the old one.
+        // Status: implemented, compile only, untested.
+        match self.hosted.as_ref().and_then(|h| h.admit(project_id)) {
+            Some(Ok(project)) => Ok(project),
+            Some(Err(why)) => Err(ProtocolError::PolicyDenied(format!(
+                "project not registered: {project_id}: {why}"
+            ))),
+            None => Err(ProtocolError::PolicyDenied(format!(
+                "project not registered: {}",
+                project_id
+            ))),
+        }
+    }
+
+    /// Whether `projects:` of policy.yaml registers `project_id` (`crate::hosted_projects` asks).
+    pub(crate) fn is_static_project(&self, project_id: &str) -> bool {
+        self.projects.contains_key(project_id)
     }
 
     pub(crate) fn attempt_lock(&self, execution_id: OperationId) -> Arc<Mutex<()>> {
@@ -429,7 +586,7 @@ impl AttemptEngine {
     /// Reserve the project's one execution slot. The reservation is
     /// in-memory; the durable record written later is what survives a
     /// restart (`reconcile`).
-    fn reserve_slot(
+    pub(crate) fn reserve_slot(
         &self,
         project_id: &str,
         execution_id: OperationId,
@@ -442,8 +599,18 @@ impl AttemptEngine {
         }
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = state.reservations.get(project_id) {
+            // An attempt whose outcome is unknown holds the slot until its runtime is confirmed gone. Waiting alone
+            // may never free it, so the refusal names the call that asks for it.
+            let unknown = self
+                .load(*existing)
+                .is_ok_and(|r| r.state() == AttemptState::Unknown);
+            let how = if unknown {
+                "; its outcome is unknown, and CancelExecution of that attempt ends it once its runtime is confirmed gone"
+            } else {
+                ""
+            };
             return Err(ProtocolError::ResourceExhausted(format!(
-                "one execution slot per project: attempt {} still holds the {} slot; retry with backoff",
+                "one execution slot per project: attempt {} still holds the {} slot; retry with backoff{how}",
                 existing, project_id
             )));
         }
@@ -496,7 +663,7 @@ impl AttemptEngine {
         );
     }
 
-    fn clone_path(&self, project_id: &str) -> PathBuf {
+    pub(crate) fn clone_path(&self, project_id: &str) -> PathBuf {
         self.repos_root.join(project_id)
     }
 
@@ -589,7 +756,7 @@ impl AttemptEngine {
 
     /// Verify that the immutable source object exists in the registered
     /// repository (fetching first when needed) and return its object format.
-    fn resolve_source(
+    pub(crate) fn resolve_source(
         &self,
         project: &RegisteredProject,
         oid: &str,
@@ -726,6 +893,15 @@ impl AttemptEngine {
             .join("attempts")
             .join(execution_id.to_string());
         let clone = self.clone_path(project_id);
+        // Git run inside the workspace would obey what a step wrote there.
+        if self.protection.is_some() {
+            if workspace.exists() {
+                std::fs::remove_dir_all(&workspace)
+                    .map_err(|e| format!("failed to remove workspace directory: {e}"))?;
+            }
+            forge_git::git_worktree_prune_in(clone.to_str().unwrap_or_default());
+            return Ok(());
+        }
         if workspace.join(".git").exists() {
             let res = forge_git::git_worktree_remove_in(
                 clone.to_str().unwrap_or_default(),
@@ -755,7 +931,7 @@ impl AttemptEngine {
             .unwrap_or_else(|| project.image.clone())
     }
 
-    fn step_sandbox(
+    pub(crate) fn step_sandbox(
         &self,
         project: &RegisteredProject,
         manifest: &ExecutionManifest,
@@ -772,13 +948,23 @@ impl AttemptEngine {
         };
         let profile = self.profile_for(&manifest.execution_profile);
         crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
+        sandbox.docker_args.extend(self.clone_mount(project));
         sandbox
+    }
+
+    /// The project's own clone, read-only at its own path, so git works in the attempt's worktree. flowd computes it
+    /// from its registry and never from the workspace's `.git`, which a step can rewrite.
+    fn clone_mount(&self, project: &RegisteredProject) -> Vec<String> {
+        match self.clone_path(&project.project_id).canonicalize() {
+            Ok(clone) => vec!["-v".to_string(), format!("{0}:{0}:ro", clone.display())],
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Resolve the secret *values* for the manifest's references from the
     /// registered protected sources. The manifest itself carries only the
     /// references; the values are read at run time and never recorded.
-    fn secret_env(
+    pub(crate) fn secret_env(
         &self,
         project: &RegisteredProject,
         manifest: &ExecutionManifest,
@@ -807,7 +993,7 @@ impl AttemptEngine {
     /// gate flow file read from the expected trunk object (never from the
     /// candidate), then compare the caller's expectations against it.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_manifest(
+    pub(crate) fn resolve_manifest(
         &self,
         project: &RegisteredProject,
         spec: &ExecutionSpec,
@@ -817,12 +1003,21 @@ impl AttemptEngine {
         source_oid: &str,
         object_format: &str,
     ) -> Result<ExecutionManifest, ProtocolError> {
-        let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
-        let flow = crate::flow_pin::resolve(
-            &self.clone_path(&project.project_id),
-            trunk_oid.as_deref(),
-            &project.gate_flow,
-        )?;
+        // A registered version holds only the secrets its steps declare and the operator granted it.
+        let mut step_secrets = std::collections::BTreeMap::new();
+        let (pin, flow) = if spec.workflow_version.is_empty() {
+            let trunk_oid = self.expected_trunk(project, spec, candidate.as_ref())?;
+            let flow = crate::flow_pin::resolve(
+                &self.clone_path(&project.project_id),
+                trunk_oid.as_deref(),
+                &project.gate_flow,
+            )?;
+            (project.gate_flow.clone(), flow)
+        } else {
+            let version = self.registered_flow(&project.project_id, &spec.workflow_version)?;
+            step_secrets = version.step_secrets;
+            (version.pin, version.flow)
+        };
         let steps = flow.steps;
         let required_step_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
 
@@ -831,7 +1026,7 @@ impl AttemptEngine {
             repository: project.repository.clone(),
             source_oid: source_oid.to_string(),
             object_format: object_format.to_string(),
-            workflow: project.gate_flow.name.clone(),
+            workflow: pin.name,
             gate_eligible,
             required_step_ids,
             steps,
@@ -840,6 +1035,10 @@ impl AttemptEngine {
             environment: project
                 .secrets
                 .iter()
+                .filter(|s| {
+                    spec.workflow_version.is_empty()
+                        || step_secrets.values().flatten().any(|name| name == &s.name)
+                })
                 .map(|s| SecretReference {
                     name: s.name.clone(),
                     version_id: project.pinned_policy.as_ref().and_then(|p| {
@@ -873,7 +1072,9 @@ impl AttemptEngine {
                 .as_ref()
                 .map(|a| a.application.clone())
                 .unwrap_or_default(),
-            flow_path: project.gate_flow.path.clone(),
+            flow_path: pin.path,
+            workflow_version: spec.workflow_version.clone(),
+            step_secrets,
             flow_digest: flow.digest,
             ..ExecutionManifest::default()
         };
@@ -1160,6 +1361,7 @@ impl AttemptEngine {
         };
         let profile = self.profile_for(&project.execution_profile);
         crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
+        sandbox.docker_args.extend(self.clone_mount(project));
         #[cfg(test)]
         tests::tamper_builder_sandbox(&mut sandbox);
         if let Some(why) = forge_sandbox::identity::builder_credential_violation(&sandbox, &[]) {
@@ -1254,6 +1456,45 @@ fn manifest_network(network_rules: &[String]) -> String {
 include!("execution_dockerfile.rs");
 
 impl ExecutionBackend for AttemptEngine {
+    fn register_workflow(
+        &self,
+        registration: &forge_flowd_protocol::forge_host::WorkflowRegistration,
+        file: &[u8],
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflow, ProtocolError> {
+        self.register_version(registration, file)
+    }
+
+    fn list_workflows(
+        &self,
+        project_id: &str,
+        session_id: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::RegisteredWorkflows, ProtocolError> {
+        self.list_versions(project_id, session_id)
+    }
+
+    fn reuse_predictions(
+        &self,
+        project_id: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ReusePredictions, ProtocolError> {
+        self.shadow_predictions(project_id)
+    }
+
+    fn request_reuse(
+        &self,
+        request: &forge_flowd_protocol::forge_host::ReuseRequest,
+    ) -> Result<forge_flowd_protocol::forge_host::ReuseAnswer, ProtocolError> {
+        self.decide_reuse(request)
+    }
+
+    fn resolve_workflow(
+        &self,
+        project_id: &str,
+        version: &str,
+        source_oid: &str,
+    ) -> Result<forge_flowd_protocol::forge_host::ResolvedWorkflow, ProtocolError> {
+        self.resolve_version(project_id, version, source_oid)
+    }
+
     fn begin(
         &self,
         intent: &BeginExecutionIntent,
@@ -1264,6 +1505,9 @@ impl ExecutionBackend for AttemptEngine {
         let project = self.project(&spec.project_id)?;
         if let Some(app) = &project.application {
             admit_application_begin(project, app, intent)?;
+        }
+        if !spec.workflow_version.is_empty() {
+            self.admit_registered_begin(intent)?;
         }
         // Admission: the registered profile must exist and this runtime
         // must be able to enforce its hard limits — refused by name,
@@ -1467,6 +1711,13 @@ impl ExecutionBackend for AttemptEngine {
             let driven = self.drive_gate_step(&flow, intent.execution_id, &mut port);
             (driven, port.take_result())
         };
+        // The step may have run for longer than the lease. flowd held the
+        // attempt for all of that time (the attempt lock, and the reaper leaves
+        // a running step alone), so the time after the step is read from the
+        // clock again. With the time of the submission, a step longer than
+        // `lease_seconds` left a lease that was already over, and the reaper
+        // abandoned an attempt whose step had just passed.
+        let now = (self.clock)();
 
         // The driver could not record the step, or the port could not report
         // it: the step may or may not have run. Reconcile; never guess.
@@ -1501,6 +1752,7 @@ impl ExecutionBackend for AttemptEngine {
             }
             Some(GateStepResult::OutputLimit(msg)) => {
                 record.steps[next_index].status = AttemptStepStatus::Failed;
+                self.shadow_end(intent.execution_id, &step.step_id, false);
                 self.stop(
                     &mut record,
                     StopCause::OutputLimitExceeded,
@@ -1537,7 +1789,11 @@ impl ExecutionBackend for AttemptEngine {
             AttemptStepStatus::Failed
         };
         record.steps[next_index].status = step_status;
-        // Each completed step extends the lease.
+        self.shadow_end(intent.execution_id, &step.step_id, passed);
+        // Each completed step extends the lease, counted from the step's end.
+        // The caller has `lease_seconds` from now to submit the next step. A
+        // caller that is gone submits nothing, and the reaper abandons the
+        // attempt then.
         record.lease_until = Some(now.saturating_add(record.manifest.defaults.lease_seconds));
 
         match (&ended, passed) {
@@ -1587,6 +1843,28 @@ impl ExecutionBackend for AttemptEngine {
                     Some(limit) => format!("{reason}; {limit}"),
                     None => reason,
                 };
+                // The bound the step runtime ended the step for, by its stable name (`step_fastenv::stop_of`).
+                let stop = record
+                    .step_runs
+                    .iter()
+                    .rev()
+                    .find(|f| f.step_id == step.step_id)
+                    .and_then(|f| crate::step_fastenv::stop_of(&f.account_json));
+                let reason = match stop {
+                    Some((name, why)) => format!("{name}: {why}. {reason}"),
+                    None => reason,
+                };
+                // A limit the step reached and was not ended for. It is said after the step's own exit.
+                let reached = record
+                    .step_runs
+                    .iter()
+                    .rev()
+                    .find(|f| f.step_id == step.step_id)
+                    .and_then(|f| crate::step_fastenv::reached_of(&f.account_json));
+                let reason = match reached {
+                    Some((name, why)) => format!("{reason}; {name}: {why}"),
+                    None => reason,
+                };
                 self.stop(&mut record, StopCause::StepFailed, Some(reason), now)?;
             }
             _ => {
@@ -1634,6 +1912,10 @@ impl ExecutionBackend for AttemptEngine {
         self.load(execution_id)
     }
 
+    fn may_read_attempts(&self, project_id: &str, session_id: &str) -> bool {
+        self.reads_attempts_of(project_id, session_id)
+    }
+
     /// Request termination. Cancellation's acknowledgment is not proof of
     /// termination: the attempt is `Cancelled` only once the supervisor
     /// confirms the runtime is gone and cleanup is done; otherwise it stays
@@ -1659,6 +1941,19 @@ impl ExecutionBackend for AttemptEngine {
         };
         let now = (self.clock)();
         let mut record = self.load(execution_id)?;
+        if record.state() == AttemptState::Unknown {
+            // The one call that ends an attempt whose outcome is unknown: the supervisor is asked to end the
+            // runtime again, and the attempt ends only when the runtime is confirmed gone.
+            let settled = self.resolve_unknown(&mut record, true, now)?;
+            if !settled.is_terminal() || settled == AttemptState::Unknown {
+                return Err(ProtocolError::Unavailable(format!(
+                    "attempt {execution_id} stays unknown: its runtime cannot be confirmed gone, so it keeps the \
+                     project's slot. Cancel again later. If the runtime never ends, the operator of the flowd host \
+                     must end it"
+                )));
+            }
+            return Ok(record.status);
+        }
         if record.state().is_terminal() {
             return Ok(record.status);
         }
@@ -1700,13 +1995,20 @@ impl AttemptEngine {
     ) -> Result<BeginExecutionOutcome, ProtocolError> {
         let now = (self.clock)();
         let spec = &intent.spec;
+        if self.protection.is_some() {
+            crate::closed_account::refuse_job(project, profile.uid, profile.gid)
+                .map_err(ProtocolError::PolicyDenied)?;
+        }
 
         // A developer mutable-workspace run is labeled non-gating: it may
         // never satisfy a protected gate. Its source object is not
         // verified — the workspace is the caller's own, and the label is
         // what keeps it out of gate evidence.
         // An application graph attempt is never gate eligible either.
-        let gate_eligible = intent.workspace.is_none() && project.application.is_none();
+        // Neither is a run of a registered version: only the operator's pin is this project's gate.
+        let gate_eligible = intent.workspace.is_none()
+            && project.application.is_none()
+            && spec.workflow_version.is_empty();
         let (workspace, object_format) = match &intent.workspace {
             Some(path) => {
                 let p = Path::new(path);
@@ -1838,11 +2140,28 @@ impl AttemptEngine {
             // Persisted with Preparing → Ready, before any step container
             // is created (`runtime-name-reconcile`).
             runtime_name: Some(crate::runtime_identity::runtime_name_here(execution_id)),
+            step_runs: Vec::new(),
+            // Sharp's trace is asked for by a run of a registered version only. The operator's pinned gate runs
+            // whole, as before (`crate::sharp_selection`).
+            selection: (!spec.selection_base_oid.is_empty() && !spec.workflow_version.is_empty())
+                .then(|| forge_flowd_protocol::SelectionState {
+                    base_oid: spec.selection_base_oid.clone(),
+                    force_full: spec.selection_force_full.clone(),
+                    ..Default::default()
+                }),
         };
+        if let Some(guard) = &self.protection {
+            let own_workspace = intent.workspace.is_none();
+            guard.began(
+                execution_id,
+                crate::closed_account::weak_boundary(project, own_workspace),
+            );
+        }
         // The attempt's first event, before the record: the reducer issues the
         // first step. A record with no log is stopped at reconcile.
         self.start_gate_log(&record)?;
         self.save(&record)?;
+        self.shadow_begin(project, &record);
 
         // Preparation succeeded; the attempt accepts the first required
         // step.

@@ -100,6 +100,20 @@ pub struct ExecutionSpec {
     pub project_id: String,
     /// Workflow digest (sha256 of approved workflow).
     pub workflow_digest: String,
+    /// A registered workflow version (`sha256:` of its flow file) to run in place of the pinned gate flow
+    /// (`flowd-workflow-registration-by-call`). Empty runs the pin. It is left out of the JSON when empty, so
+    /// the digest of every earlier request stays the same.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workflow_version: String,
+    /// The trunk commit Sharp's trace measures this run's change from (forge prototype plan, owner decision 24).
+    /// Empty asks for no selection, and every step runs as before. It is left out of the JSON when empty, so the
+    /// digest of every earlier request stays the same. flowd reads it only for a run of a registered workflow
+    /// version on a step runtime with `sharp_selection`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub selection_base_oid: String,
+    /// The caller's words for why this run runs everything. Empty selects. Read only with `selection_base_oid`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub selection_force_full: String,
     /// Source object ID (full git object ID).
     pub source_oid: String,
     /// Execution profile name (e.g., "ci-unprivileged").
@@ -346,6 +360,11 @@ pub enum InstallProfile {
     /// Qualified protected install: a separate service account owns the
     /// socket, config, policy and push key, and the worker has no path to them.
     Protected,
+    /// The closed-account install (`forge_flowd::closed_account`, `daemon.md` §9.5): flowd runs as the host's one
+    /// product account, and only root can hand it the receipt key. It is another boundary than `Protected`, so no
+    /// verifier takes it for one. An operator opts in to it for one key by name.
+    #[serde(rename = "protected-closed-account")]
+    ProtectedClosedAccount,
 }
 
 impl InstallProfile {
@@ -353,6 +372,17 @@ impl InstallProfile {
         match self {
             InstallProfile::Developer => "developer",
             InstallProfile::Protected => "protected",
+            InstallProfile::ProtectedClosedAccount => "protected-closed-account",
+        }
+    }
+
+    /// Whether evidence of this profile may pass a gate of `gate`'s profile. A gate takes nothing weaker than itself,
+    /// and a protected gate takes no closed account.
+    pub fn satisfies(self, gate: InstallProfile) -> bool {
+        match gate {
+            InstallProfile::Developer => true,
+            InstallProfile::Protected => self == InstallProfile::Protected,
+            InstallProfile::ProtectedClosedAccount => self != InstallProfile::Developer,
         }
     }
 }
@@ -370,8 +400,9 @@ impl std::str::FromStr for InstallProfile {
         match s.trim().to_ascii_lowercase().as_str() {
             "developer" => Ok(InstallProfile::Developer),
             "protected" => Ok(InstallProfile::Protected),
+            "protected-closed-account" => Ok(InstallProfile::ProtectedClosedAccount),
             other => Err(format!(
-                "unknown install profile '{other}' (expected 'developer' or 'protected')"
+                "unknown install profile '{other}' (expected 'developer', 'protected' or 'protected-closed-account')"
             )),
         }
     }
@@ -443,6 +474,13 @@ pub struct ExecutionState {
     pub workflow_digest: String,
     #[serde(default)]
     pub receipt_json: String,
+    /// The attempt record's `step_runs`, as JSON text: what ran each step, what it used and the end of its output.
+    /// Empty when the record holds none. An account for a reader, never evidence.
+    #[serde(default)]
+    pub step_runs_json: String,
+    /// The attempt record's `selection` ([`SelectionState`]), as JSON text. Empty when the run asked for none.
+    #[serde(default)]
+    pub selection_json: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,6 +530,10 @@ impl OperationStatus {
             (OperationStatus::Reconciling, OperationStatus::Succeeded) => true,
             (OperationStatus::Reconciling, OperationStatus::Failed) => true,
             (OperationStatus::Reconciling, OperationStatus::Unknown) => true,
+
+            // Unknown transitions: later verified evidence may resolve it, never to a pass.
+            (OperationStatus::Unknown, OperationStatus::Failed) => true,
+            (OperationStatus::Unknown, OperationStatus::Cancelled) => true,
 
             // All other transitions are rejected
             _ => false,
@@ -740,15 +782,26 @@ pub struct ExecutionManifest {
     /// [`GateFlowPin::digest`]. Empty (not serialized) like `flow_path`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub flow_digest: String,
+    /// The registered workflow version the steps came from
+    /// (`flowd-workflow-registration-by-call`), when they did not come from
+    /// the operator's pin. Empty is not serialized, so a manifest of the pin
+    /// keeps its bytes and digest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workflow_version: String,
+    /// The secrets each step of a registered version is handed, by step id. A step that is not here gets none.
+    /// `environment` then holds their union. Empty is not serialized: it means a manifest of the operator's pin,
+    /// whose every step gets `environment`, or a version with no secret.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub step_secrets: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl ExecutionManifest {
     /// Whether flowd created (and so must clean up) this attempt's
     /// workspace. A developer mutable workspace belongs to the caller. An
-    /// application graph attempt is never gate eligible, yet its workspace
-    /// is flowd's own.
+    /// application graph attempt and a run of a registered workflow version
+    /// are never gate eligible, yet their workspaces are flowd's own.
     pub fn authority_owned_workspace(&self) -> bool {
-        self.gate_eligible || !self.application.is_empty()
+        self.gate_eligible || !self.application.is_empty() || !self.workflow_version.is_empty()
     }
 }
 
@@ -784,6 +837,8 @@ impl Default for ExecutionManifest {
             application: String::new(),
             flow_path: String::new(),
             flow_digest: String::new(),
+            workflow_version: String::new(),
+            step_secrets: Default::default(),
         }
     }
 }
@@ -832,6 +887,8 @@ pub enum ManifestParseError {
 }
 
 pub mod descriptor_transport;
+// Hero Pass candidate of the forge plan (inert; see docs/prototypes/forge-hero-pass/README.md).
+pub mod forge_host;
 pub mod gate_flow;
 pub mod job_evidence;
 pub mod policy_pin;
@@ -1097,6 +1154,80 @@ pub struct AttemptRecord {
     /// restart can find, adopt or kill exactly this attempt's container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_name: Option<String>,
+    /// What the step runtime said about each step that ran, oldest first (`StepRunFacts`). Empty on a record
+    /// written before the field existed. It is an account for a reader. It is not in the receipt and proves
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_runs: Vec<StepRunFacts>,
+    /// What the run asked of Sharp's trace, and the trace once it ran ([`SelectionState`]). `None` for a run that
+    /// asked for no selection, and on a record written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionState>,
+}
+
+// Plan: forge prototype plan section 4.6 and owner decision 24 (docs/prototypes/forge-prototype-plan.md).
+// Intent: an attempt's record says which checks Sharp's trace selected, and why, for whoever may read the attempt.
+// Approach: the trace is kept as the JSON text the `sharp ci-trace` program printed, so this crate knows no Sharp
+//           type. flowd runs the program once, before the attempt's first step, in the step runtime.
+//           `GetExecution` carries the state as one JSON text (`selection_json`).
+// Status: prototype, off unless a run asks and the step runtime names the program. Ran on the forge demo, no test.
+/// What one attempt asked of Sharp's trace, and what came back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionState {
+    /// The trunk commit the change is measured from.
+    pub base_oid: String,
+    /// The caller's words for a forced full run. Empty selects.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub force_full: String,
+    /// The trace, as the JSON text of `sharp.ci-trace.v1`. Empty until it ran. When Sharp gave none, flowd writes
+    /// one that runs everything and names why.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trace_json: String,
+    /// The wall time of the trace's own run in the step runtime, in milliseconds.
+    #[serde(default)]
+    pub millis: u64,
+}
+
+// Plan: flowd-fastenv-sandbox-parity (docs/prototypes/forge-prototype-plan.md §5 ctl and §12; checklist "Next, in
+//       order" item 4).
+// Intent: an attempt's record says what really ran each step, what the step used, and the end of what it printed.
+// Approach: the runtime's own account is kept as the JSON text the runtime wrote (`fastenv.exec-usage.v1` for the
+//           prototype step runtime), so this crate knows no FastEnv type. The output is the end of the step's
+//           scrubbed output, bounded. `GetExecution` carries the list as one JSON text (`step_runs_json`).
+// Status: prototype. Ran on the forge demo, no test.
+/// The most bytes of a step's output an attempt record keeps.
+pub const STEP_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+
+/// What the step runtime said about one step that ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRunFacts {
+    pub step_id: String,
+    /// What ran the step: `docker` or `fastenv_exec`.
+    pub runtime: String,
+    /// The runtime's own account of the step, as the JSON text it wrote. Empty when the runtime writes none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_json: String,
+    /// The end of the step's output, after flowd scrubbed the secrets it knows. At most
+    /// [`STEP_OUTPUT_TAIL_BYTES`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_tail: String,
+    /// All the bytes the step printed.
+    #[serde(default)]
+    pub output_bytes: u64,
+}
+
+impl StepRunFacts {
+    /// The end of `output`, cut at a character boundary.
+    pub fn tail_of(output: &str) -> String {
+        if output.len() <= STEP_OUTPUT_TAIL_BYTES {
+            return output.to_string();
+        }
+        let mut at = output.len() - STEP_OUTPUT_TAIL_BYTES;
+        while !output.is_char_boundary(at) {
+            at += 1;
+        }
+        output[at..].to_string()
+    }
 }
 
 impl AttemptRecord {
@@ -1373,6 +1504,12 @@ pub trait ExecutionBackend: Send + Sync {
     /// Read the authorized attempt state.
     fn get_attempt(&self, execution_id: OperationId) -> Result<AttemptRecord, ProtocolError>;
 
+    /// Whether the operator lets `session_id` read the attempts of `project_id` that it did not begin, and resolve the
+    /// project's workflow versions to compare them. It gives no other right. A backend with no such list says no.
+    fn may_read_attempts(&self, _project_id: &str, _session_id: &str) -> bool {
+        false
+    }
+
     /// Cancel the whole attempt; idempotent. A cancelled attempt is
     /// invalidated for passing evidence.
     fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError>;
@@ -1383,6 +1520,63 @@ pub trait ExecutionBackend: Send + Sync {
         &self,
         request: &CandidateRequest,
     ) -> Result<CandidateBinding, ProtocolError>;
+
+    /// Register one workflow version for the session the authority admitted. A backend with no version store
+    /// refuses.
+    fn register_workflow(
+        &self,
+        _registration: &forge_host::WorkflowRegistration,
+        _file: &[u8],
+    ) -> Result<forge_host::RegisteredWorkflow, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend registers no workflow".to_string(),
+        ))
+    }
+
+    /// The versions `project_id` registered, for a session that may register. A backend with no version store
+    /// refuses.
+    fn list_workflows(
+        &self,
+        _project_id: &str,
+        _session_id: &str,
+    ) -> Result<forge_host::RegisteredWorkflows, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend registers no workflow".to_string(),
+        ))
+    }
+
+    /// What was predicted in shadow for the runs of `project_id`. It decides nothing.
+    fn reuse_predictions(
+        &self,
+        _project_id: &str,
+    ) -> Result<forge_host::ReusePredictions, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend predicts no reuse".to_string(),
+        ))
+    }
+
+    /// Decide whether an earlier run's result stands for this request, and sign that. The answer is a receipt or
+    /// the reasons to run.
+    fn request_reuse(
+        &self,
+        _request: &forge_host::ReuseRequest,
+    ) -> Result<forge_host::ReuseAnswer, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend reuses no result".to_string(),
+        ))
+    }
+
+    /// The manifest digest a run of `version` at `source_oid` will have. Nothing runs.
+    fn resolve_workflow(
+        &self,
+        _project_id: &str,
+        _version: &str,
+        _source_oid: &str,
+    ) -> Result<forge_host::ResolvedWorkflow, ProtocolError> {
+        Err(ProtocolError::UnsupportedProtocol(
+            "this backend registers no workflow".to_string(),
+        ))
+    }
 }
 
 /// Protocol errors.

@@ -11,9 +11,13 @@
 //! keeps string content as a single atomic token whose text includes its
 //! internal whitespace.
 //!
-//! Comments and string literals are part of the token stream (they are
-//! [`ATOMIC_NODE_TYPES`]) so comment-only or string-only changes are NOT
-//! considered whitespace-equivalent — they are real semantic edits.
+//! String literals are part of the token stream (they are
+//! [`ATOMIC_NODE_TYPES`]), so a string-only change is a real semantic edit. A
+//! plain comment is not part of what [`ast_equal`] compares: a comment-only
+//! edit is whitespace-equivalent (taxonomy A7, owner decision, 14 October
+//! 2026). A doc comment still counts, because it can hold a doc test. A caller
+//! that takes one side's text asks [`only_reformatted`] first, or it loses the
+//! other side's comment.
 //!
 //! Scope: this Rust crate is Rust-only (the TypeScript semantic path is
 //! handled out-of-process by [`crate::semantic_merge_ts`] via the
@@ -63,17 +67,27 @@ fn is_atomic(kind: &str) -> bool {
 /// Returns `true` when the canonical token streams are byte-identical, after
 /// trailing-comma normalization (a `,` immediately preceding a closing
 /// bracket is syntactically optional in Rust, so Prettier-style reformats that
-/// add one are still recognized as equivalent).
+/// add one are still recognized as equivalent). Plain comments do not count.
 pub fn ast_equal(x: &str, y: &str) -> Result<bool, SharpError> {
     if x == y {
         return Ok(true);
     }
-    Ok(tokenize(x)? == tokenize(y)?)
+    Ok(stream(x, false)? == stream(y, false)?)
+}
+
+/// Whether `y` is `x` with other whitespace and the same comments in the same
+/// places. Stricter than [`ast_equal`].
+pub(crate) fn only_reformatted(x: &str, y: &str) -> Result<bool, SharpError> {
+    Ok(x == y || tokenize(x)? == tokenize(y)?)
 }
 
 /// Parse `src` as Rust and produce its canonical token stream, joined with a
-/// NUL separator. Mirrors the TS `tokenize`.
+/// NUL separator, comments included. Mirrors the TS `tokenize`.
 pub fn tokenize(src: &str) -> Result<String, SharpError> {
+    stream(src, true)
+}
+
+fn stream(src: &str, comments: bool) -> Result<String, SharpError> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -85,6 +99,12 @@ pub fn tokenize(src: &str) -> Result<String, SharpError> {
     let bytes = src.as_bytes();
     let mut tokens: Vec<String> = Vec::new();
     collect_leaf_tokens(tree.root_node(), bytes, &mut tokens);
+    if !comments {
+        tokens.retain(|t| {
+            !t.split_once(':')
+                .is_some_and(|(k, c)| is_plain_comment(k, c))
+        });
+    }
 
     // Trailing-comma normalization: a `,` token immediately preceding a
     // closing bracket (`)`, `]`, `}`, `>`) is syntactically optional. Drop
@@ -115,6 +135,11 @@ pub fn tokenize(src: &str) -> Result<String, SharpError> {
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join("\0"))
+}
+
+/// A comment that is only for a reader. A doc comment is an attribute of its item.
+pub(crate) fn is_plain_comment(kind: &str, text: &str) -> bool {
+    matches!(kind, "line_comment" | "block_comment") && !crate::meaning::is_doc_comment(text)
 }
 
 fn collect_leaf_tokens(node: Node, src: &[u8], out: &mut Vec<String>) {
@@ -168,9 +193,18 @@ mod tests {
     }
 
     #[test]
-    fn comment_change_is_not_equal() {
+    fn comment_change_is_equal_and_is_not_a_reformat() {
         let a = "fn f() {} // old";
-        let b = "fn f() {} // new";
+        for b in ["fn f() {} // new", "fn f() {}", "/* x */ fn f() {} // old"] {
+            assert!(ast_equal(a, b).unwrap(), "{b}");
+            assert!(!only_reformatted(a, b).unwrap(), "{b}");
+        }
+    }
+
+    #[test]
+    fn doc_comment_change_is_not_equal() {
+        let a = "/// old\nfn f() {}";
+        let b = "/// new\nfn f() {}";
         assert!(!ast_equal(a, b).unwrap());
     }
 

@@ -36,9 +36,11 @@
 //!
 //! Evidence: `tests/native_job.rs` runs it against a stateful provider double (advisory). No real container ran.
 
+/// The identity of [`JobSpec::image_user`], so a caller can write one.
+pub use fastenv::backend::ImageIds;
 use fastenv::backend::{
     Backend, BackendError, Capabilities, Credentials, Cursor, DeploymentId, Envelope, EventStream,
-    ExitView, ImageIds, ImageRef, IncarnationId, Lifecycle, Limits, LogCursor, LogStream, Mutation,
+    ExitView, ImageRef, IncarnationId, Lifecycle, Limits, LogCursor, LogStream, Mutation,
     NetworkSpec, Next, Operation, OperationState, ReadTimeouts, Refusal, RequestId, Scope,
     ServiceId, ServiceSpec, SessionId, Snapshot, StreamItem, UnixStreamDialer, UnixTransport,
     VolumeMount, WireBackend, PROTOCOL_VERSION,
@@ -1122,6 +1124,52 @@ impl NativeJobs {
 }
 
 impl NativeJobs {
+    /// What the provider lists, unabridged.
+    pub(crate) fn provider_capabilities(&self) -> Result<Capabilities, JobError> {
+        self.read(|b| b.capabilities())
+    }
+
+    /// [`JobHost::start`], with `extra` mounts after the ones `job` names. The caller checked that none of them
+    /// meets another (`forge_jobs::ForgeJobs::plan`).
+    pub(crate) fn start_with_mounts(
+        &self,
+        job: &JobSpec,
+        extra: &[VolumeMount],
+    ) -> Result<JobStart, JobError> {
+        if self.broker_read_only() {
+            admit_broker_mount(job)?;
+        }
+        // A provider keeps a scope after its incarnation ended, and refuses a second `create` of it
+        // (`already-exists`). A job that ran before under this name, such as each tool job of a snapshot, is
+        // started again as a `replace` of the generation the provider holds. A retry of this session's own start
+        // resends the same first request, so it starts nothing new. A job still alive is never replaced: its
+        // `create` is refused by the provider.
+        let replace = match self.first_step_sent(&job.id) {
+            Some(FirstStep::Create) => None,
+            Some(FirstStep::Replace(g)) => Some(g),
+            None => match self.view_of(&job.id)? {
+                Some(v)
+                    if matches!(
+                        v.lifecycle,
+                        Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+                    ) =>
+                {
+                    v.generation
+                }
+                _ => None,
+            },
+        };
+        #[cfg(any(test, debug_assertions))]
+        let replace = if self.defeat() == JobDefeat::CreateOverEndedJob {
+            None
+        } else {
+            replace
+        };
+        let mut spec = self.wire_spec(job);
+        spec.volumes.extend_from_slice(extra);
+        self.start_wire_at(&job.id, &job.credentials_mode, spec, replace)
+    }
+
     /// A broker mount is always read-only. Only the defeat run mounts it writable and skips its refusals.
     fn broker_read_only(&self) -> bool {
         #[cfg(any(test, debug_assertions))]
@@ -1182,36 +1230,7 @@ impl JobHost for NativeJobs {
     }
 
     fn start(&self, job: &JobSpec) -> Result<JobStart, JobError> {
-        if self.broker_read_only() {
-            admit_broker_mount(job)?;
-        }
-        // A provider keeps a scope after its incarnation ended, and refuses a second `create` of it
-        // (`already-exists`). A job that ran before under this name, such as each tool job of a snapshot, is
-        // started again as a `replace` of the generation the provider holds. A retry of this session's own start
-        // resends the same first request, so it starts nothing new. A job still alive is never replaced: its
-        // `create` is refused by the provider.
-        let replace = match self.first_step_sent(&job.id) {
-            Some(FirstStep::Create) => None,
-            Some(FirstStep::Replace(g)) => Some(g),
-            None => match self.view_of(&job.id)? {
-                Some(v)
-                    if matches!(
-                        v.lifecycle,
-                        Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
-                    ) =>
-                {
-                    v.generation
-                }
-                _ => None,
-            },
-        };
-        #[cfg(any(test, debug_assertions))]
-        let replace = if self.defeat() == JobDefeat::CreateOverEndedJob {
-            None
-        } else {
-            replace
-        };
-        self.start_wire_at(&job.id, &job.credentials_mode, self.wire_spec(job), replace)
+        self.start_with_mounts(job, &[])
     }
 
     fn observe(&self, id: &str) -> Result<JobObservation, JobError> {

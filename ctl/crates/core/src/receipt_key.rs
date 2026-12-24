@@ -54,9 +54,10 @@ pub fn derive_key_id(public_key: &[u8]) -> String {
 /// Where the receipt key lives for an install profile when `config.yaml`
 /// names none: beside `config.yaml` for a protected install (owned by the
 /// flowd account, `0600`), under the user's config dir for a developer one.
+/// The closed-account profile never reads this path: systemd hands it the key.
 pub fn default_key_path(profile: InstallProfile, config_path: &Path) -> PathBuf {
     match profile {
-        InstallProfile::Protected => config_path
+        InstallProfile::Protected | InstallProfile::ProtectedClosedAccount => config_path
             .parent()
             .unwrap_or(config_path)
             .join(RECEIPT_KEY_FILE),
@@ -434,6 +435,8 @@ pub fn sign_ci_manifest(
         lifecycle: Some(state),
         lifecycle_history: Vec::new(),
         runtime_name: None,
+        step_runs: Vec::new(),
+        selection: None,
     };
     key.sign_attempt(&record, now, cleanup_confirmed)
 }

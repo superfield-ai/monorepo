@@ -54,6 +54,10 @@ Owner decision, 2026-10-14: neither users nor agents run `git`. Every operation 
 - The repository on disk stays a standard `.git` directory. Reinstalling git loses nothing.
 - A harness that still has `git` on its PATH is a configuration error, not a Sharp failure. The appliance enforces absence. A standalone user chooses it.
 
+Changed for the hosted forge. Owner decision, 2026-12-22: agents push with plain Git. An agent needs no Sharp install, and Sharp runs on the commits an agent pushed (`docs/engineering-strategy.md` section 5, "The hosted forge", decision 9). Everywhere else this section stands.
+
+What the prototype does with that decision is an engineering choice, compile only and untested. Platform's hook refuses a push to Sharp's own refs, and a push that moves an existing trunk. Trunk moves by a queue landing behind a protected flowd receipt. Sharp's gate is no part of that rule: it runs on a candidate only when ctl composes with `--sharp`, in ctl's own checkout, and plain Git composes otherwise. The verb `compose-candidate` first has Git refuse pushes to `refs/sharp` and `refs/notes/sharp` in the repository it runs in, through `receive.hideRefs`. A request with `"gate": "caller"` says that the caller runs the gate on the candidate itself, before it lands it (forge prototype, 23 December 2026: the hosted queue's own flowd run of the candidate, forge plan section 4.9 step 6). Sharp then runs no command and needs no sandbox. The report says `gated: false` and names the gate command it owes in `gate_owed`. Without that field nothing changes: Sharp runs the gate, and refuses with `sandbox_unavailable` when no launcher is named. Compile only, untested. It ran once on the development host's demo.
+
 **Minimal by design.** Owner decision, 2026-10-14: Sharp exposes only the operations trunk-based development needs, so an agent cannot perform surgery that breaks it. The verb set of §10 is the whole surface. Sharp has no verb for, and refuses through the library:
 
 - rebase, cherry-pick, amend, squash, filter, or any other rewrite of an existing commit;
@@ -261,6 +265,7 @@ Every verb runs inside the repository found from `--repo` or the current directo
 | `clone <url> [<dir>]`, `fetch [<remote>]`, `push [<remote>] [<ref>]`   | Transport, through the library and Sharp's send-pack.                                                                           | §3                                                        |
 | `mono members\|ref\|build`                                             | Maintain the monorepo projection.                                                                                               | §11                                                       |
 | `symbol-selection --base <rev> --metadata <file> [--drop-trait-impls]` | The tests that reach the items a diff changed, by rust-analyzer, or the reason it falls back. CI's level three, in shadow mode. | `docs/engineering-strategy.md`, "Symbol-level merge runs" |
+| `ci-trace --base <oid> --head <oid> [--check <id>=<kind>]...`          | What two commits of a bare repository differ in by meaning, and which checks must run. Prototype.                               | Forge prototype plan, section 4.6                         |
 | `workspace status\|watch\|lock\|release\|land\|sync\|gc`               | The organisation workspace. Design only; replaces `watch` and `mono land`.                                                      | §11, [`workspace-backend.md`](./workspace-backend.md) §7  |
 
 A task that needs tests runs them in the same scratch directory as the gate, from a tree id, through `sharp land --dry-run` or a dedicated `sharp scratch <tree> -- <command>` verb that extracts, runs, and deletes.

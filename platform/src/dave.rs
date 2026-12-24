@@ -1018,6 +1018,9 @@ fn has_branch(dir: &Path) -> bool {
 // ---- The edge ----
 
 pub(crate) fn respond(status: StatusCode, body: &Value) -> Response {
+    // A refusal says what the agent can do next (`next.rs`, owner decision 16). Only while the forge is on.
+    let advised = crate::next::advise(status.as_u16(), body);
+    let body = advised.as_ref().unwrap_or(body);
     let mut res = http::Response::new(full(body.to_string()));
     *res.status_mut() = status;
     let h = res.headers_mut();
@@ -1063,7 +1066,23 @@ pub(crate) async fn body_json(req: Request, limit: usize) -> Option<Value> {
 
 /// One call to a Dave operation on the worker. The worker always answers JSON.
 pub(crate) async fn worker(api: &Api, op: &str, body: &Value, trace: &TraceContext) -> Response {
-    let answer = async {
+    match worker_doc(api, op, body, trace).await {
+        Some((status, doc)) => respond(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            &doc,
+        ),
+        None => refuse(StatusCode::BAD_GATEWAY, "worker_unavailable"),
+    }
+}
+
+/// The same call, answered as its status and its document. `None` when the worker gave neither.
+pub(crate) async fn worker_doc(
+    api: &Api,
+    op: &str,
+    body: &Value,
+    trace: &TraceContext,
+) -> Option<(u16, Value)> {
+    async {
         let mut call = api.link.start(op, trace).await.ok()?;
         call.request()
             .write_all(body.to_string().as_bytes())
@@ -1074,14 +1093,7 @@ pub(crate) async fn worker(api: &Api, op: &str, body: &Value, trace: &TraceConte
         let reply = call.response().read_to_end(1 << 20).await.ok()?;
         Some((status, serde_json::from_slice::<Value>(&reply).ok()?))
     }
-    .await;
-    match answer {
-        Some((status, doc)) => respond(
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-            &doc,
-        ),
-        None => refuse(StatusCode::BAD_GATEWAY, "worker_unavailable"),
-    }
+    .await
 }
 
 fn conversation_param(req: &Request) -> Option<String> {

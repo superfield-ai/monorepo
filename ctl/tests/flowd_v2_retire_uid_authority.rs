@@ -464,6 +464,7 @@ fn test_configuration_and_deployment_isolation() {
 
     // 3. validate_flowd_config
     let mut cfg = FlowdConfig {
+        step_runtime: Default::default(),
         docker_api: Default::default(),
         oci_registry: None,
         build_contexts: Default::default(),
@@ -494,6 +495,7 @@ fn test_configuration_and_deployment_isolation() {
         uid_authority: Default::default(),
         deployment_profile: Some("isolated_local".to_string()),
         profile: None,
+        closed_account: None,
         execution_profiles: vec![],
         authority_reserve: Default::default(),
         control_plane: Default::default(),

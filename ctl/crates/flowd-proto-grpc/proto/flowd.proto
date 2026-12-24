@@ -36,6 +36,16 @@ message ExecutionSpec {
   repeated CacheMount cache = 9;
   uint64 max_runtime_seconds = 10;
   ResourceLimits resources = 11;
+  // A registered workflow version to run in place of the pinned gate flow
+  // (flowd-workflow-registration-by-call). Empty runs the pin. A flowd that
+  // predates the field runs the pin too, so a caller compares the resolved
+  // manifest digest with the one it expects.
+  string workflow_version = 12;
+  // The trunk commit Sharp's trace measures this run's change from. Empty
+  // asks for no selection. A flowd that predates the field runs every step.
+  string selection_base_oid = 13;
+  // The caller's words for why this run runs everything. Empty selects.
+  string selection_force_full = 14;
 }
 
 // Session context carried for request correlation only.
@@ -51,7 +61,7 @@ message ServerInfo {
   string build_version = 2;
   string installation = 3;
   repeated string profiles = 4;
-  // Qualified install profile: "developer" or "protected" (daemon.md §9).
+  // Qualified install profile: "developer", "protected" or "protected-closed-account" (daemon.md §9).
   string install_profile = 5;
   // Supported workflow format_version values (workflow-version-envelope-wiring).
   // Absent from an older peer: reads as the legacy grammar only.
@@ -218,6 +228,10 @@ message ExecutionState {
   string source_oid = 13;
   string workflow_digest = 14;
   string receipt_json = 15;
+  // The attempt record's step_runs as JSON text. Empty when it holds none.
+  string step_runs_json = 16;
+  // The attempt record's selection as JSON text. Empty when the run asked for none.
+  string selection_json = 17;
 }
 
 message StepState {
@@ -381,6 +395,95 @@ message RevokeSessionResponse {
   ProtocolError error = 4;
 }
 
+// Register one workflow version of a project. The operator's policy names
+// the sessions that may. flowd stamps the session it admitted, so the request
+// carries no caller name.
+message RegisterWorkflowRequest {
+  string project_id = 1;
+  string name = 2;
+  // Repository path of the flow file, for the manifest.
+  string path = 3;
+  // `sha256:` of `file`. It is the version's name.
+  string digest = 4;
+  bytes file = 5;
+}
+
+message RegisterWorkflowResponse {
+  string version = 1;
+  // False when the version was registered before.
+  bool created = 2;
+  string registered_by = 3;
+  uint64 registered_at = 4;
+  repeated string step_ids = 5;
+}
+
+// The manifest digest a run of one registered version at one commit will
+// have. Nothing runs, and no repository is read.
+message ResolveWorkflowRequest {
+  string project_id = 1;
+  string version = 2;
+  string source_oid = 3;
+}
+
+message ResolveWorkflowResponse {
+  string manifest_digest = 1;
+  repeated string required_step_ids = 2;
+  string policy_version = 3;
+}
+
+// Ask flowd to answer a request with an earlier run's result
+// (flowd-reuse-receipt). The caller names no run and no fingerprint. An empty
+// receipt means the request must run, for the reasons in `rerun_because`.
+// flowd refuses this call by name today: reuse is in shadow only.
+message RequestReuseRequest {
+  string project_id = 1;
+  string source_oid = 2;
+  // A registered workflow version, or empty for the pinned gate flow.
+  string workflow_version = 3;
+  string idempotency_key = 4;
+}
+
+message RequestReuseResponse {
+  // A `flowd.reuse-receipt.v1`: `{"payload", "signature"}`.
+  string receipt_json = 1;
+  string manifest_digest = 2;
+  repeated string rerun_because = 3;
+}
+
+// The workflow versions a project registered, newest first. It needs what
+// registering needs: the action `workflow.register`, and a session the
+// operator's policy names.
+message ListWorkflowsRequest {
+  string project_id = 1;
+}
+
+message ListedWorkflow {
+  string name = 1;
+  string path = 2;
+  string version = 3;
+  string registered_by = 4;
+  uint64 registered_at = 5;
+  repeated string step_ids = 6;
+}
+
+message ListWorkflowsResponse {
+  repeated ListedWorkflow workflows = 1;
+  // True when older versions were left out.
+  bool more = 2;
+}
+
+// What flowd predicted in shadow about reusing earlier results
+// (flowd-reuse-receipt). Every check still runs. A prediction is a log line,
+// never evidence.
+message ReadReusePredictionsRequest {
+  string project_id = 1;
+}
+
+message ReadReusePredictionsResponse {
+  // One `forge_host::ReusePredictions`.
+  string predictions_json = 1;
+}
+
 service FlowdAdmin {
   rpc EnrollController(EnrollControllerRequest) returns (EnrollControllerResponse);
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
@@ -397,6 +500,11 @@ service Flowd {
   rpc CreateChildSession(CreateChildSessionRequest) returns (CreateChildSessionResponse);
   rpc RotateCredential(RotateCredentialRequest) returns (RotateCredentialResponse);
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
+  rpc RegisterWorkflow(RegisterWorkflowRequest) returns (RegisterWorkflowResponse);
+  rpc ResolveWorkflow(ResolveWorkflowRequest) returns (ResolveWorkflowResponse);
+  rpc RequestReuse(RequestReuseRequest) returns (RequestReuseResponse);
+  rpc ListWorkflows(ListWorkflowsRequest) returns (ListWorkflowsResponse);
+  rpc ReadReusePredictions(ReadReusePredictionsRequest) returns (ReadReusePredictionsResponse);
 }
 // ---------------------------------------------------------------------------
 // Context service (ctx-flowd-service, docs/contextctl/architecture.md §§2, 6, 7.1)

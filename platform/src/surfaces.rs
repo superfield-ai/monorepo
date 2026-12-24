@@ -243,35 +243,8 @@ fn refuse_with(status: u16, code: &str, detail: impl Into<String>) -> Answer {
     (status, json!({ "error": code, "detail": detail.into() }))
 }
 
-/// The JSON path of the first string that could carry executable or injected content, if any. Platform escapes
-/// every string it renders, so this is the second layer: such a spec is refused before it is stored.
-fn executable_content(v: &Value, path: &str) -> Option<String> {
-    match v {
-        Value::String(s) => {
-            let lower = s.to_ascii_lowercase();
-            let bad = s.contains('<')
-                || s.contains('>')
-                || s.contains("{{")
-                || s.contains("${")
-                || s.contains('`')
-                || s.chars().any(|c| c.is_control())
-                || ["javascript:", "vbscript:", "data:", "file:"]
-                    .iter()
-                    .any(|scheme| lower.contains(scheme));
-            bad.then(|| path.to_string())
-        }
-        Value::Array(a) => a
-            .iter()
-            .enumerate()
-            .find_map(|(i, x)| executable_content(x, &format!("{path}/{i}"))),
-        Value::Object(m) => m.iter().find_map(|(k, x)| {
-            // A key is a name in the contract. It carries no markup either.
-            executable_content(&Value::String(k.clone()), &format!("{path}/{k}"))
-                .or_else(|| executable_content(x, &format!("{path}/{k}")))
-        }),
-        _ => None,
-    }
-}
+// The rule is the library's, so that the forge's page documents keep the same one (`surface_text.rs`).
+use superfield_platform::surface_text::executable_content;
 
 fn walk_nodes<'a>(node: &'a Value, depth: usize, out: &mut Vec<(&'a Value, usize)>) {
     out.push((node, depth));
@@ -1483,6 +1456,7 @@ fn who(config: &Handles, c: &mut Connection, caller: &Value) -> Result<Who, Answ
                 tenant: tenant.clone(),
                 scopes,
                 dave: config.dave,
+                forge: config.forge,
                 projects,
             })?;
             Ok(Who {
@@ -1501,6 +1475,7 @@ fn who(config: &Handles, c: &mut Connection, caller: &Value) -> Result<Who, Answ
                 tenant: tenant.clone(),
                 scopes: Default::default(),
                 dave: false,
+                forge: false,
                 projects: Vec::new(),
             })?;
             Ok(Who {
@@ -1604,6 +1579,7 @@ async fn handle(config: &Config, op: &str, input: Value) -> Answer {
     };
     let config = Handles {
         dave: config.dave.is_some(),
+        forge: config.forge.is_some(),
         registry: config.registry.clone(),
         challenges: config.challenges.clone(),
         audit: config.audit.clone(),
@@ -2106,6 +2082,7 @@ fn audience_catalog(
             tenant: tenant.to_string(),
             scopes: session_scopes(),
             dave: config.dave,
+            forge: config.forge,
             projects: api_catalog::tenant_projects(c, tenant)?,
         }),
         "browser" => derive_catalog(&Policy {
@@ -2113,6 +2090,8 @@ fn audience_catalog(
             tenant: tenant.to_string(),
             scopes: Default::default(),
             dave: false,
+            // A generated surface shows no forge row to a browser yet, here and where a surface is served.
+            forge: false,
             projects: Vec::new(),
         }),
         _ => Err(refuse_with(422, "audience_not_servable", audience)),
@@ -2466,6 +2445,8 @@ fn action_op(config: &Handles, c: &mut Connection, input: &Value) -> Result<Answ
 /// The worker's handles a blocking step needs, cloned out of [`Config`] so the step owns them.
 struct Handles {
     dave: bool,
+    /// Whether the forge is on, so a member's catalog here is the one `GET /v1/catalog` gives.
+    forge: bool,
     registry: Option<Arc<crate::registry::Registry>>,
     challenges: Option<Arc<melt_auth::challenge::ChallengeStore>>,
     audit: Option<Arc<melt_data::audit::AuditLog>>,
