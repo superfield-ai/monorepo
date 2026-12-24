@@ -217,7 +217,7 @@ fn defeat_run_the_host_runner_writes_the_marker_when_projecting_a_trusted_tree()
 }
 
 fn launcher() -> PathBuf {
-    Path::new((&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()))
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())
         .join("scripts/sharp-check-sandbox")
 }
 

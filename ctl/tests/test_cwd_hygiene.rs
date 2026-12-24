@@ -115,7 +115,7 @@ fn the_detector_flags_the_original_race_and_accepts_the_fix() {
     assert_eq!(hits[0].1, "docs/technical/multimaster-forge.md");
 
     let fixed = r#"
-        let doc_path = Path::new((&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())).join("docs/technical/multimaster-forge.md");
+        let doc_path = Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("docs/technical/multimaster-forge.md");
         let doc = std::fs::read_to_string(&doc_path).unwrap();
         let scratch = Path::new("feature/x");
         let abs = std::fs::read_to_string("/etc/hostname");

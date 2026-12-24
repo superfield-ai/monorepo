@@ -120,7 +120,7 @@ pub struct Scenario {
 
 /// Root of the Rust scenario corpus.
 fn scenarios_root() -> PathBuf {
-    Path::new((&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak())).join("tests/scenarios")
+    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap().leak()).join("tests/scenarios")
 }
 
 /// Walk `tests/scenarios/*/rust/*/meta.yaml` and return every loadable

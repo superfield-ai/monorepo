@@ -106,7 +106,7 @@ impl Host {
     }
 
     fn melt(&self, verb: &str) -> (i32, String) {
-        let mut cmd = Command::new((&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak()));
+        let mut cmd = Command::new(&*std::env::var("CARGO_BIN_EXE_melt").unwrap().leak());
         cmd.arg("deploy");
         if verb != "deploy" {
             cmd.arg(verb);
