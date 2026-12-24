@@ -214,7 +214,7 @@ type Shared = Arc<Mutex<Entry>>;
 // Status: implemented, compile only, untested. Off without the flag: `One` is the adapter as it was.
 enum Flowd {
     One(Arc<dyn FlowdClient>),
-    PerProject(crate::project_sessions::ProjectClients),
+    PerProject(Box<crate::project_sessions::ProjectClients>),
 }
 
 /// The actions a project's child session holds: begin and step an attempt, read it, cancel it.
@@ -248,7 +248,7 @@ impl Adapter {
     ) -> Arc<Adapter> {
         let clients = crate::project_sessions::ProjectClients::new(parent, &CHILD_ACTIONS);
         Arc::new(Adapter {
-            client: Flowd::PerProject(clients),
+            client: Flowd::PerProject(Box::new(clients)),
             state_dir,
             ops: Mutex::new(HashMap::new()),
             busy_retry: BUSY_RETRY,

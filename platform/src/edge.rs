@@ -151,16 +151,6 @@ fn authorized(req: &Request, token: &str) -> bool {
         .is_some_and(|candidate| token_matches(candidate, token))
 }
 
-/// Authentication for the whole edge.
-///
-/// - `/health`, the discovery document at `/.well-known/superfield-agent.json`, the bootstrap page at `/`,
-///   `POST /v1/pairings`, and a pairing page at `/<address>` are open. None of them carries a credential.
-/// - `/v1/tokens` takes the bootstrap token and nothing else. That token can mint credentials and can do no
-///   other thing: it cannot create a repository or touch Git.
-/// - Everything else needs a `melt-auth` ES256 token that melt-http's one bearer check (`bearer_auth`) accepts
-///   through the `Authenticator`: not expired, not revoked, not delegated, and not a twin's. A revoked token gets
-///   the same 401 as a forged one. A revocation store the edge cannot reach answers 503. The handler then checks
-///   its scope.
 /// Add `next` and `guide` to the successful JSON replies of the calls `next::after_edge_success` names (forge prototype
 /// plan, owner decision 16). It does nothing while the forge is off, so no reply of the product changes. A reply it
 /// cannot read whole, or that is no JSON object, passes as it is.
@@ -226,6 +216,16 @@ fn next_steps_layer(forge: bool) -> Middleware {
     })
 }
 
+/// Authentication for the whole edge.
+///
+/// - `/health`, the discovery document at `/.well-known/superfield-agent.json`, the bootstrap page at `/`,
+///   `POST /v1/pairings`, and a pairing page at `/<address>` are open. None of them carries a credential.
+/// - `/v1/tokens` takes the bootstrap token and nothing else. That token can mint credentials and can do no
+///   other thing: it cannot create a repository or touch Git.
+/// - Everything else needs a `melt-auth` ES256 token that melt-http's one bearer check (`bearer_auth`) accepts
+///   through the `Authenticator`: not expired, not revoked, not delegated, and not a twin's. A revoked token gets
+///   the same 401 as a forged one. A revocation store the edge cannot reach answers 503. The handler then checks
+///   its scope.
 pub fn auth_layer(
     bootstrap: &str,
     authenticator: Arc<Authenticator>,

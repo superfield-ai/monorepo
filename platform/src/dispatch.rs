@@ -216,8 +216,11 @@ pub struct Dispatcher {
     prototype_unprotected_projects: Arc<Vec<String>>,
     /// PROTOTYPE ONLY: the same question for a project that is in no list, such as one that got its plan service after
     /// this worker started (owner decision 21). The forge's configuration answers it.
-    prototype_unprotected_rule: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    prototype_unprotected_rule: Option<UnprotectedRule>,
 }
+
+/// Says whether a project takes a developer receipt (PROTOTYPE ONLY, `prototype_unprotected_rule`).
+type UnprotectedRule = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// One record joined with its request, as a step reads it.
 struct Row {

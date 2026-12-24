@@ -143,16 +143,19 @@ fn query(req: &Request, name: &str) -> Option<Option<String>> {
 }
 
 /// The path parameters of `op`, by name. `:id` is the project.
-fn path_params(op: &ForgeOp, req: &Request) -> Result<Map<String, Value>, Response> {
+fn path_params(op: &ForgeOp, req: &Request) -> Result<Map<String, Value>, Box<Response>> {
     let mut out = Map::new();
     for name in op.path.split('/').filter_map(|seg| seg.strip_prefix(':')) {
         let value = req.param(name).and_then(decode);
         let Some(value) = value else {
-            return Err(dave::refuse(StatusCode::BAD_REQUEST, "invalid_path"));
+            return Err(Box::new(dave::refuse(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+            )));
         };
         if name == "id" {
             if uuid_shape(&value).is_none() {
-                return Err(dave::refuse(StatusCode::NOT_FOUND, "not_found"));
+                return Err(Box::new(dave::refuse(StatusCode::NOT_FOUND, "not_found")));
             }
             out.insert("project".into(), value.to_ascii_lowercase().into());
         } else {
@@ -179,7 +182,7 @@ async fn read(api: Arc<Api>, op: &'static ForgeOp, req: Request) -> Response {
     }
     let mut input = match path_params(op, &req) {
         Ok(p) => p,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     input.insert("caller".into(), caller_json(&caller));
     let bad = |code| dave::refuse(StatusCode::BAD_REQUEST, code);
@@ -246,7 +249,7 @@ async fn command(api: Arc<Api>, op: &'static ForgeOp, req: Request) -> Response 
     };
     let mut input = match path_params(op, &req) {
         Ok(p) => p,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     let trace = dave::trace_of(&req);
     let Some(body) = dave::body_json(req, MAX_BODY).await else {

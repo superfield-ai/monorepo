@@ -240,7 +240,7 @@ impl AttemptEngine {
             .filter_map(|bytes| serde_json::from_slice::<ShadowRecord>(&bytes).ok())
             .filter(|r| r.project_id == project_id)
             .collect();
-        records.sort_by(|a, b| b.decided_at.cmp(&a.decided_at));
+        records.sort_by_key(|r| std::cmp::Reverse(r.decided_at));
         records
     }
 

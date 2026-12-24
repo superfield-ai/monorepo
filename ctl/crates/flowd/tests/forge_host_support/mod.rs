@@ -195,7 +195,7 @@ impl Install {
         let project = projects[PROJECT].clone();
         let durable = Arc::new(
             DurableStore::create_or_open(
-                &self.dir.path().join("durable"),
+                self.dir.path().join("durable"),
                 INSTALLATION,
                 DurableConfig::default(),
             )

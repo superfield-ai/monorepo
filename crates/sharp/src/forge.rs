@@ -569,7 +569,7 @@ fn refusal(report: &land::GateReport, trunk_fails: bool) -> String {
     // `tsc` prints `<file>(3,7): error TS2554: ...` on stdout.
     for line in report.stdout.iter().flat_map(|s| s.lines()) {
         if line.contains("): error TS") {
-            why.push_str("\n");
+            why.push('\n');
             why.push_str(line.trim());
         }
     }

@@ -108,7 +108,7 @@ fn clone_once(store: &Path, build: &Path) -> Result<(), Reflink> {
 /// The length of a regular, non-empty file.
 fn regular_len(file: &File) -> io::Result<Option<u64>> {
     let m = file.metadata()?;
-    Ok((m.is_file() && m.len() > 0).then(|| m.len()))
+    Ok((m.is_file() && m.len() > 0).then_some(m.len()))
 }
 
 /// A stored file to clone: the first of at least one block, else any that is not empty. Links are not followed.

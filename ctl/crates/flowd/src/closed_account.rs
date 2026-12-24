@@ -123,6 +123,19 @@ pub struct HandedKey {
     started_dumpable: libc::c_int,
 }
 
+/// Remove the three variables systemd set for this process, so a child that is flowd again takes no descriptor
+/// from them.
+///
+/// `tests-never-mutate-process-env`: allowed past the `std::env::remove_var` ban in `clippy.toml` for the reason
+/// its other callers are. [`take_handed_key`] is the first call of flowd's `main`, so no second thread exists that
+/// could read the environment while it changes.
+#[allow(clippy::disallowed_methods)]
+fn forget_listen_variables() {
+    for name in ["LISTEN_FDNAMES", "LISTEN_PID", "LISTEN_FDS"] {
+        std::env::remove_var(name);
+    }
+}
+
 /// Take the key descriptor, and seal this process first. Call it before anything else opens a file.
 ///
 /// `Ok(None)` when systemd handed over no descriptor of this name: every other start is as it was.
@@ -149,9 +162,7 @@ pub fn take_handed_key() -> Result<Option<HandedKey>, String> {
             "key_custody: systemd must hand this process exactly one descriptor, named {KEY_FD_NAME}"
         ));
     }
-    for name in ["LISTEN_FDNAMES", "LISTEN_PID", "LISTEN_FDS"] {
-        std::env::remove_var(name);
-    }
+    forget_listen_variables();
     // SAFETY: descriptor 3 is the one systemd passed (`sd_listen_fds(3)`). `fcntl` proves it is open, and nothing
     // else in this process owns it.
     let file = unsafe {
@@ -200,7 +211,7 @@ impl HandedKey {
 
 fn key_from_seed(seed: &[u8; 32], issuer: &str) -> Result<ReceiptKey, String> {
     let unnamed = ReceiptKey::from_seed(seed, "", issuer)?;
-    let id = crate::receipt::derive_key_id(unnamed.public_key_bytes().as_ref());
+    let id = crate::receipt::derive_key_id(unnamed.public_key_bytes());
     ReceiptKey::from_seed(seed, id, issuer)
 }
 

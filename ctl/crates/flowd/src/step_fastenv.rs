@@ -36,6 +36,8 @@ use crate::execution::{AttemptStepRuntime, StepRun};
 use crate::profile_limits::RuntimeCapabilities;
 
 /// `step_runtime:` in flowd's config. Absent is Docker, as before.
+// One value per flowd, read once from its config; the size gap between the variants is on no hot path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StepRuntimeConfig {

@@ -727,7 +727,7 @@ impl Forge {
     /// The repository a project's tickets are about. The configuration names it, and it must still be the project's.
     fn ticket_repository(&self, project: &ProjectRef) -> Result<RepoRef, Answer> {
         let name = self.ticket_repository_name(project).map_err(refusal)?;
-        if !self.repositories(project)?.iter().any(|r| *r == name) {
+        if !self.repositories(project)?.contains(&name) {
             return Err(dave::fail(409, "forge_ticket_repository_not_in_project"));
         }
         Ok(RepoRef {
@@ -1968,18 +1968,15 @@ impl Forge {
         let by = Command::new(member, text(input, "key")).map_err(refusal)?;
         let ticket = text(input, "ticket");
         // What is not built refuses before anything is recorded.
-        match op {
-            "tickets.apply_template" => {
-                return Err((
-                    501,
-                    json!({
-                        "error": "forge_ticket_templates_unbuilt", "owner": "platform",
-                        "waits_on": "platform-forge-tickets",
-                        "detail": "no project stores a template, and every ticket is checked against the default one",
-                    }),
-                ))
-            }
-            _ => {}
+        if op == "tickets.apply_template" {
+            return Err((
+                501,
+                json!({
+                    "error": "forge_ticket_templates_unbuilt", "owner": "platform",
+                    "waits_on": "platform-forge-tickets",
+                    "detail": "no project stores a template, and every ticket is checked against the default one",
+                }),
+            ));
         }
         let plan = self.plan(project).map_err(refusal)?;
         let at = |revision| TicketAt {

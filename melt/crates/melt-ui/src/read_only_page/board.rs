@@ -148,6 +148,9 @@ pub struct BoardTable {
     pub rows: Result<Vec<Row>, String>,
 }
 
+/// The rows of a table part, and where each asked column is in a row.
+type PlacedRows = (Vec<Row>, Vec<Option<usize>>);
+
 /// What a board is drawn from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardContent {
@@ -691,12 +694,12 @@ impl ReadOnlyBoard {
                 format!("{n} more not shown. An agent reads them with {op}."),
             )
         };
-        let of_topic = |topic: &str| -> Result<Vec<&BoardEntryRow>, Node> {
+        let of_topic = |topic: &str| -> Result<Vec<&BoardEntryRow>, Box<Node>> {
             match &content.entries {
-                Err(why) => Err(banner(
+                Err(why) => Err(Box::new(banner(
                     Tone::Error,
                     format!("Unavailable: {}", printable(why, usize::MAX)),
-                )),
+                ))),
                 Ok(entries) => Ok(entries.iter().filter(|e| e.topic == topic).collect()),
             }
         };
@@ -722,7 +725,7 @@ impl ReadOnlyBoard {
                 }
                 Part::Text(text) => nodes.push(banner(Tone::Info, text)),
                 Part::Badge(topic) => match of_topic(&topic) {
-                    Err(node) => nodes.push(node),
+                    Err(node) => nodes.push(*node),
                     Ok(found) => match found.first() {
                         None => nodes.push(none(&topic)),
                         Some(e) => nodes.push(Node::Status {
@@ -732,7 +735,7 @@ impl ReadOnlyBoard {
                     },
                 },
                 Part::KeyValue(topic) => match of_topic(&topic) {
-                    Err(node) => nodes.push(node),
+                    Err(node) => nodes.push(*node),
                     Ok(found) if found.is_empty() => nodes.push(none(&topic)),
                     Ok(found) => {
                         let mut entries: Vec<Entry> = Vec::new();
@@ -754,7 +757,7 @@ impl ReadOnlyBoard {
                     }
                 },
                 Part::List(topic) => match of_topic(&topic) {
-                    Err(node) => nodes.push(node),
+                    Err(node) => nodes.push(*node),
                     Ok(found) if found.is_empty() => nodes.push(none(&topic)),
                     Ok(found) => {
                         let more = found.len().saturating_sub(MAX_BOARD_ROWS);
@@ -773,7 +776,7 @@ impl ReadOnlyBoard {
                     }
                 },
                 Part::Timeline(topic) => match of_topic(&topic) {
-                    Err(node) => nodes.push(node),
+                    Err(node) => nodes.push(*node),
                     Ok(found) if found.is_empty() => nodes.push(none(&topic)),
                     Ok(found) => {
                         let more = found.len().saturating_sub(MAX_BOARD_ROWS);
@@ -801,47 +804,46 @@ impl ReadOnlyBoard {
                             .map_or(name.to_string(), |f| f.label.to_string())
                     };
                     // The rows of the entity, and where each asked column is in a row.
-                    let rows: Option<Result<(Vec<Row>, Vec<Option<usize>>), String>> =
-                        if entity == BOARD_ENTRY.name {
-                            Some(content.entries.clone().map(|entries| {
-                                let fields: Vec<&str> =
-                                    BOARD_ENTRY.fields.iter().map(|f| f.name).collect();
-                                let rows = entries
+                    let rows: Option<Result<PlacedRows, String>> = if entity == BOARD_ENTRY.name {
+                        Some(content.entries.clone().map(|entries| {
+                            let fields: Vec<&str> =
+                                BOARD_ENTRY.fields.iter().map(|f| f.name).collect();
+                            let rows = entries
+                                .iter()
+                                .map(|e| Row {
+                                    id: e.id.clone(),
+                                    cells: vec![
+                                        e.id.clone(),
+                                        e.at.clone(),
+                                        e.actor.clone(),
+                                        e.topic.clone(),
+                                        e.title.clone(),
+                                        e.detail.clone(),
+                                        tone_name(e.state).to_string(),
+                                    ],
+                                })
+                                .collect();
+                            (
+                                rows,
+                                columns
                                     .iter()
-                                    .map(|e| Row {
-                                        id: e.id.clone(),
-                                        cells: vec![
-                                            e.id.clone(),
-                                            e.at.clone(),
-                                            e.actor.clone(),
-                                            e.topic.clone(),
-                                            e.title.clone(),
-                                            e.detail.clone(),
-                                            tone_name(e.state).to_string(),
-                                        ],
-                                    })
-                                    .collect();
+                                    .map(|c| fields.iter().position(|f| f == c))
+                                    .collect(),
+                            )
+                        }))
+                    } else {
+                        content.tables.iter().find(|t| t.entity == entity).map(|t| {
+                            t.rows.clone().map(|rows| {
                                 (
                                     rows,
                                     columns
                                         .iter()
-                                        .map(|c| fields.iter().position(|f| f == c))
+                                        .map(|c| t.fields.iter().position(|f| f == c))
                                         .collect(),
                                 )
-                            }))
-                        } else {
-                            content.tables.iter().find(|t| t.entity == entity).map(|t| {
-                                t.rows.clone().map(|rows| {
-                                    (
-                                        rows,
-                                        columns
-                                            .iter()
-                                            .map(|c| t.fields.iter().position(|f| f == c))
-                                            .collect(),
-                                    )
-                                })
                             })
-                        };
+                        })
+                    };
                     match rows {
                         None => nodes.push(banner(Tone::Warning, "Not read".to_string())),
                         Some(Err(why)) => nodes.push(banner(

@@ -488,14 +488,17 @@ pub struct QueuePlace {
     pub waits_for: Option<String>,
 }
 
+/// The other ticket and one path both write. Then the tickets that could not be compared.
+pub type TicketOverlaps = (Vec<(String, String)>, Vec<String>);
+
 /// What the ticket page shows. Each field is one read's answer.
 #[derive(Debug, Clone)]
 pub struct TicketRows {
     pub detail: Answer<TicketDetail>,
     /// `None` inside: the ticket is not in the queue.
     pub place: Answer<Option<QueuePlace>>,
-    /// The other ticket and one path both write. Then the tickets that could not be compared.
-    pub overlaps: Answer<(Vec<(String, String)>, Vec<String>)>,
+    /// The tickets this one overlaps ([`TicketOverlaps`]).
+    pub overlaps: Answer<TicketOverlaps>,
 }
 
 impl TicketRows {
