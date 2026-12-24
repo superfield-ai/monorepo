@@ -180,6 +180,9 @@ pub(crate) fn refusal(e: ForgeError) -> Answer {
                 | "forge_no_protected_green"
                 | "forge_no_interrupted_landing"
                 | "forge_no_common_ancestor"
+                | "forge_selection_measured_from_another_trunk"
+                | "forge_check_selection_is_off"
+                | "forge_selection_trace_missing"
                 | "forge_candidate_not_on_superfield_remote" => (409, detail, false),
                 "forge_unknown_workflow" => (404, detail, false),
                 "forge_invalid_workflow" => (422, clip(&detail, 300), false),
