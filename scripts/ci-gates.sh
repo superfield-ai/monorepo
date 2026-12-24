@@ -196,7 +196,7 @@ wham_excludes=()
 for wham_pkg in "${wham_packages[@]}"; do wham_excludes+=(--exclude "$wham_pkg"); done
 
 # The run ledger (scripts/ci-waste.sh, ci-run-ledger-and-waste-report): a host run appends one line per step when it ends.
-# A run in the CI image is recorded by scripts/ci-image-hand-run.sh. CI_LEDGER=off records nothing. A gate script that a
+# A run in the CI image is recorded by scripts/ci-image-hand-run.sh. scripts/host-run.sh runs on the host. CI_LEDGER=off records nothing. A gate script that a
 # step runs is part of that step, so it records nothing of its own.
 ledger=""
 if [ "${CI_LEDGER:-on}" != off ] && [ -f scripts/ci-waste.sh ]; then
@@ -667,6 +667,8 @@ if step "ci gate order" check; then
   # The run ledger and the waste report, with their defeat runs (ci-run-ledger-and-waste-report).
   check bash tests/ci-waste-selftest.sh
   check bash tests/ci-image-hand-run-logs-selftest.sh
+  # A gate by hand runs on the host, not in a container (owner decision, 24 December 2026).
+  check bash tests/host-run-selftest.sh
   # Result reuse on an identical tree: proofs, their keys, and the defeat run (gate-steps-reuse-proofs-for-identical-trees).
   check bash tests/gate-proof-selftest.sh
   # The gate helper and the batch script, each with a defeat run (gate-batches-and-helper-in-repo). The batch script's

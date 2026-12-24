@@ -44,12 +44,14 @@ Two refusals hold a docs change to its lane. `CI_DOCS_GUARD=off` turns both off.
 
 Some Rust tests read a document and compare a statement in it with code. A docs lane with no cargo skips them. The doc-facts check, `scripts/check-doc-facts.sh`, checks such statements with no build. It keeps one row for each reader. `mirrored` means the check compares the same statements without a build. `code-lane` means the Rust test is the only check. That test runs when a code change next reaches its package, and at the release gate. So a document edit can break a `code-lane` reader unseen until then. `bash scripts/check-doc-facts.sh --list` prints the rows. The check fails when a reader has no row, or a row has no reader. Every mode of `scripts/ci-gates.sh` runs it. In force. Feature: `ci-docs-lane-without-cargo-and-docs-only-refusals`.
 
+Every gate by hand runs on the host, with no container. See "Local gates run on the host, decided 24 December 2026" in section 4 of [the strategy](../engineering-strategy.md).
+
 ## Tree proofs
 
 A passing check records a proof of the exact tree and toolchain it ran on. A later run on the same tree ends that check `reused` and prints the run that passed. In force. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`. `scripts/gate-proofs.py` writes and reads the proofs. They are kept in `~/tmp/monorepo-gate-proofs/`.
 
-- **In the CI image.** A step of `scripts/ci-gates.sh` run through `scripts/ci-image-hand-run.sh` is keyed by tree, image id and step ("Result reuse on an identical tree is on" in [the strategy](../engineering-strategy.md)).
-- **On the host.** A step of a host run is keyed by tree, host toolchain id and step. The toolchain id covers the versions of rustc, cargo and the other tools the steps run. `CI_HOST_PROOFS=off` turns this off.
+- **In the CI image (no local gate runs there since 24 December 2026).** A step of `scripts/ci-gates.sh` run through `scripts/ci-image-hand-run.sh` is keyed by tree, image id and step ("Result reuse on an identical tree is on" in [the strategy](../engineering-strategy.md)).
+- **On the host.** A step of a host run is keyed by tree, host toolchain id and step. The toolchain id covers the versions of rustc, cargo and the other tools the steps run. A package job run through `scripts/host-run.sh` keys its binaries on the same id. `CI_HOST_PROOFS=off` turns step proofs off.
 - **Per test binary.** A package job writes one proof for each test binary that printed `test result: ok` with at least one executed test. This holds for `cargo test` and for nextest. A pass under one runner is never reused under the other.
 
 Every doubt runs the check:
@@ -67,12 +69,12 @@ forgectl's own reuse across different trees stays in shadow mode ("Per-check evi
 
 A rerun after a failure starts only the checks that have no pass. In force for `scripts/gate-packages.sh`. Feature: `ci-tree-proofs-failed-only-reruns-and-closure-selection`.
 
-- Run the job again with the same packages. The tree and the CI image must be the same.
+- Run the job again with the same packages. The tree and the host toolchain must be the same.
 - The rerun is one invocation for the non-ctl packages and one for ctl's, never one per package.
 - With `cargo test`, a target filter picks binaries by name across every package of the run. Where a filter would start a binary that has a pass, the rerun starts every binary of the package that holds the one with no pass. A package with only passes stays out.
 - With nextest, the rerun starts exactly the binaries with no pass.
 - The evidence line names the whole selection in `packages=`. It counts the reused binaries in `reused=`.
-- A CI image that changes during a job that reused a pass makes the result void.
+- A host toolchain that changes during a job that reused a pass makes the result void.
 
 `CI_RERUN_FAILED_ONLY=off` starts every test binary of the job.
 
@@ -89,7 +91,7 @@ The inputs of a test binary are:
 - the files of its package and of every package it depends on, tests included;
 - the files those packages embed, and the `reads` and `scans` paths they declare;
 - the global inputs, such as `Cargo.lock` and `ci/`;
-- the CI image, the runner and the skip args.
+- the host toolchain, the runner and the skip args.
 
 The selector and the document globs come from trunk, so a branch cannot shrink the list. A binary whose inputs cannot be told always starts on a new tree. `CI_CLOSURE_SELECT=off` reuses passes of the same tree only.
 
