@@ -9,7 +9,9 @@
 //! the three `ccsd-ctl` recordings when `artifacts sbom` gained `--name` and
 //! `--version` (`ccsd-release-artifacts-cover-the-melt-program`) and again when
 //! `install` gained its program flags and `check-program`
-//! (`ccsd-hardened-install-check-covers-the-melt-program`).
+//! (`ccsd-hardened-install-check-covers-the-melt-program`), and again when
+//! `install plan` gained its socket flags and `--audit-shipper-arg`
+//! (`ccsd-install-plan-prints-every-service-step`).
 //!
 //! `data/program_surface/unit_tests.txt` is the unit test list
 //! `cargo test -p ccsd-core --bins -- --list` printed before the move, one
