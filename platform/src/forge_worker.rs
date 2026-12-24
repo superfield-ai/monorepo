@@ -120,7 +120,9 @@ pub async fn worker_op(config: &Config, forge: &Arc<ForgeConfig>, mut call: Call
                 if op != "page" {
                     let known = crate::next::Known {
                         project: input["project"].as_str(),
-                        ticket: input["ticket"].as_str().or(input["body"]["ticket"].as_str()),
+                        ticket: input["ticket"]
+                            .as_str()
+                            .or(input["body"]["ticket"].as_str()),
                         tenant: input["owner"].as_str(),
                         repository: input["name"].as_str(),
                     };
@@ -487,12 +489,14 @@ fn prediction_json(run: &PredictedRun) -> Value {
 /// counts what flowd logged and decides nothing from it.
 fn memory_log_json(p: &ci_memory::Predictions) -> Value {
     let t = p.totals();
-    let sample = |s: &ci_memory::SampleState| json!({
-        "comparisons": s.comparisons, "hits": s.hits, "misses": s.misses,
-        "first_at": s.first_at, "last_at": s.last_at,
-        "clean_days": format!("{:.2}", s.clean_secs as f64 / 86_400.0), "days_asked": 14,
-        "saved_seconds": s.hit_millis / 1000,
-    });
+    let sample = |s: &ci_memory::SampleState| {
+        json!({
+            "comparisons": s.comparisons, "hits": s.hits, "misses": s.misses,
+            "first_at": s.first_at, "last_at": s.last_at,
+            "clean_days": format!("{:.2}", s.clean_secs as f64 / 86_400.0), "days_asked": 14,
+            "saved_seconds": s.hit_millis / 1000,
+        })
+    };
     let approval = p.approval.as_ref().map(|a| json!({
         "enforced": a.enforced,
         "rule": "A reuse counts only after a shadow sample of at least 14 days with no miss and the owner's approval of that sample, written in flowd's policy. Until then every check runs.",
@@ -953,14 +957,16 @@ impl Forge {
             "workflows.read" => {
                 let digest = WorkflowDigest::parse(text(input, "digest"))
                     .ok_or_else(|| dave::fail(400, "invalid_workflow_version"))?;
-                let held = self.plan(project)
+                let held = self
+                    .plan(project)
                     .and_then(|plan| WorkflowRegistry::read(plan.as_ref(), project, &digest))
                     .map_err(refusal)?;
                 json!({ "workflow": workflow_json(&held) })
             }
             "ci.memory" => self.memory(who, project, ticket)?,
             "ci.memory_log" => {
-                let predictions = self.plan(project)
+                let predictions = self
+                    .plan(project)
                     .and_then(|plan| plan.predictions(project))
                     .map_err(refusal)?;
                 memory_log_json(&predictions)
@@ -971,7 +977,8 @@ impl Forge {
                 json!({ "tickets": rows, "next": list.next })
             }
             "tickets.read" => {
-                let detail = self.plan(project)
+                let detail = self
+                    .plan(project)
                     .and_then(|plan| plan.detail(project, ticket))
                     .map_err(refusal)?;
                 let mut doc = ticket_json(&detail.ticket);
@@ -991,7 +998,8 @@ impl Forge {
             }
             "tickets.write_set" => {
                 let repo = self.ticket_repository(project)?;
-                let ticket = self.plan(project)
+                let ticket = self
+                    .plan(project)
                     .and_then(|plan| PlanStore::read(plan.as_ref(), project, ticket))
                     .map_err(refusal)?;
                 let (base, head, set) = self.write_set(&repo, &ticket.branch).map_err(refusal)?;
@@ -1030,14 +1038,18 @@ impl Forge {
                 json!({ "policy": policy_json(policy), "entries": rows, "next": list.next })
             }
             "queue.candidate" => {
-                let found = self.plan(project)
+                let found = self
+                    .plan(project)
                     .and_then(|plan| plan.candidate(project, ticket))
                     .map_err(refusal)?;
                 // ctl's verdict is what ctl recorded. It is not a green: only a protected receipt makes one.
                 match found {
                     // No candidate is not a refusal. The agent is told why, and what makes one.
                     None => {
-                        let line = self.plan(project).and_then(|plan| plan.line(project)).map_err(refusal)?;
+                        let line = self
+                            .plan(project)
+                            .and_then(|plan| plan.line(project))
+                            .map_err(refusal)?;
                         let at = line.iter().position(|e| e.ticket == ticket);
                         let why = match at {
                             Some(0) => "The ticket is at the head of the line. The queue composes its candidate within about 30 seconds, then runs the landing workflow on it. Read this again.".to_string(),
@@ -1466,8 +1478,12 @@ impl Forge {
                 view,
                 requested_by: row[9].clone(),
                 operation: row[10].clone(),
-                ran: row[11].as_deref().and_then(|text| serde_json::from_str(text).ok()),
-                selection: row[12].as_deref().and_then(|text| serde_json::from_str(text).ok()),
+                ran: row[11]
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok()),
+                selection: row[12]
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok()),
             });
         }
         let next = out
@@ -1509,7 +1525,8 @@ impl Forge {
         if row.commit_oid != commit_oid {
             return Err(no_green("run_of_another_commit"));
         }
-        let resolved = self.plan(project)
+        let resolved = self
+            .plan(project)
             .and_then(|plan| plan.resolve(project, &workflow, commit_oid))
             .map_err(refusal)?;
         ProtectedGreen::prove(
@@ -1636,7 +1653,9 @@ impl Forge {
         // A run that left checks out is green only against the trunk its trace was measured from, and only while
         // the project still selects (owner decision 24). Any doubt about the trace refuses.
         if let Some(selection) = self.selection_of(project, &b.request_id)? {
-            let refuse = |code: &'static str, detail: &'static str| Err(refusal(ForgeError::failed(code, detail)));
+            let refuse = |code: &'static str, detail: &'static str| {
+                Err(refusal(ForgeError::failed(code, detail)))
+            };
             match selection.mode.as_str() {
                 "everything" => {}
                 "selected" if selection.base_oid != candidate.trunk_oid => {
@@ -1645,7 +1664,11 @@ impl Forge {
                         "this run selected its checks against another trunk commit than the candidate's. Run the landing workflow on the candidate again",
                     );
                 }
-                "selected" if !self.config.prototype_selects_checks(&project.project.to_string()) => {
+                "selected"
+                    if !self
+                        .config
+                        .prototype_selects_checks(&project.project.to_string()) =>
+                {
                     return refuse(
                         "forge_check_selection_is_off",
                         "this run left checks out, and the project has turned check selection off since. Run the landing workflow on the candidate again",
@@ -1687,7 +1710,11 @@ impl Forge {
     // Status: prototype, compile only. Ran on the forge demo, no test.
     /// What the run `request_id` of this project asked of Sharp's trace, and what the stored trace says. `None` for a
     /// run that asked for no selection.
-    fn selection_of(&self, project: &ProjectRef, request_id: &str) -> Result<Option<RunSelection>, Answer> {
+    fn selection_of(
+        &self,
+        project: &ProjectRef,
+        request_id: &str,
+    ) -> Result<Option<RunSelection>, Answer> {
         let r = self
             .connection()?
             .query(
@@ -1913,8 +1940,13 @@ impl Forge {
                 install_profile: text(&d, "receipt_install_profile").to_string(),
                 // A row that does not say is shown as unprotected: the page never claims more than the record.
                 unprotected: d["unprotected"].as_bool().unwrap_or(true),
-                selection: match (d["selection"]["mode"].as_str(), d["selection"]["trace_digest"].as_str()) {
-                    (Some("selected"), Some(digest)) => format!("SELECTED by trace {}", clip(digest, 19)),
+                selection: match (
+                    d["selection"]["mode"].as_str(),
+                    d["selection"]["trace_digest"].as_str(),
+                ) {
+                    (Some("selected"), Some(digest)) => {
+                        format!("SELECTED by trace {}", clip(digest, 19))
+                    }
                     (Some(mode), _) => mode.to_string(),
                     (None, _) => String::new(),
                 },
@@ -2108,7 +2140,8 @@ impl Forge {
                 let b: LandingWorkflowBody = body(input)?;
                 let digest = WorkflowDigest::parse(&b.workflow_version)
                     .ok_or_else(|| dave::fail(400, "invalid_workflow_version"))?;
-                let held = WorkflowRegistry::read(plan.as_ref(), project, &digest).map_err(refusal)?;
+                let held =
+                    WorkflowRegistry::read(plan.as_ref(), project, &digest).map_err(refusal)?;
                 self.record(op, &by, project, input)?;
                 self.config
                     .set_landing_workflow(project, &digest)
@@ -2150,9 +2183,7 @@ impl Forge {
         let (project, _) = self.project(who, text(input, "project"))?;
         let id = text(input, "ticket");
         let plan = self.plan(&project);
-        let detail = plan
-            .clone()
-            .and_then(|plan| plan.detail(&project, id));
+        let detail = plan.clone().and_then(|plan| plan.detail(&project, id));
         let unknown = |e: &ForgeError| match e {
             ForgeError::Refused { status, code, .. } => *status == 404 || code == "unknown_ticket",
             _ => false,
@@ -2160,12 +2191,20 @@ impl Forge {
         if detail.as_ref().is_err_and(unknown) {
             return Err(dave::not_found());
         }
-        let place = plan.and_then(|plan| plan.line(&project)).map(|line: Vec<QueueEntry>| {
-            let of = line.len();
-            line.into_iter().enumerate().find(|(_, e)| e.ticket == id).map(|(i, e)| {
-                pages::QueuePlace { position: i + 1, of, head_oid: e.head_oid, waits_for: e.waits_for }
-            })
-        });
+        let place = plan
+            .and_then(|plan| plan.line(&project))
+            .map(|line: Vec<QueueEntry>| {
+                let of = line.len();
+                line.into_iter()
+                    .enumerate()
+                    .find(|(_, e)| e.ticket == id)
+                    .map(|(i, e)| pages::QueuePlace {
+                        position: i + 1,
+                        of,
+                        head_oid: e.head_oid,
+                        waits_for: e.waits_for,
+                    })
+            });
         let overlaps = match self.overlaps(&project, id) {
             Ok(doc) => {
                 let mut found = Vec::new();
@@ -2185,7 +2224,10 @@ impl Forge {
             }
             Err((_, why)) => Err(ForgeError::failed(
                 "forge_overlaps_unavailable",
-                why["detail"].as_str().or(why["error"].as_str()).unwrap_or("the comparison failed"),
+                why["detail"]
+                    .as_str()
+                    .or(why["error"].as_str())
+                    .unwrap_or("the comparison failed"),
             )),
         };
         let rows = pages::TicketRows {
@@ -2294,7 +2336,8 @@ impl Forge {
                 rows.tickets = Some(shown(&mut nav, "more tickets", "after", list));
             }
             _ => {
-                let line = self.plan(&project)
+                let line = self
+                    .plan(&project)
                     .and_then(|plan| plan.line(&project))
                     .and_then(|line: Vec<QueueEntry>| {
                         page_of(line, after, MAX_ROWS, |e| &e.ticket)
@@ -2404,11 +2447,17 @@ impl Forge {
                     };
                     // What a page would do with the live document now.
                     let state = match (&live.live, &stored) {
-                        (None, _) => json!({ "shown": false, "why": "no document is live: the fixed pages have the default look and the board page says there is no board" }),
-                        (Some(_), None) => json!({ "shown": false, "why": "the live version cannot be read from the store" }),
+                        (None, _) => {
+                            json!({ "shown": false, "why": "no document is live: the fixed pages have the default look and the board page says there is no board" })
+                        }
+                        (Some(_), None) => {
+                            json!({ "shown": false, "why": "the live version cannot be read from the store" })
+                        }
                         (Some(_), Some(v)) => match views::check(&v.document) {
                             Ok(checked) => json!({ "shown": true, "outline": checked.outline() }),
-                            Err(r) => json!({ "shown": false, "why": "the live document breaks a rule of today", "refusal": r.to_json() }),
+                            Err(r) => {
+                                json!({ "shown": false, "why": "the live document breaks a rule of today", "refusal": r.to_json() })
+                            }
                         },
                     };
                     json!({
@@ -2429,7 +2478,8 @@ impl Forge {
                 "pages.versions" => {
                     let live = store.live(project).map_err(no)?.live;
                     let all = store.versions(project).map_err(no)?;
-                    let list = page_of(all, after, limit, |v| v.digest.as_str()).map_err(refusal)?;
+                    let list =
+                        page_of(all, after, limit, |v| v.digest.as_str()).map_err(refusal)?;
                     json!({ "versions": list.rows.iter().map(|v| version_json(v, &live)).collect::<Vec<_>>(),
                         "live": live, "next": list.next })
                 }
@@ -2442,7 +2492,8 @@ impl Forge {
                         .ok_or_else(|| no(views::version_not_found(digest)))?;
                     let mut doc = version_json(&v, &live);
                     doc["document"] = v.document.clone();
-                    doc["preview"] = json!(format!("{base}/{}?version={}", views::BOARD_PAGE, v.digest));
+                    doc["preview"] =
+                        json!(format!("{base}/{}?version={}", views::BOARD_PAGE, v.digest));
                     json!({ "version": doc })
                 }
                 "pages.entries" => {
@@ -2464,30 +2515,42 @@ impl Forge {
             // A preview: every rule runs and nothing is stored, so nothing is recorded.
             "pages.check" => {
                 let checked = views::check(&input["body"]).map_err(no)?;
-                Ok((200, json!({ "ok": true, "stored": false, "digest": checked.digest,
-                    "bytes": checked.canonical.len(), "would_draw": checked.outline() })))
+                Ok((
+                    200,
+                    json!({ "ok": true, "stored": false, "digest": checked.digest,
+                    "bytes": checked.canonical.len(), "would_draw": checked.outline() }),
+                ))
             }
             "pages.put" => {
                 let checked = views::check(&input["body"]).map_err(no)?;
                 self.record_pages(op, &by, project, json!({ "digest": checked.digest }))?;
                 let (stored, created) = store.put(project, &checked, &actor).map_err(no)?;
-                Ok((if created { 201 } else { 200 }, json!({
-                    "digest": stored.digest, "created": created, "live": false,
-                    "created_by": stored.created_by, "created_at": stored.created_at,
-                    "would_draw": checked.outline(),
-                    "preview": format!("{base}/{}?version={}", views::BOARD_PAGE, stored.digest),
-                })))
+                Ok((
+                    if created { 201 } else { 200 },
+                    json!({
+                        "digest": stored.digest, "created": created, "live": false,
+                        "created_by": stored.created_by, "created_at": stored.created_at,
+                        "would_draw": checked.outline(),
+                        "preview": format!("{base}/{}?version={}", views::BOARD_PAGE, stored.digest),
+                    }),
+                ))
             }
             "pages.publish" => {
                 // Both fields are named, so that a body that forgot one never takes the board down.
                 for field in ["digest", "expect_live"] {
                     if input["body"].get(field).is_none() {
-                        return Err((422, json!({ "error": "forge_view_invalid", "detail": {
+                        return Err((
+                            422,
+                            json!({ "error": "forge_view_invalid", "detail": {
                             "rule": "field_required", "path": format!("/{field}"), "got": "none",
-                            "allowed": "sha256: and 64 hex digits, or null" } })));
+                            "allowed": "sha256: and 64 hex digits, or null" } }),
+                        ));
                     }
                 }
-                let PublishBody { digest, expect_live } = body(input)?;
+                let PublishBody {
+                    digest,
+                    expect_live,
+                } = body(input)?;
                 // A digest this project does not store is refused before anything is recorded.
                 if let Some(digest) = digest.as_deref() {
                     if store.version(project, digest).map_err(no)?.is_none() {
@@ -2499,31 +2562,50 @@ impl Forge {
                 // the same two things again under its lock.
                 let now = store.live(project).map_err(no)?.live;
                 if now == digest {
-                    return Ok((200, json!({
-                        "live": now, "previous": now, "changed": false,
-                        "board": format!("{base}/{}", views::BOARD_PAGE),
-                    })));
+                    return Ok((
+                        200,
+                        json!({
+                            "live": now, "previous": now, "changed": false,
+                            "board": format!("{base}/{}", views::BOARD_PAGE),
+                        }),
+                    ));
                 }
                 if now != expect_live {
-                    return Err((409, json!({ "error": "forge_view_live_moved",
-                        "detail": { "live": now, "expect_live": expect_live } })));
+                    return Err((
+                        409,
+                        json!({ "error": "forge_view_live_moved",
+                        "detail": { "live": now, "expect_live": expect_live } }),
+                    ));
                 }
-                self.record_pages(op, &by, project, json!({ "digest": digest, "expect_live": expect_live }))?;
+                self.record_pages(
+                    op,
+                    &by,
+                    project,
+                    json!({ "digest": digest, "expect_live": expect_live }),
+                )?;
                 let done = store
                     .publish(project, digest.as_deref(), expect_live.as_deref(), &actor)
                     .map_err(no)?;
-                Ok((200, json!({
-                    "live": done.live, "previous": done.previous, "changed": done.changed,
-                    "board": format!("{base}/{}", views::BOARD_PAGE),
-                    "rollback": "pages.publish with digest set to previous and expect_live set to live",
-                })))
+                Ok((
+                    200,
+                    json!({
+                        "live": done.live, "previous": done.previous, "changed": done.changed,
+                        "board": format!("{base}/{}", views::BOARD_PAGE),
+                        "rollback": "pages.publish with digest set to previous and expect_live set to live",
+                    }),
+                ))
             }
             "pages.post_entry" => {
                 let fields = views::check_entry(&input["body"]).map_err(no)?;
                 self.record_pages(op, &by, project, json!({ "topic": fields.0 }))?;
-                let (entry, repeat) = store.post_entry(project, fields, &actor, by.key()).map_err(no)?;
-                Ok((if repeat { 200 } else { 201 }, json!({ "entry": entry.to_json(), "repeat": repeat,
-                    "shown": "at the next load of a live board that binds the topic" })))
+                let (entry, repeat) = store
+                    .post_entry(project, fields, &actor, by.key())
+                    .map_err(no)?;
+                Ok((
+                    if repeat { 200 } else { 201 },
+                    json!({ "entry": entry.to_json(), "repeat": repeat,
+                    "shown": "at the next load of a live board that binds the topic" }),
+                ))
             }
             _ => Err(dave::not_found()),
         }
@@ -2552,7 +2634,11 @@ impl Forge {
             Ok(Some(stored)) => stored,
             // A version the reader asked for and this project does not store is no page.
             Ok(None) if asked.is_some() => return Err(dave::not_found()),
-            Ok(None) => return done(&BoardView::NotShown("the live version cannot be read".into())),
+            Ok(None) => {
+                return done(&BoardView::NotShown(
+                    "the live version cannot be read".into(),
+                ))
+            }
             Err(r) => return done(&not_shown(r)),
         };
         let checked = match views::check(&stored.document) {
@@ -2570,7 +2656,14 @@ impl Forge {
                     let listed = match self.repositories(&project)?.into_iter().next() {
                         Some(name) => self
                             .code
-                            .branches(&RepoRef { tenant: project.tenant, name }, None, DEFAULT_ROWS)
+                            .branches(
+                                &RepoRef {
+                                    tenant: project.tenant,
+                                    name,
+                                },
+                                None,
+                                DEFAULT_ROWS,
+                            )
                             .map(|l| l.rows)
                             .map_err(printable),
                         None => Ok(Vec::new()),
@@ -2586,17 +2679,32 @@ impl Forge {
                 }
                 "Run" => rows.runs = Some(Ok(self.runs(&project, None, DEFAULT_ROWS)?.rows)),
                 "Ticket" => {
-                    rows.tickets = Some(self.tickets(&project, None, DEFAULT_ROWS).map(|l| l.rows).map_err(printable));
+                    rows.tickets = Some(
+                        self.tickets(&project, None, DEFAULT_ROWS)
+                            .map(|l| l.rows)
+                            .map_err(printable),
+                    );
                 }
                 "QueueEntry" => {
-                    rows.line = Some(self.plan(&project).and_then(|plan| plan.line(&project)).map_err(printable));
+                    rows.line = Some(
+                        self.plan(&project)
+                            .and_then(|plan| plan.line(&project))
+                            .map_err(printable),
+                    );
                 }
                 "Landing" => rows.landed = Some(Ok(self.landings(&project)?)),
                 "Question" => {
-                    rows.questions = Some(self.questions(&project, None).map(|l| l.rows).map_err(printable));
+                    rows.questions = Some(
+                        self.questions(&project, None)
+                            .map(|l| l.rows)
+                            .map_err(printable),
+                    );
                 }
                 "CacheStats" => {
-                    let stats = self.config.build_store().and_then(|s| s.stats(project.tenant));
+                    let stats = self
+                        .config
+                        .build_store()
+                        .and_then(|s| s.stats(project.tenant));
                     rows.store = Some(stats.map_err(printable));
                 }
                 _ => {}

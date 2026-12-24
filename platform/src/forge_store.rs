@@ -549,7 +549,9 @@ fn flowd_step(
                 }
             }
             let ticket = landed_ticket(&mut *connection(pool)?, &project, &build.commit)?;
-            store.log_trunk_build(&build.id, ticket, added).map_err(text)?;
+            store
+                .log_trunk_build(&build.id, ticket, added)
+                .map_err(text)?;
         }
         let row = AuditRow {
             action: "forge.cache.warm".into(),
@@ -557,9 +559,11 @@ fn flowd_step(
             actor_kind: ActorKind::System,
             resource_type: "tenant".into(),
             resource_id: tenant.to_string(),
-            detail: Some(json!({ "tenant_id": tenant.to_string(), "build": build.id, "commit": build.commit,
+            detail: Some(
+                json!({ "tenant_id": tenant.to_string(), "build": build.id, "commit": build.commit,
                     "agent": build.agent, "passed": end == BuildEnd::Passed, "by": "flowd",
-                    "added_bytes": added, "why": why })),
+                    "added_bytes": added, "why": why }),
+            ),
         };
         connection(pool)?
             .transaction::<_, PgError>(|tx| row.write(tx))
@@ -569,7 +573,13 @@ fn flowd_step(
     if store.has_trunk_build(&trunk.oid).map_err(text)? {
         return Ok(());
     }
-    let agent = whose(&mut *connection(pool)?, &project, &repo, &trunk.ref_name, &trunk.oid)?;
+    let agent = whose(
+        &mut *connection(pool)?,
+        &project,
+        &repo,
+        &trunk.ref_name,
+        &trunk.oid,
+    )?;
     let build = FlowdTrunkBuild {
         id: format!("trunk-{}", Uuid::new_v4()),
         commit: trunk.oid.clone(),
@@ -578,7 +588,9 @@ fn flowd_step(
     };
     submission(&build).check()?;
     // A clean checkout of the commit, for the program's own look at it. flowd makes the job's checkout itself.
-    let checkout = store.scratch_checkout(&source, &build.id, &build.commit).map_err(text)?;
+    let checkout = store
+        .scratch_checkout(&source, &build.id, &build.commit)
+        .map_err(text)?;
     let opened = store.open_build(
         &source,
         &NewBuild {

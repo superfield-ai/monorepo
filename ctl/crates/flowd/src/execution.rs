@@ -101,7 +101,12 @@ pub trait AttemptStepRuntime: Send + Sync {
 
     /// Refuse a step of a flow file that asks this runtime for something it never gives, by a stable name.
     /// `None` when the runtime decides such an ask at run time, as Docker does through the operator's grants.
-    fn refuse_asks(&self, _step: &str, _secrets: &[String], _capabilities: &[String]) -> Option<String> {
+    fn refuse_asks(
+        &self,
+        _step: &str,
+        _secrets: &[String],
+        _capabilities: &[String],
+    ) -> Option<String> {
         None
     }
 }
@@ -378,7 +383,10 @@ impl AttemptEngine {
     }
 
     /// Bind each owner's store of compiled crates into every step ([`crate::build_store_mounts`]).
-    pub fn with_build_store(mut self, store: Option<crate::build_store_mounts::BuildStoreMounts>) -> Self {
+    pub fn with_build_store(
+        mut self,
+        store: Option<crate::build_store_mounts::BuildStoreMounts>,
+    ) -> Self {
         self.build_store = store;
         self
     }

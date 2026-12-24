@@ -1198,8 +1198,19 @@ Not observed: a broker, core and workload under three accounts, and a protected 
 Hero Pass code: compile only, untested. Absent, nothing below changes a job.
 
 ```json
-{ "ci": { "make_mount_points": true,
-          "hard_disk": [ { "first_project_id": 70000, "projects": 16, "bytes": 10737418240, "inodes": 200000 } ] } }
+{
+  "ci": {
+    "make_mount_points": true,
+    "hard_disk": [
+      {
+        "first_project_id": 70000,
+        "projects": 16,
+        "bytes": 10737418240,
+        "inodes": 200000
+      }
+    ]
+  }
+}
 ```
 
 - `make_mount_points` needs `images`. A mount point or a delivered file's place that the pinned image lacks is made

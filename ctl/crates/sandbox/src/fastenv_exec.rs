@@ -143,7 +143,12 @@ pub struct StepProfile {
 pub fn stop_of(account_json: &str) -> Option<(&'static str, String)> {
     let account: serde_json::Value = serde_json::from_str(account_json).ok()?;
     let stopped = account.get("stopped").filter(|s| s.is_object())?;
-    let number = |key: &str| stopped.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let number = |key: &str| {
+        stopped
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
     Some(match stopped.get("limit").and_then(serde_json::Value::as_str)? {
         "disk" => (
             "ci_step_disk_limit_exceeded",

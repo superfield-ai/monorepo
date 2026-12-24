@@ -166,7 +166,9 @@ fn authorized(req: &Request, token: &str) -> bool {
 /// cannot read whole, or that is no JSON object, passes as it is.
 fn next_steps_layer(forge: bool) -> Middleware {
     Arc::new(move |req: Request, next: Next| {
-        if !forge || crate::api_catalog::member_operation(req.method().as_str(), req.path()).is_none() {
+        if !forge
+            || crate::api_catalog::member_operation(req.method().as_str(), req.path()).is_none()
+        {
             return next.run(req);
         }
         let (method, path) = (req.method().as_str().to_string(), req.path().to_string());
@@ -210,9 +212,8 @@ fn next_steps_layer(forge: bool) -> Middleware {
                     }
                 }
             }
-            let advised = doc.and_then(|doc| {
-                crate::next::after_edge_success(&method, &path, &doc, with_next)
-            });
+            let advised = doc
+                .and_then(|doc| crate::next::after_edge_success(&method, &path, &doc, with_next));
             let out = match advised {
                 Some(doc) => {
                     parts.headers.remove(header::CONTENT_LENGTH);
@@ -465,7 +466,10 @@ fn one_origin_layer(origin: &str) -> Middleware {
         let name = host
             .strip_prefix('[')
             .and_then(|h| h.split_once(']').map(|(name, _)| name))
-            .unwrap_or_else(|| host.rsplit_once(':').map_or(host.as_str(), |(name, _)| name));
+            .unwrap_or_else(|| {
+                host.rsplit_once(':')
+                    .map_or(host.as_str(), |(name, _)| name)
+            });
         let local = matches!(name, "127.0.0.1" | "localhost" | "::1");
         if local || host == public_host || req.path() == "/health" {
             return next.run(req);

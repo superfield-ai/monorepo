@@ -37,17 +37,16 @@ pub const MAX_GRANT_MINOR: u64 = 100_000;
 const EVERY: Duration = Duration::from_secs(5);
 
 /// What the ledger and the guide say about a grant, word for word.
-pub const NOTE: &str = "pre-alpha grant: fake credits, not money. Never invoiced, never refundable, never paid out.";
+pub const NOTE: &str =
+    "pre-alpha grant: fake credits, not money. Never invoiced, never refundable, never paid out.";
 
 /// Part of Platform's master seed (`seed.rs`).
-pub const DDL: &[&str] = &[
-    "create table if not exists pre_alpha_grants (
+pub const DDL: &[&str] = &["create table if not exists pre_alpha_grants (
         tenant_id text primary key check (tenant_id ~ '^[A-Za-z0-9_.:-]{1,128}$'),
         currency text not null check (currency ~ '^[A-Z]{3}$'),
         amount_minor bigint not null check (amount_minor > 0),
         created_at timestamptz not null default now()
-    )",
-];
+    )"];
 
 /// The grant's size, or `None` when the setting is absent.
 pub fn from_env() -> Result<Option<u64>, String> {
@@ -87,14 +86,18 @@ pub fn grant_all(c: &mut Connection, amount_minor: u64) -> Result<u64, melt_pg::
 }
 
 /// The grant of one organization: its amount and its currency.
-pub fn granted(c: &mut Connection, tenant: &str) -> Result<Option<(u64, String)>, melt_pg::PgError> {
+pub fn granted(
+    c: &mut Connection,
+    tenant: &str,
+) -> Result<Option<(u64, String)>, melt_pg::PgError> {
     let found = c.query(
         "select amount_minor::text, currency from pre_alpha_grants where tenant_id = $1",
         &[Some(tenant)],
     )?;
-    Ok(found.rows.first().and_then(|r| {
-        Some((r[0].as_deref()?.parse().ok()?, r[1].clone()?))
-    }))
+    Ok(found
+        .rows
+        .first()
+        .and_then(|r| Some((r[0].as_deref()?.parse().ok()?, r[1].clone()?))))
 }
 
 /// Grant now and after each interval, for as long as the worker lives.

@@ -91,7 +91,8 @@ pub fn declared_inputs_from_flow_text(
         }
         for input in &inputs {
             let body = input.strip_suffix('/').unwrap_or(input);
-            let plain = |part: &str| !part.is_empty() && part != ".." && (part != "." || input == "./");
+            let plain =
+                |part: &str| !part.is_empty() && part != ".." && (part != "." || input == "./");
             if input.starts_with('/')
                 || input.contains(['\\', '*', '?', '[', '\n', '\0'])
                 || !body.split('/').all(plain)

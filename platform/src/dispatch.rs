@@ -741,12 +741,13 @@ impl Dispatcher {
             &d.commit_sha,
             &d.params,
             &d.policy_version,
-            d.project_id
-                .as_ref()
-                .is_some_and(|p| {
-                    self.prototype_unprotected_projects.contains(p)
-                        || self.prototype_unprotected_rule.as_ref().is_some_and(|rule| rule(p))
-                }),
+            d.project_id.as_ref().is_some_and(|p| {
+                self.prototype_unprotected_projects.contains(p)
+                    || self
+                        .prototype_unprotected_rule
+                        .as_ref()
+                        .is_some_and(|rule| rule(p))
+            }),
         ) else {
             return Outcome::failed("ci_receipt_refused: request_unbound", String::new());
         };

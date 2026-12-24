@@ -1254,14 +1254,16 @@ fn main() -> ExitCode {
                 .with_execution_profiles(execution_profiles.clone())
                 .with_cache_root(config.cache_root.clone())
                 .with_build_store(match &config.step_runtime {
-                    forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec { build_store, .. } => {
-                        build_store.clone()
-                    }
+                    forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec {
+                        build_store,
+                        ..
+                    } => build_store.clone(),
                     forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
                 })
                 .with_sharp_selection(match &config.step_runtime {
                     forge_flowd::step_fastenv::StepRuntimeConfig::FastenvExec {
-                        sharp_selection, ..
+                        sharp_selection,
+                        ..
                     } => sharp_selection.clone(),
                     forge_flowd::step_fastenv::StepRuntimeConfig::Docker => None,
                 })

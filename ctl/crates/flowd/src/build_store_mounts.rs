@@ -105,12 +105,19 @@ fn write_job(path: &Path, job: &JobFile) -> Result<(), String> {
 impl BuildStoreMounts {
     /// The owner's folder: the one named like the folder that holds the project's registered repository.
     fn owner_dir(&self, project: &RegisteredProject) -> Option<PathBuf> {
-        let owner = Path::new(&project.repository).parent()?.file_name()?.to_str()?;
+        let owner = Path::new(&project.repository)
+            .parent()?
+            .file_name()?
+            .to_str()?;
         plain(owner).then(|| self.root.join(owner))
     }
 
     /// The mounts and settings of one step, or `None` when the owner has no store: then the step runs as before.
-    pub fn for_step(&self, project: &RegisteredProject, record: &AttemptRecord) -> Result<Option<StepStore>, String> {
+    pub fn for_step(
+        &self,
+        project: &RegisteredProject,
+        record: &AttemptRecord,
+    ) -> Result<Option<StepStore>, String> {
         let Some(owner) = self.owner_dir(project) else {
             return Ok(None);
         };
@@ -170,14 +177,24 @@ impl BuildStoreMounts {
     }
 
     /// Take the warm slot of `commit`, once: the first attempt of that commit and that workflow version has it.
-    fn take_warm_slot(&self, owner: &Path, commit: &str, version: &str, execution: &str) -> Option<String> {
+    fn take_warm_slot(
+        &self,
+        owner: &Path,
+        commit: &str,
+        version: &str,
+        execution: &str,
+    ) -> Option<String> {
         if !plain(commit) {
             return None;
         }
         let warm = owner.join("warm");
-        let slot: WarmSlot = serde_json::from_slice(&std::fs::read(warm.join(format!("{commit}.json"))).ok()?).ok()?;
+        let slot: WarmSlot =
+            serde_json::from_slice(&std::fs::read(warm.join(format!("{commit}.json"))).ok()?)
+                .ok()?;
         let folder = Path::new(&slot.job_store);
-        let inside = folder.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        let inside = folder
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
         if slot.workflow_version != version || !inside || !owner.join(folder).is_dir() {
             return None;
         }

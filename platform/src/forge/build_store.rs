@@ -847,7 +847,10 @@ impl TenantStore<'_> {
                 *sum = sum.saturating_add(added);
             }
             if job.kind == "job" {
-                stats.hits = stats.hits.saturating_add(job.borrowed).saturating_add(job.own_hits);
+                stats.hits = stats
+                    .hits
+                    .saturating_add(job.borrowed)
+                    .saturating_add(job.own_hits);
                 stats.misses = stats.misses.saturating_add(job.compiled);
             }
         }
@@ -930,7 +933,12 @@ impl TenantStore<'_> {
     }
 
     /// A clean checkout of `commit` beside the store, for [`Self::open_build`]. The caller removes it.
-    pub fn scratch_checkout(&self, source: &StoreSource<'_>, id: &str, commit: &str) -> Result<PathBuf, ForgeError> {
+    pub fn scratch_checkout(
+        &self,
+        source: &StoreSource<'_>,
+        id: &str,
+        commit: &str,
+    ) -> Result<PathBuf, ForgeError> {
         Self::checked_id(id)?;
         Self::checked_id(commit)?;
         let repository = source.repos.dir(source.repo)?;
@@ -949,19 +957,41 @@ impl TenantStore<'_> {
             } else {
                 Err(ForgeError::failed(
                     "forge_build_checkout_failed",
-                    String::from_utf8_lossy(&out.stderr).chars().take(400).collect::<String>(),
+                    String::from_utf8_lossy(&out.stderr)
+                        .chars()
+                        .take(400)
+                        .collect::<String>(),
                 ))
             }
         };
         let os = std::ffi::OsStr::new;
-        git(&[os("clone"), os("--quiet"), os("--shared"), os("--no-checkout"), repository.as_os_str(), checkout.as_os_str()])?;
-        git(&[os("-C"), checkout.as_os_str(), os("checkout"), os("--quiet"), os("--detach"), os(commit)])?;
+        git(&[
+            os("clone"),
+            os("--quiet"),
+            os("--shared"),
+            os("--no-checkout"),
+            repository.as_os_str(),
+            checkout.as_os_str(),
+        ])?;
+        git(&[
+            os("-C"),
+            checkout.as_os_str(),
+            os("checkout"),
+            os("--quiet"),
+            os("--detach"),
+            os(commit),
+        ])?;
         Ok(checkout)
     }
 
     /// Offer the opened build `id` of trunk's `commit` to flowd: the first attempt of that commit and that workflow
     /// version writes the build's own store.
-    pub fn offer_warm_slot(&self, commit: &str, workflow_version: &str, id: &str) -> Result<(), ForgeError> {
+    pub fn offer_warm_slot(
+        &self,
+        commit: &str,
+        workflow_version: &str,
+        id: &str,
+    ) -> Result<(), ForgeError> {
         Self::checked_id(id)?;
         Self::checked_id(commit)?;
         let dir = self.dir.join("warm");
@@ -992,7 +1022,12 @@ impl TenantStore<'_> {
     }
 
     /// Log a settled build of trunk, with what its warm-up added and the ticket whose landing made the commit.
-    pub fn log_trunk_build(&self, id: &str, ticket: Option<String>, added_bytes: Option<u64>) -> Result<(), ForgeError> {
+    pub fn log_trunk_build(
+        &self,
+        id: &str,
+        ticket: Option<String>,
+        added_bytes: Option<u64>,
+    ) -> Result<(), ForgeError> {
         let _held = self.lock();
         let record = self.record(id)?;
         self.log_job(JobUse {

@@ -94,7 +94,9 @@ fn plain_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains(['\\', '\n', '\0'])
-        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// Split `<file>::<item path>` at the end of the file name.
@@ -353,7 +355,13 @@ fn commit(repo: &Repo, oid: &str, what: &str) -> Result<gitlib::Commit, SharpErr
 fn cargo_metadata(dir: &Path, deadline: Instant) -> Result<Value, String> {
     use std::io::Read;
     let mut child = std::process::Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--offline", "--no-deps"])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--offline",
+            "--no-deps",
+        ])
         .current_dir(dir)
         .env("CARGO_NET_OFFLINE", "true")
         .stdin(std::process::Stdio::null())
@@ -561,7 +569,8 @@ pub fn trace(repo: &Repo, request: &TraceRequest) -> Result<Trace, SharpError> {
                 documents.push(t.changed.len());
                 placed.insert(path.to_string());
             } else {
-                row.note = "no boundary of the map names it, and no rule of Sharp places it".to_string();
+                row.note =
+                    "no boundary of the map names it, and no rule of Sharp places it".to_string();
                 causes.push(cause(
                     "unmapped_file_changed",
                     format!(
@@ -579,7 +588,10 @@ pub fn trace(repo: &Repo, request: &TraceRequest) -> Result<Trace, SharpError> {
     }
     t.boundaries_fired = fired.into_values().collect();
 
-    let selectable = request.checks.iter().any(|(_, kind)| kind == KIND_RUST_TESTS);
+    let selectable = request
+        .checks
+        .iter()
+        .any(|(_, kind)| kind == KIND_RUST_TESTS);
     let needs_disk = causes.is_empty()
         && selectable
         && (rust_files > 0 || !t.boundaries_fired.is_empty() || !documents.is_empty());
@@ -666,9 +678,10 @@ pub fn trace(repo: &Repo, request: &TraceRequest) -> Result<Trace, SharpError> {
                         for row in t.changed.iter_mut().filter(|r| r.placed_by == "rust-items") {
                             if sel.equal_by_meaning.contains(&row.path) {
                                 row.placed_by = "equal-by-meaning".to_string();
-                                row.note = "only whitespace or plain comments differ, so it is no change \
+                                row.note =
+                                    "only whitespace or plain comments differ, so it is no change \
                                             (taxonomy A7)"
-                                    .to_string();
+                                        .to_string();
                                 continue;
                             }
                             row.items = sel
@@ -698,7 +711,8 @@ pub fn trace(repo: &Repo, request: &TraceRequest) -> Result<Trace, SharpError> {
                 }
             }
         } else if causes.is_empty() {
-            no_graph_reason = "only documents changed, and no Rust file embeds one of them".to_string();
+            no_graph_reason =
+                "only documents changed, and no Rust file embeds one of them".to_string();
         }
     } else if causes.is_empty() && selectable {
         no_graph_reason = "no file differs between the two commits' trees".to_string();
@@ -740,12 +754,10 @@ pub fn trace(repo: &Repo, request: &TraceRequest) -> Result<Trace, SharpError> {
             (None, _) if !no_graph_reason.is_empty() => ("not_reached", no_graph_reason.clone()),
             (None, _) if only_equal => (
                 "not_reached",
-                "the change is whitespace or plain comments only, so it reaches nothing".to_string(),
+                "the change is whitespace or plain comments only, so it reaches nothing"
+                    .to_string(),
             ),
-            (None, _) => (
-                "not_reached",
-                "no test reaches what changed".to_string(),
-            ),
+            (None, _) => ("not_reached", "no test reaches what changed".to_string()),
         };
         t.checks.push(CheckDecision {
             id: id.clone(),
@@ -832,9 +844,7 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         checks,
         scratch: text("scratch").map(PathBuf::from),
         time_limit: Duration::from_secs(
-            *matches
-                .get_one::<u64>("time-limit-secs")
-                .expect("default"),
+            *matches.get_one::<u64>("time-limit-secs").expect("default"),
         ),
     };
     serde_json::to_value(trace(repo, &request)?).map_err(|e| SharpError::Protocol(e.to_string()))

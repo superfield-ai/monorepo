@@ -1156,10 +1156,7 @@ pub fn candidate_of(db: &Database, name: &str) -> Option<HostedCandidate> {
         tickets: batch.member_ids(),
         verdict: batch.verdict_label().to_string(),
         landed: batch.state == crate::batches::BatchState::Landed,
-        composer: batch
-            .composer
-            .clone()
-            .unwrap_or_else(plain_git),
+        composer: batch.composer.clone().unwrap_or_else(plain_git),
         // The same rule `queue.land` refuses by (`line_changed`): each ticket is in the line at the commit merged.
         current: batch.state == crate::batches::BatchState::Landed
             || batch.members.iter().all(|m| {

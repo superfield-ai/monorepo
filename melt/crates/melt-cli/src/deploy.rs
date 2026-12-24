@@ -4265,8 +4265,7 @@ fn deploy_held(spec: &Spec) -> Result<Report, String> {
     if failure.is_none() {
         // Postflight: every service must still be healthy with the whole release in place.
         for w in &spec.services {
-            let ok =
-                observe_settled(rt, &w.name).is_some_and(|o| o.health == Health::Healthy);
+            let ok = observe_settled(rt, &w.name).is_some_and(|o| o.health == Health::Healthy);
             if !ok {
                 failure = Some(format!("{}: unhealthy after the rollout", w.name));
                 break;

@@ -273,7 +273,11 @@ pub fn discovery_for(
         "state": if claimed { "claimed" } else { "unclaimed" },
     });
     if claims {
-        let state = if claimed { AddressState::Claimed } else { AddressState::Unclaimed };
+        let state = if claimed {
+            AddressState::Claimed
+        } else {
+            AddressState::Unclaimed
+        };
         doc["coming_back"] = coming_back(origin, address, state);
     }
     // A claimed address takes no registration, so its document offers no registration guide.

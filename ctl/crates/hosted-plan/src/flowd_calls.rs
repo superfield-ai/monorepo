@@ -158,7 +158,8 @@ impl FlowdCalls {
         tls_domain: Option<String>,
         project: &str,
     ) -> Result<FlowdCalls, String> {
-        let mut calls = FlowdCalls::new(address, installation, trust, parent_credential, tls_domain)?;
+        let mut calls =
+            FlowdCalls::new(address, installation, trust, parent_credential, tls_domain)?;
         calls.child = Some(ChildSession {
             project: project.to_string(),
             token: Mutex::new(None),

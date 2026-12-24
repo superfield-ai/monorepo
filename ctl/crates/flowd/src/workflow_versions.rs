@@ -442,9 +442,9 @@ impl AttemptEngine {
         let parsed = forge_flow::parse::parse_flow_yaml_named(text, &registration.flow.path)
             .map_err(|why| ProtocolError::InvalidRequest(format!("flow file refused: {why}")))?;
         for step in &parsed.steps {
-            if let Some(why) = self
-                .step_runner
-                .refuse_asks(&step.id, &step.secrets, &step.capabilities)
+            if let Some(why) =
+                self.step_runner
+                    .refuse_asks(&step.id, &step.secrets, &step.capabilities)
             {
                 return Err(ProtocolError::InvalidRequest(why));
             }
@@ -515,7 +515,11 @@ impl AttemptEngine {
     /// The `select:` word of each step of one registered version, by step id
     /// (`forge_flow::gate::selectable_steps_from_flow_text`). A version that is gone or unreadable has none, so
     /// every step of it runs whole.
-    pub(crate) fn selectable_steps(&self, project_id: &str, version: &str) -> BTreeMap<String, String> {
+    pub(crate) fn selectable_steps(
+        &self,
+        project_id: &str,
+        version: &str,
+    ) -> BTreeMap<String, String> {
         self.versions
             .load(project_id, version)
             .ok()

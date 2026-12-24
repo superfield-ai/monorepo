@@ -113,7 +113,9 @@ pub struct PlanSharp {
 impl PlanSharp {
     fn check(&self, has_flowd: bool) -> Result<(), String> {
         if !self.program.is_absolute() || !self.program.is_file() {
-            return Err("project_plans.sharp.program must be the absolute path of a file".to_string());
+            return Err(
+                "project_plans.sharp.program must be the absolute path of a file".to_string(),
+            );
         }
         if self.gate_by_queue_run && !has_flowd {
             return Err(
@@ -177,7 +179,9 @@ pub struct PlanFlowd {
 impl PlanFlowd {
     fn check(&self) -> Result<(), String> {
         if !self.endpoint.starts_with("https://") || self.installation.trim().is_empty() {
-            return Err("project_plans.flowd needs an https endpoint and an installation".to_string());
+            return Err(
+                "project_plans.flowd needs an https endpoint and an installation".to_string(),
+            );
         }
         for (name, path) in [
             ("trust_file", &self.trust_file),
@@ -191,7 +195,8 @@ impl PlanFlowd {
         }
         if !self.admissions_dir.is_absolute() || !self.admissions_dir.is_dir() {
             return Err(
-                "project_plans.flowd.admissions_dir must be an absolute directory that exists".to_string(),
+                "project_plans.flowd.admissions_dir must be an absolute directory that exists"
+                    .to_string(),
             );
         }
         if self.landing_receipt_keys.trim().is_empty() {
@@ -367,7 +372,10 @@ impl ProjectPlans {
 
     /// PROTOTYPE ONLY: whether the rule lets the receipt of a flowd that is not protected land a candidate.
     pub fn unprotected_by_rule(&self) -> bool {
-        self.settings.flowd.as_ref().is_some_and(|f| f.prototype_unprotected_receipt)
+        self.settings
+            .flowd
+            .as_ref()
+            .is_some_and(|f| f.prototype_unprotected_receipt)
     }
 
     /// What the operator says a step runs in.
@@ -387,7 +395,10 @@ impl ProjectPlans {
 
     /// PROTOTYPE ONLY: whether a project with a folder here takes the receipt of a flowd that is not protected.
     pub fn prototype_unprotected_receipt(&self, project: Uuid) -> bool {
-        self.settings.flowd.as_ref().is_some_and(|f| f.prototype_unprotected_receipt)
+        self.settings
+            .flowd
+            .as_ref()
+            .is_some_and(|f| f.prototype_unprotected_receipt)
             && self.read_record(project).is_some()
     }
 
@@ -479,13 +490,19 @@ impl ProjectPlans {
     /// Write the admission file flowd reads for `record`'s project: its id and its repository under the repositories
     /// root, `<tenant>/<name>.git`. The file is replaced in one step.
     fn admit(&self, flowd: &PlanFlowd, record: &Record) -> Result<(), ForgeError> {
-        let said = |e: std::io::Error| failed("forge_project_plan_failed", format!("flowd admission: {e}"));
+        let said = |e: std::io::Error| {
+            failed("forge_project_plan_failed", format!("flowd admission: {e}"))
+        };
         let body = serde_json::json!({
             "project_id": record.project,
             "repository": format!("{}/{}.git", record.tenant, record.repository),
         });
-        let path = flowd.admissions_dir.join(format!("{}.json", record.project));
-        let new = flowd.admissions_dir.join(format!(".{}.json.new", record.project));
+        let path = flowd
+            .admissions_dir
+            .join(format!("{}.json", record.project));
+        let new = flowd
+            .admissions_dir
+            .join(format!(".{}.json.new", record.project));
         fs::write(&new, format!("{body}\n")).map_err(said)?;
         fs::rename(&new, &path).map_err(said)
     }
@@ -523,7 +540,10 @@ impl ProjectPlans {
                 None => !listening(entry.record.port),
             };
             if !gone {
-                if entry.trunk_synced.is_none_or(|at| at.elapsed() > TRUNK_SYNC_EVERY) {
+                if entry
+                    .trunk_synced
+                    .is_none_or(|at| at.elapsed() > TRUNK_SYNC_EVERY)
+                {
                     entry.trunk_synced = Some(Instant::now());
                     self.sync_trunk(project.project);
                 }
@@ -595,7 +615,10 @@ impl ProjectPlans {
         if dir.exists() {
             fs::remove_dir_all(&dir).map_err(said)?;
         }
-        fs::DirBuilder::new().mode(0o700).create(&dir).map_err(said)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(said)?;
         for sub in ["home", "tmp"] {
             fs::DirBuilder::new()
                 .mode(0o700)
@@ -612,7 +635,14 @@ impl ProjectPlans {
             &dir,
             &dir,
             Command::new("git")
-                .args(["clone", "--quiet", "--origin", "superfield", "--branch", TRUNK])
+                .args([
+                    "clone",
+                    "--quiet",
+                    "--origin",
+                    "superfield",
+                    "--branch",
+                    TRUNK,
+                ])
                 .arg(&bare)
                 .arg(&checkout),
         )?;
@@ -648,8 +678,11 @@ impl ProjectPlans {
         };
         // The record is written last and in one rename: a folder with a record is a whole one.
         let tmp = dir.join("project.json.new");
-        fs::write(&tmp, serde_json::to_vec(&record).map_err(|e| failed("forge_project_plan_failed", e))?)
-            .map_err(said)?;
+        fs::write(
+            &tmp,
+            serde_json::to_vec(&record).map_err(|e| failed("forge_project_plan_failed", e))?,
+        )
+        .map_err(said)?;
         fs::rename(&tmp, dir.join("project.json")).map_err(said)?;
         eprintln!(
             "forge: project {} of tenant {} has a plan of its own on port {}",
@@ -664,14 +697,18 @@ impl ProjectPlans {
         if let Ok(entries) = fs::read_dir(&self.settings.root) {
             for entry in entries.flatten() {
                 let text = fs::read_to_string(entry.path().join("project.json"));
-                if let Some(record) = text.ok().and_then(|t| serde_json::from_str::<Record>(&t).ok()) {
+                if let Some(record) = text
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Record>(&t).ok())
+                {
                     taken.push(record.port);
                 }
             }
         }
         (self.settings.first_port..self.settings.first_port + self.settings.ports)
             .find(|port| {
-                !taken.contains(port) && TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], *port))).is_ok()
+                !taken.contains(port)
+                    && TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], *port))).is_ok()
             })
             .ok_or_else(|| {
                 failed(
@@ -686,7 +723,10 @@ impl ProjectPlans {
         let home = dir.join("home");
         command
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()))
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_STATE_HOME", home.join("state"))
@@ -696,7 +736,12 @@ impl ProjectPlans {
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null());
         // ctl reads the gate's socket from this name (`ctl/crates/core/src/config.rs`, ENV_FLOWD_SOCKET).
-        if let Some(socket) = self.settings.flowd.as_ref().and_then(|f| f.gate_socket.as_ref()) {
+        if let Some(socket) = self
+            .settings
+            .flowd
+            .as_ref()
+            .and_then(|f| f.gate_socket.as_ref())
+        {
             command.env("FLOWD_SOCKET", socket);
         }
     }
@@ -721,11 +766,16 @@ impl ProjectPlans {
                     }
                     return Err(failed("forge_project_plan_failed", why.trim()));
                 }
-                Ok(None) if begun.elapsed() < STEP_WAIT => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) if begun.elapsed() < STEP_WAIT => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(failed("forge_project_plan_failed", "a setup step did not end"));
+                    return Err(failed(
+                        "forge_project_plan_failed",
+                        "a setup step did not end",
+                    ));
                 }
             }
         }
@@ -737,7 +787,14 @@ impl ProjectPlans {
         let pull = self.step(
             &dir,
             &dir.join("checkout"),
-            Command::new("git").args(["pull", "--quiet", "--ff-only", "--no-tags", "superfield", TRUNK]),
+            Command::new("git").args([
+                "pull",
+                "--quiet",
+                "--ff-only",
+                "--no-tags",
+                "superfield",
+                TRUNK,
+            ]),
         );
         if let Err(why) = pull {
             eprintln!("forge: project {project}: the plan's trunk was not brought in step: {why}");
@@ -821,16 +878,17 @@ impl ProjectPlans {
                 command.env("SHARP_CHECK_SANDBOX", launcher);
             }
         }
-        command
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log));
+        command.stdout(Stdio::null()).stderr(Stdio::from(log));
         let mut child = spawn_tied_to_worker(command).map_err(said)?;
         let begun = Instant::now();
         while !listening(record.port) {
             if !matches!(child.try_wait(), Ok(None)) {
                 return Err(failed(
                     "forge_project_plan_failed",
-                    format!("the plan service of project {} ended at its start", record.project),
+                    format!(
+                        "the plan service of project {} ended at its start",
+                        record.project
+                    ),
                 ));
             }
             if begun.elapsed() > START_WAIT {
@@ -839,7 +897,8 @@ impl ProjectPlans {
                 return Err(ForgeError::Refused {
                     status: 503,
                     code: "forge_project_plan_starting".to_string(),
-                    detail: "the project's plan service is slow to start. Send the call again".to_string(),
+                    detail: "the project's plan service is slow to start. Send the call again"
+                        .to_string(),
                     retryable: true,
                 });
             }

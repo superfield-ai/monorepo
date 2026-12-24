@@ -175,7 +175,11 @@ pub(crate) fn decision(trace: &Value, step_id: &str) -> StepDecision {
         ),
         Some("selected") if trace["mode"] == "selected" => {
             let mut lines = Vec::new();
-            for call in trace["tests"]["cargo_test_args"].as_array().into_iter().flatten() {
+            for call in trace["tests"]["cargo_test_args"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
                 let args: Vec<&str> = call
                     .as_array()
                     .into_iter()

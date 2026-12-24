@@ -519,12 +519,20 @@ pub fn begin_read_record(
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|meta| meta.get("layer_digest")?.as_str().map(str::to_string));
     // A fork that already holds writes of an earlier run starts from more than its base.
-    let fresh = std::fs::read_dir(&fork.upper_path).is_ok_and(|mut entries| entries.next().is_none());
+    let fresh =
+        std::fs::read_dir(&fork.upper_path).is_ok_and(|mut entries| entries.next().is_none());
     let outside = base_layer_digest.as_ref().filter(|_| fresh).map(|layer| {
         let binds: Vec<String> = opts
             .binds
             .iter()
-            .map(|b| format!("{}:{}:{}", b.source.display(), b.target.display(), b.read_only))
+            .map(|b| {
+                format!(
+                    "{}:{}:{}",
+                    b.source.display(),
+                    b.target.display(),
+                    b.read_only
+                )
+            })
             .collect();
         let stated = serde_json::json!({
             "schema": "fastenv.exec-outside.v1",
@@ -542,7 +550,10 @@ pub fn begin_read_record(
             "disk_bytes": opts.disk_bytes,
             "secret_leases": opts.secret_leases.len(),
         });
-        format!("sha256:{}", hex::encode(Sha256::digest(stated.to_string().as_bytes())))
+        format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(stated.to_string().as_bytes()))
+        )
     });
     let mounts = |read_only: bool| -> Vec<PathBuf> {
         let of = opts.binds.iter().filter(|b| b.read_only == read_only);
@@ -709,7 +720,8 @@ pub fn exec_profiled(
     // minutes after the job's command ended (seen on the forge demo: a 3 second command, 205 seconds). A job that
     // was killed never exits 0, so a wall-clock stop with exit 0 is a command that ended by itself in time. It is
     // recorded as late and not as stopped.
-    let exit_was_late = matches!(outcome.stopped, Some(StopReason::WallClock { .. })) && outcome.exit_code == 0;
+    let exit_was_late =
+        matches!(outcome.stopped, Some(StopReason::WallClock { .. })) && outcome.exit_code == 0;
     if exit_was_late {
         outcome.stopped = None;
     }
@@ -721,7 +733,10 @@ pub fn exec_profiled(
     };
     let after = counted_bytes(&counted);
     let before = before.unwrap_or_default();
-    let sum = |v: &[Option<u64>]| v.iter().try_fold(0u64, |a, b| b.map(|b| a.saturating_add(b)));
+    let sum = |v: &[Option<u64>]| {
+        v.iter()
+            .try_fold(0u64, |a, b| b.map(|b| a.saturating_add(b)))
+    };
     let (bytes_before, bytes_after) = (sum(&before), sum(&after));
     // SAFETY: getuid and getgid cannot fail.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };

@@ -138,21 +138,43 @@ pub const CI: ReadOnlyPageModel = ReadOnlyPageModel {
             id: "runs",
             title: "runs",
             entity: "Run",
-            columns: &["request_id", "commit_short_id", "commit_subject", "view", "ran"],
+            columns: &[
+                "request_id",
+                "commit_short_id",
+                "commit_subject",
+                "view",
+                "ran",
+            ],
             opens: None,
         },
         ViewModel {
             id: "memory",
             title: "ci memory, in shadow: every check still runs",
             entity: "MemoryTotals",
-            columns: &["mode", "steps", "predicted_reuse", "hits", "misses", "saved_seconds", "clean_days"],
+            columns: &[
+                "mode",
+                "steps",
+                "predicted_reuse",
+                "hits",
+                "misses",
+                "saved_seconds",
+                "clean_days",
+            ],
             opens: None,
         },
         ViewModel {
             id: "memory_steps",
             title: "predicted against what happened, newest run first",
             entity: "MemoryStep",
-            columns: &["commit", "step_id", "predicted", "outcome", "seconds", "why", "read"],
+            columns: &[
+                "commit",
+                "step_id",
+                "predicted",
+                "outcome",
+                "seconds",
+                "why",
+                "read",
+            ],
             opens: None,
         },
         ViewModel {
@@ -282,7 +304,15 @@ pub const QUEUE: ReadOnlyPageModel = ReadOnlyPageModel {
             id: "cache_jobs",
             title: "builds that read the store, newest first",
             entity: "CacheJob",
-            columns: &["commit", "kind", "ticket", "borrowed", "compiled", "own_bytes", "added_bytes"],
+            columns: &[
+                "commit",
+                "kind",
+                "ticket",
+                "borrowed",
+                "compiled",
+                "own_bytes",
+                "added_bytes",
+            ],
             opens: None,
         },
     ],
@@ -337,20 +367,83 @@ pub const TICKET: ReadOnlyPageModel = ReadOnlyPageModel {
         EntityModel {
             name: "Overlap",
             read_operation: "tickets.overlaps",
-            fields: &[field("ticket", "other ticket"), field("path", "path both write")],
+            fields: &[
+                field("ticket", "other ticket"),
+                field("path", "path both write"),
+            ],
         },
     ],
     views: &[
-        ViewModel { id: "ticket", title: "ticket", entity: "Ticket", columns: &["id", "state", "branch", "title"], opens: None },
-        ViewModel { id: "queue", title: "queue position", entity: "QueueEntry", columns: &["position", "head_short_id", "waits_for"], opens: None },
-        ViewModel { id: "problem", title: "problem", entity: "FieldText", columns: &["line"], opens: None },
-        ViewModel { id: "criteria", title: "criteria", entity: "Criterion", columns: &["done", "group", "item", "text"], opens: None },
-        ViewModel { id: "criteria_text", title: "criteria as written", entity: "FieldText", columns: &["line"], opens: None },
-        ViewModel { id: "test_plan", title: "test_plan", entity: "FieldText", columns: &["line"], opens: None },
-        ViewModel { id: "handoff", title: "handoff", entity: "FieldText", columns: &["line"], opens: None },
-        ViewModel { id: "risk", title: "risk", entity: "FieldText", columns: &["line"], opens: None },
-        ViewModel { id: "touchpoints", title: "touchpoints", entity: "FieldText", columns: &["line"], opens: None },
-        ViewModel { id: "overlaps", title: "overlaps", entity: "Overlap", columns: &["ticket", "path"], opens: None },
+        ViewModel {
+            id: "ticket",
+            title: "ticket",
+            entity: "Ticket",
+            columns: &["id", "state", "branch", "title"],
+            opens: None,
+        },
+        ViewModel {
+            id: "queue",
+            title: "queue position",
+            entity: "QueueEntry",
+            columns: &["position", "head_short_id", "waits_for"],
+            opens: None,
+        },
+        ViewModel {
+            id: "problem",
+            title: "problem",
+            entity: "FieldText",
+            columns: &["line"],
+            opens: None,
+        },
+        ViewModel {
+            id: "criteria",
+            title: "criteria",
+            entity: "Criterion",
+            columns: &["done", "group", "item", "text"],
+            opens: None,
+        },
+        ViewModel {
+            id: "criteria_text",
+            title: "criteria as written",
+            entity: "FieldText",
+            columns: &["line"],
+            opens: None,
+        },
+        ViewModel {
+            id: "test_plan",
+            title: "test_plan",
+            entity: "FieldText",
+            columns: &["line"],
+            opens: None,
+        },
+        ViewModel {
+            id: "handoff",
+            title: "handoff",
+            entity: "FieldText",
+            columns: &["line"],
+            opens: None,
+        },
+        ViewModel {
+            id: "risk",
+            title: "risk",
+            entity: "FieldText",
+            columns: &["line"],
+            opens: None,
+        },
+        ViewModel {
+            id: "touchpoints",
+            title: "touchpoints",
+            entity: "FieldText",
+            columns: &["line"],
+            opens: None,
+        },
+        ViewModel {
+            id: "overlaps",
+            title: "overlaps",
+            entity: "Overlap",
+            columns: &["ticket", "path"],
+            opens: None,
+        },
     ],
 };
 
@@ -413,10 +506,13 @@ impl TicketRows {
             Err(e) => return gone(e),
         };
         let lines = |text: &str| {
-            let mut rows: Vec<Vec<String>> = wrap(text, WRAP).into_iter().map(|l| vec![l]).collect();
+            let mut rows: Vec<Vec<String>> =
+                wrap(text, WRAP).into_iter().map(|l| vec![l]).collect();
             if rows.len() > MAX_FIELD_LINES {
                 rows.truncate(MAX_FIELD_LINES);
-                rows.push(vec!["(cut here: an agent reads the whole field with tickets.read)".into()]);
+                rows.push(vec![
+                    "(cut here: an agent reads the whole field with tickets.read)".into(),
+                ]);
             }
             if rows.is_empty() {
                 rows.push(vec!["(empty)".into()]);
@@ -454,8 +550,16 @@ impl TicketRows {
                     for (i, line) in wrap(&c.text, width).into_iter().enumerate() {
                         let first = i == 0;
                         rows.push(vec![
-                            if first { mark.to_string() } else { String::new() },
-                            if first { c.group.clone() } else { String::new() },
+                            if first {
+                                mark.to_string()
+                            } else {
+                                String::new()
+                            },
+                            if first {
+                                c.group.clone()
+                            } else {
+                                String::new()
+                            },
                             if first { c.item.clone() } else { String::new() },
                             line,
                         ]);
@@ -467,7 +571,12 @@ impl TicketRows {
                         (None, false) => "evidence: none yet".to_string(),
                     };
                     for line in wrap(&proof, width).into_iter().take(MAX_FIELD_LINES) {
-                        rows.push(vec![String::new(), String::new(), String::new(), format!("  {line}")]);
+                        rows.push(vec![
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            format!("  {line}"),
+                        ]);
                     }
                 }
                 ViewContent::Rows(rows)
@@ -475,15 +584,26 @@ impl TicketRows {
             "overlaps" => match &self.overlaps {
                 Err(e) => gone(e),
                 Ok((found, not_compared)) => {
-                    let mut rows: Vec<Vec<String>> =
-                        found.iter().map(|(t, p)| vec![t.clone(), p.clone()]).collect();
+                    let mut rows: Vec<Vec<String>> = found
+                        .iter()
+                        .map(|(t, p)| vec![t.clone(), p.clone()])
+                        .collect();
                     for t in not_compared {
-                        rows.push(vec![t.clone(), "(not compared: its branch could not be read)".into()]);
+                        rows.push(vec![
+                            t.clone(),
+                            "(not compared: its branch could not be read)".into(),
+                        ]);
                     }
                     ViewContent::Rows(rows)
                 }
             },
-            "criteria_text" => lines(detail.fields.get("criteria").map(String::as_str).unwrap_or("")),
+            "criteria_text" => lines(
+                detail
+                    .fields
+                    .get("criteria")
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            ),
             name if DEFAULT_TEMPLATE_FIELDS.contains(&name) => {
                 lines(detail.fields.get(name).map(String::as_str).unwrap_or(""))
             }
@@ -506,7 +626,11 @@ pub fn ticket_text(data: &TicketRows) -> Result<String, ForgeError> {
 
 /// The ticket page as an HTML document: [`ticket_text`] in one `pre`, with the tabs and a link back. It holds no
 /// form, no button and no script, and every character of the ticket is escaped: a ticket's markup is shown as text.
-pub fn ticket_html(project: Uuid, data: &TicketRows, dress: Option<&Dress>) -> Result<String, ForgeError> {
+pub fn ticket_html(
+    project: Uuid,
+    data: &TicketRows,
+    dress: Option<&Dress>,
+) -> Result<String, ForgeError> {
     let base = format!("/projects/{project}");
     let mut tabs: Vec<String> = PAGES
         .iter()
@@ -630,8 +754,14 @@ impl PageRows {
     /// The rows of `entity` as the first view of it shows them: the view's id, the field of each cell, and the rows.
     /// `None` when no page shows the entity or its read was not made. A board's table is drawn from this, so it shows
     /// what a fixed page shows and nothing more (`views.rs`).
-    pub fn entity_rows(&self, entity: &str) -> Option<(&'static str, &'static [&'static str], ViewContent)> {
-        let view = PAGES.into_iter().flat_map(|p| p.views).find(|v| v.entity == entity)?;
+    pub fn entity_rows(
+        &self,
+        entity: &str,
+    ) -> Option<(&'static str, &'static [&'static str], ViewContent)> {
+        let view = PAGES
+            .into_iter()
+            .flat_map(|p| p.views)
+            .find(|v| v.entity == entity)?;
         Some((view.id, view.columns, self.content(view.id)?))
     }
 
@@ -702,7 +832,10 @@ impl PageRows {
             }),
             "memory" => rows(&self.memory.clone().map(|a| a.map(|p| vec![p])), |p| {
                 let t = p.totals();
-                let clean = p.approval.as_ref().map(|a| a.by_declared_inputs.clean_secs.max(a.counted.clean_secs));
+                let clean = p
+                    .approval
+                    .as_ref()
+                    .map(|a| a.by_declared_inputs.clean_secs.max(a.counted.clean_secs));
                 vec![
                     p.mode().to_string(),
                     t.steps.to_string(),
@@ -710,7 +843,9 @@ impl PageRows {
                     t.hits.to_string(),
                     t.misses.to_string(),
                     (t.saved_millis / 1000).to_string(),
-                    clean.map_or("not stated".to_string(), |s| format!("{:.2}", s as f64 / 86_400.0)),
+                    clean.map_or("not stated".to_string(), |s| {
+                        format!("{:.2}", s as f64 / 86_400.0)
+                    }),
                 ]
             }),
             "memory_steps" => {
@@ -724,29 +859,37 @@ impl PageRows {
                         s.step_id.clone(),
                         s.predicted.to_string(),
                         s.outcome.to_string(),
-                        s.millis.map_or("-".to_string(), |m| format!("{:.1}", m as f64 / 1000.0)),
+                        s.millis
+                            .map_or("-".to_string(), |m| format!("{:.1}", m as f64 / 1000.0)),
                         cell(&s.why),
                         cell(&s.read),
                     ]
                 })
             }
             "memory_approval" => {
-                let missing = self.memory.clone().map(|a| {
-                    a.map(|p| p.approval.map(|a| a.missing).unwrap_or_default())
-                });
-                rows(&missing, |m: &String| vec![m.chars().take(2 * MEMORY_CELL).collect()])
+                let missing = self
+                    .memory
+                    .clone()
+                    .map(|a| a.map(|p| p.approval.map(|a| a.missing).unwrap_or_default()));
+                rows(&missing, |m: &String| {
+                    vec![m.chars().take(2 * MEMORY_CELL).collect()]
+                })
             }
             "cache" => rows(&self.store.clone().map(|a| a.map(|s| vec![s])), |s| {
                 vec![
                     s.bytes.to_string(),
-                    s.budget_bytes.map_or_else(|| "not known".to_string(), |b| b.to_string()),
+                    s.budget_bytes
+                        .map_or_else(|| "not known".to_string(), |b| b.to_string()),
                     s.entries.to_string(),
                     s.hits.to_string(),
                     s.misses.to_string(),
                 ]
             }),
             "cache_jobs" => rows(
-                &self.store.clone().map(|a| a.map(|s| s.jobs.into_iter().take(40).collect())),
+                &self
+                    .store
+                    .clone()
+                    .map(|a| a.map(|s| s.jobs.into_iter().take(40).collect())),
                 |j: &super::build_cache::JobUse| {
                     vec![
                         j.commit.chars().take(12).collect(),

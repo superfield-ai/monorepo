@@ -13,11 +13,11 @@ forge_core::scratch_home_ctor!();
 pub mod attempt_readers;
 pub mod attempt_state;
 pub mod bootstrap;
+pub mod build_store_mounts;
 pub mod capability;
 #[cfg(test)]
 mod capability_project_tests;
 pub mod check_reuse;
-pub mod build_store_mounts;
 pub mod check_reuse_inputs;
 pub mod closed_account;
 pub mod config;
@@ -72,11 +72,11 @@ pub mod secret_delivery;
 pub mod secrets;
 pub mod selfcheck;
 pub mod server;
+pub mod sharp_selection;
 pub mod spawn;
 pub mod startup_timing;
-pub mod sharp_selection;
-pub mod step_fastenv;
 pub mod step_custody;
+pub mod step_fastenv;
 #[cfg(test)]
 mod test_containers;
 pub mod triggers;

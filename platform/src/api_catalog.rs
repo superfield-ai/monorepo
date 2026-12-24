@@ -60,8 +60,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use superfield_platform::forge::api::{self, Standing};
 use superfield_platform::forge::pages;
-use superfield_platform::forge::views;
 use superfield_platform::forge::tickets::DEFAULT_TEMPLATE_FIELDS;
+use superfield_platform::forge::views;
 
 use crate::dave::{self, Answer};
 use crate::edge::{Api, SCOPE_AGENT_SELF};
@@ -872,8 +872,7 @@ fn forge_entities() -> impl Iterator<Item = &'static melt_ui::read_only_page::En
 /// Whether a forge row is listed now. A `pages` row needs the `pages` block of the forge's file: the catalog lists an
 /// operation only when its route would reach its own work.
 fn forge_row_listed(d: &OpDef) -> bool {
-    crate::next::pages_on()
-        || api::operation(d.id).is_none_or(|o| o.area != api::PAGES_AREA)
+    crate::next::pages_on() || api::operation(d.id).is_none_or(|o| o.area != api::PAGES_AREA)
 }
 
 /// Whether `policy` lets its audience use `def`. Mirrors the gate each real route applies.
@@ -963,9 +962,11 @@ fn op_json(d: &OpDef, forge: bool) -> Value {
 /// The operation `id` as an agent calls it, in the catalog's own shape. `None` for an id no agent or owner row has, and
 /// for a forge operation while the forge is off.
 pub(crate) fn describe(id: &str, forge: bool) -> Option<Value> {
-    let rows = OPERATIONS
-        .iter()
-        .chain(forge_operations().iter().filter(|d| forge && forge_row_listed(d)));
+    let rows = OPERATIONS.iter().chain(
+        forge_operations()
+            .iter()
+            .filter(|d| forge && forge_row_listed(d)),
+    );
     let mut found: Option<&OpDef> = None;
     for d in rows.filter(|d| d.id == id) {
         match d.audience {
@@ -979,7 +980,10 @@ pub(crate) fn describe(id: &str, forge: bool) -> Option<Value> {
 
 /// The member operation that `method` and `path` call, with the values its path names, such as `project_id`. Only the
 /// operations of the table above are looked at: a forge reply says its own next steps in the worker.
-pub(crate) fn member_operation(method: &str, path: &str) -> Option<(&'static str, Vec<(&'static str, String)>)> {
+pub(crate) fn member_operation(
+    method: &str,
+    path: &str,
+) -> Option<(&'static str, Vec<(&'static str, String)>)> {
     let asked: Vec<&str> = path.split('/').collect();
     OPERATIONS
         .iter()

@@ -800,9 +800,10 @@ impl Runtime {
         op.set_digest(&running.spec.image);
         // Sampling ends before the container does.
         drop(running.sampler);
-        let exit = running
-            .container
-            .stop_with(self.stop_signal(&running.spec.image), running.spec.stop_grace);
+        let exit = running.container.stop_with(
+            self.stop_signal(&running.spec.image),
+            running.spec.stop_grace,
+        );
         op.set_usage(running.container.final_usage());
         let exit = exit?;
         let mut state = self.read_state(name)?;

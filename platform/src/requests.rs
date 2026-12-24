@@ -1501,7 +1501,9 @@ pub(crate) fn admit(
         // way. A repository whose trunk cannot be read asks for nothing, and every check runs.
         if sub.kind == Kind::Ci && sub.workflow_version.is_some() {
             let selects = forge.as_ref().is_some_and(|forge| {
-                project_id.as_deref().is_some_and(|id| forge.prototype_selects_checks(id))
+                project_id
+                    .as_deref()
+                    .is_some_and(|id| forge.prototype_selects_checks(id))
             });
             let trunk = selects
                 .then(|| superfield_platform::forge::code::trunk_of(&repo).ok())

@@ -197,7 +197,9 @@ impl AttemptEngine {
             .reuse_grants
             .iter()
             .find(|g| g.project_id == project_id);
-        named.cloned().or_else(|| self.hosted_reuse_grant(project_id))
+        named
+            .cloned()
+            .or_else(|| self.hosted_reuse_grant(project_id))
     }
 
     /// The fingerprint of everything a step of `manifest` can depend on, or the inputs flowd cannot state.

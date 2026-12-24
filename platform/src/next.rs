@@ -637,7 +637,8 @@ pub fn advice(code: &str) -> Option<&'static Advice> {
 }
 
 /// What an agent does with a refusal whose code has no row: read the guide.
-const UNLISTED: &str = "This code has no entry of its own. The reply's detail, when it has one, is the whole reason.";
+const UNLISTED: &str =
+    "This code has no entry of its own. The reply's detail, when it has one, is the whole reason.";
 
 /// What is known when a reply is written: the ids to put into a path.
 #[derive(Default)]
@@ -841,13 +842,22 @@ pub fn after_edge_success(method: &str, path: &str, doc: &Value, with_next: bool
         _ if doc.is_object() => doc,
         _ => return None,
     };
-    let from_path = |name: &str| named.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
+    let from_path = |name: &str| {
+        named
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.as_str())
+    };
     let from_doc = |name: &str| doc.get(name).and_then(Value::as_str);
     let known = Known {
         project: from_path("project_id").or_else(|| from_doc("project_id")),
         ticket: None,
         tenant: from_doc("tenant_id").or_else(|| from_doc("owner")),
-        repository: if op == "repos.create" { from_doc("name") } else { from_doc("repository") },
+        repository: if op == "repos.create" {
+            from_doc("name")
+        } else {
+            from_doc("repository")
+        },
     };
     let mut out = doc.clone();
     after_success(op, &known, &mut out, true);
@@ -864,7 +874,10 @@ pub fn after_edge_success(method: &str, path: &str, doc: &Value, with_next: bool
 const ARRAY_LISTS: &[(&str, &str)] = &[("projects.list", "projects")];
 
 fn array_list(op: &str) -> Option<&'static str> {
-    ARRAY_LISTS.iter().find(|(id, _)| *id == op).map(|(_, key)| *key)
+    ARRAY_LISTS
+        .iter()
+        .find(|(id, _)| *id == op)
+        .map(|(_, key)| *key)
 }
 
 /// The `Link` headers of a bare-array list's plain reply, or `None` for any other call.

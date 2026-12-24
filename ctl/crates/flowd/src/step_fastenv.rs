@@ -352,10 +352,7 @@ impl AttemptStepRuntime for FastenvStepRunner {
             pgid,
             start_ticks: start_ticks(pgid).unwrap_or(0),
         };
-        if let Err(e) = std::fs::write(
-            &record,
-            serde_json::to_vec(&process).unwrap_or_default(),
-        ) {
+        if let Err(e) = std::fs::write(&record, serde_json::to_vec(&process).unwrap_or_default()) {
             signal_group(pgid, libc::SIGKILL);
             let _ = child.wait();
             let _ = self.fastenv(&step.discard);
@@ -478,7 +475,12 @@ impl AttemptStepRuntime for FastenvStepRunner {
 
     /// A step of this runtime gets no secret, no Docker API and no network. Each is refused by its stable name
     /// (`forge_sandbox::fastenv_exec::refused`).
-    fn refuse_asks(&self, step: &str, secrets: &[String], capabilities: &[String]) -> Option<String> {
+    fn refuse_asks(
+        &self,
+        step: &str,
+        secrets: &[String],
+        capabilities: &[String],
+    ) -> Option<String> {
         forge_sandbox::fastenv_exec::refuse_asks(&forge_sandbox::fastenv_exec::StepAsks {
             step,
             secrets,

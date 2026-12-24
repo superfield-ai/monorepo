@@ -159,12 +159,18 @@ pub fn validate(rule: &HostedProjectsRule) -> Result<(), String> {
     }
     let sessions = &rule.parent_sessions;
     if sessions.is_empty() || sessions.iter().any(|s| s.trim().is_empty()) {
-        return refuse("`parent_sessions` must name each enrolled session whose children act for a project".into());
+        return refuse(
+            "`parent_sessions` must name each enrolled session whose children act for a project"
+                .into(),
+        );
     }
     // An application workflow needs its project in the authority's request policy, which is built once at startup
     // (`execution::application_request_policy`). A project that appears later is not in it.
     if rule.template.0.application.is_some() {
-        return refuse("`template.application` is not supported: a hosted project runs registered workflows".into());
+        return refuse(
+            "`template.application` is not supported: a hosted project runs registered workflows"
+                .into(),
+        );
     }
     crate::execution::validate_registered_projects(std::slice::from_ref(&rule.template.0))
         .map(|_| ())
@@ -190,7 +196,10 @@ impl HostedProjects {
 
     /// The project `project_id`, admitted now when it was not yet. `None` when the id cannot be a hosted
     /// project's, so no file is looked for. A refusal is not remembered: the file may appear later.
-    pub(crate) fn admit(&self, project_id: &str) -> Option<Result<&'static RegisteredProject, String>> {
+    pub(crate) fn admit(
+        &self,
+        project_id: &str,
+    ) -> Option<Result<&'static RegisteredProject, String>> {
         if !uuid_shaped(project_id) {
             return None;
         }
@@ -219,11 +228,12 @@ impl HostedProjects {
             ));
         }
         check_repository_name(&admission.repository)?;
-        let root = self
-            .rule
-            .repositories_root
-            .canonicalize()
-            .map_err(|e| format!("repositories root {}: {e}", self.rule.repositories_root.display()))?;
+        let root = self.rule.repositories_root.canonicalize().map_err(|e| {
+            format!(
+                "repositories root {}: {e}",
+                self.rule.repositories_root.display()
+            )
+        })?;
         let repository = self.rule.repositories_root.join(&admission.repository);
         let canonical = repository
             .canonicalize()
@@ -235,7 +245,10 @@ impl HostedProjects {
             ));
         }
         if !canonical.is_dir() {
-            return Err(format!("repository {} is not a directory", repository.display()));
+            return Err(format!(
+                "repository {} is not a directory",
+                repository.display()
+            ));
         }
         let repository = canonical
             .to_str()
@@ -265,7 +278,10 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     let describe = |e: std::io::Error| format!("no admission: {}: {e}", path.display());
     let meta = std::fs::metadata(path).map_err(describe)?;
     if !meta.is_file() {
-        return Err(format!("no admission: {} is not a regular file", path.display()));
+        return Err(format!(
+            "no admission: {} is not a regular file",
+            path.display()
+        ));
     }
     let file = std::fs::File::open(path).map_err(describe)?;
     let mut bytes = Vec::new();
@@ -317,18 +333,22 @@ fn check_repository_name(repository: &str) -> Result<(), String> {
 
 impl AttemptEngine {
     /// The shadow entry `hosted_projects.check_reuse` stands for, when `project_id` is a hosted project.
-    pub(crate) fn hosted_reuse_grant(&self, project_id: &str) -> Option<crate::check_reuse::ReuseGrant> {
+    pub(crate) fn hosted_reuse_grant(
+        &self,
+        project_id: &str,
+    ) -> Option<crate::check_reuse::ReuseGrant> {
         let reuse = self.hosted.as_ref()?.rule.check_reuse.as_ref()?;
-        self.is_hosted_project(project_id).then(|| crate::check_reuse::ReuseGrant {
-            project_id: project_id.to_string(),
-            mode: crate::check_reuse::ReuseMode::Shadow,
-            steps: Vec::new(),
-            max_age_hours: reuse.max_age_hours,
-            cleared_misses: Vec::new(),
-            flake_audits: None,
-            owner_approval: None,
-            registered_workflows: true,
-        })
+        self.is_hosted_project(project_id)
+            .then(|| crate::check_reuse::ReuseGrant {
+                project_id: project_id.to_string(),
+                mode: crate::check_reuse::ReuseMode::Shadow,
+                steps: Vec::new(),
+                max_age_hours: reuse.max_age_hours,
+                cleared_misses: Vec::new(),
+                flake_audits: None,
+                owner_approval: None,
+                registered_workflows: true,
+            })
     }
 
     /// Whether `project_id` is a project of the hosted rule, and not one of `projects:`. A project of `projects:`

@@ -213,7 +213,9 @@ fn walk_dir_stats_inner(dir: &Path, bytes: &mut u64, inodes: &mut u64) -> Result
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) if gone(&e) => continue,
-            Err(e) => return Err(e).with_context(|| format!("read dir entry in {}", dir.display())),
+            Err(e) => {
+                return Err(e).with_context(|| format!("read dir entry in {}", dir.display()))
+            }
         };
         let path = entry.path();
         let file_type = match entry.file_type() {

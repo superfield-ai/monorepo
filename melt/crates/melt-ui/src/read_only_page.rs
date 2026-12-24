@@ -16,8 +16,8 @@ mod surface;
 
 pub use board::{
     control_in, valid_topic, BoardContent, BoardEntryRow, BoardRefusal, BoardTable, ReadOnlyBoard,
-    BOARD_COMPONENTS, BOARD_ENTRY, BOARD_ROLE, CONTRACT_SHAPE, MAX_BOARD_COLUMNS, MAX_BOARD_HEADINGS,
-    MAX_BOARD_NODES, MAX_BOARD_ROWS, MAX_HEADING, MAX_TEXT, MAX_TOPIC,
+    BOARD_COMPONENTS, BOARD_ENTRY, BOARD_ROLE, CONTRACT_SHAPE, MAX_BOARD_COLUMNS,
+    MAX_BOARD_HEADINGS, MAX_BOARD_NODES, MAX_BOARD_ROWS, MAX_HEADING, MAX_TEXT, MAX_TOPIC,
 };
 pub use surface::{Navigation, ReadOnlySurface, SurfaceContent};
 

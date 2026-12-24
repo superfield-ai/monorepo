@@ -144,7 +144,10 @@ impl RunRow {
             Some("selected") => format!(
                 "SELECTED by trace: {} of about {} tests, {} check(s) not reached. ",
                 s["tests_selected"].as_u64().unwrap_or(0),
-                s["tests_in_tree_by_text_scan"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".to_string()),
+                s["tests_in_tree_by_text_scan"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
                 count("not_reached"),
             ),
             Some("everything") => format!(

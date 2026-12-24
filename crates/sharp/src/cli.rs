@@ -20,8 +20,8 @@ use serde_json::Value;
 use crate::error::SharpError;
 use crate::gitlib::Repo;
 use crate::{
-    admit, blameverb, changeset, ci_trace, composeverb, diffverb, dilemma, land, logverb, mono, ops,
-    projection_git, readverbs, show, symbol_graph, task, transport, watch,
+    admit, blameverb, changeset, ci_trace, composeverb, diffverb, dilemma, land, logverb, mono,
+    ops, projection_git, readverbs, show, symbol_graph, task, transport, watch,
 };
 
 type RunFn = fn(&ArgMatches, &Repo) -> Result<Value, SharpError>;

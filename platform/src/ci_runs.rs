@@ -153,7 +153,8 @@ fn short_name(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| {
         !s.is_empty()
             && s.len() <= 128
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
     })
 }
 
@@ -176,10 +177,21 @@ fn picked(from: &Value, numbers: &[&str], names: &[&str]) -> Value {
 /// The known part of an executor's `run`: the runtime, and for each step the profile, its limits, what it used and
 /// the bound that ended it. `None` when the report names no runtime Platform knows.
 pub fn facts_of(run: &Value) -> Option<Value> {
-    let runtime = run.get("runtime").and_then(short_name).filter(|r| RUNTIMES.contains(r))?;
+    let runtime = run
+        .get("runtime")
+        .and_then(short_name)
+        .filter(|r| RUNTIMES.contains(r))?;
     let mut steps = Vec::new();
-    for step in run.get("steps").and_then(Value::as_array).into_iter().flatten().take(MAX_FACT_STEPS) {
-        let Some(id) = step.get("step").and_then(short_name) else { continue };
+    for step in run
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_FACT_STEPS)
+    {
+        let Some(id) = step.get("step").and_then(short_name) else {
+            continue;
+        };
         let account = step.get("account").unwrap_or(&Value::Null);
         let mut out = json!({
             "step": id,
@@ -197,7 +209,13 @@ pub fn facts_of(run: &Value) -> Option<Value> {
             out["exit_was_late"] = account.get("exit_was_late").and_then(Value::as_bool).into();
             out["limits"] = picked(
                 &account["limits"],
-                &["memory_bytes", "pids", "wall_clock_secs", "cpu_seconds", "disk_bytes"],
+                &[
+                    "memory_bytes",
+                    "pids",
+                    "wall_clock_secs",
+                    "cpu_seconds",
+                    "disk_bytes",
+                ],
                 &[],
             );
             if let Some(cpus) = account["limits"].get("cpus").and_then(Value::as_f64) {
@@ -205,7 +223,14 @@ pub fn facts_of(run: &Value) -> Option<Value> {
             }
             out["usage"] = picked(
                 &account["usage"],
-                &["cpu_usec", "memory_peak_bytes", "oom_kills", "io_read_bytes", "io_write_bytes", "pids_peak"],
+                &[
+                    "cpu_usec",
+                    "memory_peak_bytes",
+                    "oom_kills",
+                    "io_read_bytes",
+                    "io_write_bytes",
+                    "pids_peak",
+                ],
                 &[],
             );
             out["usage"]["not_measured"] = account["usage"]["missing"]
@@ -213,9 +238,17 @@ pub fn facts_of(run: &Value) -> Option<Value> {
                 .map(|m| m.iter().filter_map(short_name).take(8).collect::<Vec<_>>())
                 .unwrap_or_default()
                 .into();
-            out["disk"] = picked(&account["disk"], &["bytes_before", "bytes_after", "bytes_written"], &[]);
+            out["disk"] = picked(
+                &account["disk"],
+                &["bytes_before", "bytes_after", "bytes_written"],
+                &[],
+            );
             out["stopped"] = match &account["stopped"] {
-                s if s.is_object() => picked(s, &["limit_bytes", "used_bytes", "limit_secs", "used_secs"], &["limit"]),
+                s if s.is_object() => picked(
+                    s,
+                    &["limit_bytes", "used_bytes", "limit_secs", "used_secs"],
+                    &["limit"],
+                ),
                 _ => Value::Null,
             };
         }
@@ -225,7 +258,12 @@ pub fn facts_of(run: &Value) -> Option<Value> {
 }
 
 /// Keep `facts` for `request_id`. Runs inside the dispatcher's result transaction. The first record stands.
-pub fn record_facts(c: &mut Connection, tenant: &str, request_id: &str, facts: &Value) -> Result<(), Answer> {
+pub fn record_facts(
+    c: &mut Connection,
+    tenant: &str,
+    request_id: &str,
+    facts: &Value,
+) -> Result<(), Answer> {
     c.query(
         "insert into ci_run_facts (request_id, tenant_id, facts) values ($1::uuid, $2::uuid, $3::jsonb)
          on conflict do nothing",
@@ -255,9 +293,22 @@ const MAX_TRACE_BYTES: usize = 512 * 1024;
 const MAX_TRACE_ITEMS: usize = 2000;
 /// The members of a trace Platform keeps.
 const TRACE_MEMBERS: [&str; 16] = [
-    "schema", "written_by", "mode", "everything_because", "map", "changed", "changed_left_out",
-    "boundaries_fired", "reach", "tests", "checks", "graph_walked", "items_visited", "elapsed_ms",
-    "base_oid", "head_oid",
+    "schema",
+    "written_by",
+    "mode",
+    "everything_because",
+    "map",
+    "changed",
+    "changed_left_out",
+    "boundaries_fired",
+    "reach",
+    "tests",
+    "checks",
+    "graph_walked",
+    "items_visited",
+    "elapsed_ms",
+    "base_oid",
+    "head_oid",
 ];
 
 /// `v` with every text scrubbed and cut, and every list cut. `cut` is set when anything was cut.
@@ -276,7 +327,12 @@ fn bounded(v: &Value, depth: usize, cut: &mut bool) -> Value {
             if items.len() > MAX_TRACE_ITEMS {
                 *cut = true;
             }
-            items.iter().take(MAX_TRACE_ITEMS).map(|i| bounded(i, depth - 1, cut)).collect::<Vec<_>>().into()
+            items
+                .iter()
+                .take(MAX_TRACE_ITEMS)
+                .map(|i| bounded(i, depth - 1, cut))
+                .collect::<Vec<_>>()
+                .into()
         }
         Value::Object(members) if depth > 0 => Value::Object(
             members
@@ -316,7 +372,11 @@ fn trace_summary(trace: &Value, digest: &str) -> Value {
 
 /// The trace to keep for a CI request whose `params` asked for a selection, with its summary and digest. `None`
 /// when the request asked for none. `selection` is the executor's report of it, if it reported one.
-pub fn trace_of(params: &Value, commit_sha: &str, selection: Option<&Value>) -> Option<(Value, Value, String)> {
+pub fn trace_of(
+    params: &Value,
+    commit_sha: &str,
+    selection: Option<&Value>,
+) -> Option<(Value, Value, String)> {
     let asked = params.get(SELECTION_FIELD).filter(|a| a.is_object())?;
     let base = asked["base_oid"].as_str().unwrap_or_default();
     let not_reported = |why: &str| {
@@ -352,7 +412,10 @@ pub fn trace_of(params: &Value, commit_sha: &str, selection: Option<&Value>) -> 
             kept
         }
     };
-    trace["force_full_run"] = asked["force_full"].as_str().is_some_and(|w| !w.is_empty()).into();
+    trace["force_full_run"] = asked["force_full"]
+        .as_str()
+        .is_some_and(|w| !w.is_empty())
+        .into();
     if trace.to_string().len() > MAX_TRACE_BYTES {
         // Too long to keep whole. What ran is kept, and what it reached is not.
         for name in ["changed", "reach", "tests", "changed_left_out"] {
@@ -361,7 +424,12 @@ pub fn trace_of(params: &Value, commit_sha: &str, selection: Option<&Value>) -> 
         trace["cut"] = true.into();
         trace["too_long"] = true.into();
     }
-    let digest = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(trace.to_string().as_bytes())));
+    let digest = format!(
+        "sha256:{}",
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            trace.to_string().as_bytes()
+        ))
+    );
     let summary = trace_summary(&trace, &digest);
     Some((trace, summary, digest))
 }

@@ -235,7 +235,9 @@ fn build(
         },
     });
     let state = match (agent, pool) {
-        (Some(agent), Some(pool)) => member_state(facts, &pool, forge.as_deref(), root, origin, agent),
+        (Some(agent), Some(pool)) => {
+            member_state(facts, &pool, forge.as_deref(), root, origin, agent)
+        }
         (Some(_), None) => Err(json!({ "error": "store_unavailable" })),
         (None, _) => Ok(anonymous_state(facts, input["credential_refused"] == true)),
     };
@@ -243,7 +245,10 @@ fn build(
         Ok(found) => found,
         Err(mut refusal) => {
             next::after_refusal(&Known::default(), &mut refusal, facts.forge);
-            (json!({ "registered": "unknown", "refusal": refusal }), Vec::new())
+            (
+                json!({ "registered": "unknown", "refusal": refusal }),
+                Vec::new(),
+            )
         }
     };
     // The calls of the first open step are the answer to "what now".
@@ -279,7 +284,10 @@ fn anonymous_state(facts: &Facts, refused: bool) -> (Value, Vec<Value>) {
             "Hold a session token that is still good",
             Some(false),
             "A token lasts one hour. A new one needs only the agent key.",
-            &[h("sessions.login", "you registered before and hold agent.pem")],
+            &[h(
+                "sessions.login",
+                "you registered before and hold agent.pem",
+            )],
             &known,
             facts.forge,
         ));
@@ -302,7 +310,10 @@ fn anonymous_state(facts: &Facts, refused: bool) -> (Value, Vec<Value>) {
 /// The steps after registration, for a caller that has not registered: their names only.
 const AFTER_REGISTRATION: &[(&str, &str)] = &[
     ("project", "Create a project"),
-    ("repository", "Create a repository and attach it to the project"),
+    (
+        "repository",
+        "Create a repository and attach it to the project",
+    ),
     ("first_push", "Push the branch main"),
     ("ticket", "Open a ticket for a pushed branch"),
     ("queue", "Enter the ticket in the merge queue"),
@@ -334,7 +345,9 @@ fn member_state(
     agent: &str,
 ) -> Result<(Value, Vec<Value>), Value> {
     let unavailable = || json!({ "error": "store_unavailable" });
-    let mut c = pool.get(Duration::from_secs(5)).map_err(|_| unavailable())?;
+    let mut c = pool
+        .get(Duration::from_secs(5))
+        .map_err(|_| unavailable())?;
     let tenant = crate::billing::tenant_of_agent(&mut c, agent)
         .map_err(|_| unavailable())?
         .ok_or_else(|| json!({ "error": "no_tenant_renew_session" }))?;
@@ -378,13 +391,22 @@ fn member_state(
             .status()
             .is_ok_and(|s| s.success())
     });
-    steps.push(wizard_step("first_push", "Push the branch main", Some(pushed),
+    steps.push(wizard_step(
+        "first_push",
+        "Push the branch main",
+        Some(pushed),
         "Tickets land on main, so it comes first. Then push one branch per change.",
-        &[h("git.push", "push main, then a branch per change")], &known, on));
+        &[h("git.push", "push main, then a branch per change")],
+        &known,
+        on,
+    ));
 
     // The plan's steps, when the forge is on and the project can have a plan.
     let project_ref = project_id.as_deref().and_then(|id| {
-        Some(ProjectRef { tenant: Uuid::parse_str(&tenant).ok()?, project: Uuid::parse_str(id).ok()? })
+        Some(ProjectRef {
+            tenant: Uuid::parse_str(&tenant).ok()?,
+            project: Uuid::parse_str(id).ok()?,
+        })
     });
     let plan = match (forge, &project_ref, pushed) {
         (Some(forge), Some(project), true) => {
@@ -410,7 +432,9 @@ fn member_state(
     let own_plan = match (forge, &project_ref) {
         // A project this server started has no CI behind its plan, unless the rule connects one (owner decision 21).
         (Some(forge), Some(project)) => {
-            forge.starts_project_plans() && !forge.names(project) && !forge.project_plans_have_flowd()
+            forge.starts_project_plans()
+                && !forge.names(project)
+                && !forge.project_plans_have_flowd()
         }
         _ => false,
     };
@@ -427,10 +451,30 @@ fn member_state(
                 Err(e) => wizard_step("ticket", "Open a ticket for a pushed branch", None, blocked(e, &known, on), &[], &known, on),
             });
             steps.push(match &line {
-                Ok(list) => wizard_step("queue", "Enter the ticket in the merge queue", Some(!list.is_empty() || landed > 0),
+                Ok(list) => wizard_step(
+                    "queue",
+                    "Enter the ticket in the merge queue",
+                    Some(!list.is_empty() || landed > 0),
                     json!({ "line": list.iter().map(|e| e.ticket.clone()).collect::<Vec<_>>() }),
-                    &[h("queue.enter", "head_oid is the full commit id of the ticket's branch"), h("queue.read", "the line")], &known, on),
-                Err(e) => wizard_step("queue", "Enter the ticket in the merge queue", None, blocked(e, &known, on), &[], &known, on),
+                    &[
+                        h(
+                            "queue.enter",
+                            "head_oid is the full commit id of the ticket's branch",
+                        ),
+                        h("queue.read", "the line"),
+                    ],
+                    &known,
+                    on,
+                ),
+                Err(e) => wizard_step(
+                    "queue",
+                    "Enter the ticket in the merge queue",
+                    None,
+                    blocked(e, &known, on),
+                    &[],
+                    &known,
+                    on,
+                ),
             });
             steps.push(match &workflows {
                 _ if own_plan => json!({ "step": "workflow", "title": "Register a workflow", "state": "not available", "detail": NO_FLOWD, "next": [] }),
@@ -441,19 +485,42 @@ fn member_state(
             });
         }
         (Some(Err(e)), _) => {
-            for (id, title) in [("ticket", "Open a ticket for a pushed branch"), ("queue", "Enter the ticket in the merge queue"), ("workflow", "Register a workflow")] {
-                steps.push(wizard_step(id, title, None, blocked(e, &known, on), &[], &known, on));
+            for (id, title) in [
+                ("ticket", "Open a ticket for a pushed branch"),
+                ("queue", "Enter the ticket in the merge queue"),
+                ("workflow", "Register a workflow"),
+            ] {
+                steps.push(wizard_step(
+                    id,
+                    title,
+                    None,
+                    blocked(e, &known, on),
+                    &[],
+                    &known,
+                    on,
+                ));
             }
         }
         _ => {
-            let why = if on { not_yet } else { "This server has no tickets, queue or workflows: its forge is off." };
-            for (id, title) in [("ticket", "Open a ticket for a pushed branch"), ("queue", "Enter the ticket in the merge queue"), ("workflow", "Register a workflow")] {
+            let why = if on {
+                not_yet
+            } else {
+                "This server has no tickets, queue or workflows: its forge is off."
+            };
+            for (id, title) in [
+                ("ticket", "Open a ticket for a pushed branch"),
+                ("queue", "Enter the ticket in the merge queue"),
+                ("workflow", "Register a workflow"),
+            ] {
                 steps.push(json!({ "step": id, "title": title, "state": if on { "open" } else { "not available" }, "detail": why, "next": [] }));
             }
         }
     }
-    let runs = count(&mut c,
-        "select count(*)::text from service_requests where tenant_id = $1::uuid and kind = 'ci'", &[Some(&tenant)])?;
+    let runs = count(
+        &mut c,
+        "select count(*)::text from service_requests where tenant_id = $1::uuid and kind = 'ci'",
+        &[Some(&tenant)],
+    )?;
     let green = count(&mut c,
         "select count(*)::text from service_requests where tenant_id = $1::uuid and kind = 'ci' and status = 'succeeded'", &[Some(&tenant)])?;
     steps.push(if own_plan {
@@ -482,10 +549,22 @@ fn member_state(
         &[h("pages.open", "tell the person the URL")], &known, on));
     let ledger = crate::credit::ledger(&mut c, &tenant).map_err(|_| unavailable())?;
     let balance = ledger["prepaid_balance_minor"].as_u64().unwrap_or(0);
-    steps.push(wizard_step("credits", "Hold a balance", Some(balance > 0),
+    steps.push(wizard_step(
+        "credits",
+        "Hold a balance",
+        Some(balance > 0),
         json!({ "ledger": ledger }),
-        &[h("billing.ledger", "read the balance. Only the person's browser pays, on the billing page a 402 names")], &known, on));
-    Ok((json!({ "registered": true, "agent_id": agent, "tenant_id": tenant, "project_followed": project_id }), steps))
+        &[h(
+            "billing.ledger",
+            "read the balance. Only the person's browser pays, on the billing page a 402 names",
+        )],
+        &known,
+        on,
+    ));
+    Ok((
+        json!({ "registered": true, "agent_id": agent, "tenant_id": tenant, "project_followed": project_id }),
+        steps,
+    ))
 }
 
 // ---- Services ----
@@ -988,13 +1067,20 @@ fn not_available(facts: &Facts) -> Vec<String> {
         out.push("No workflow, CI run of a registered workflow, landing or ticket close in a project that started its own plan: such a project has no flowd. Its tickets and its queue's line work, and main is yours to push.".into());
         out.push("No protected flowd on this server: a landing here, where one is possible, is marked unprotected.".into());
     } else {
-        out.push("No tickets, merge queue, workflows or project pages: the forge is off on this server.".into());
+        out.push(
+            "No tickets, merge queue, workflows or project pages: the forge is off on this server."
+                .into(),
+        );
     }
     if !facts.build_store {
-        out.push("No build cache: the two cache calls in the catalog answer a refusal here.".into());
+        out.push(
+            "No build cache: the two cache calls in the catalog answer a refusal here.".into(),
+        );
     }
     if !facts.dave {
-        out.push("No Dave: no model provider is configured, so the conversation routes refuse.".into());
+        out.push(
+            "No Dave: no model provider is configured, so the conversation routes refuse.".into(),
+        );
     }
     if !facts.executor {
         out.push("No CI, audit, task or deployment runs: no executor is configured.".into());
@@ -1038,15 +1124,26 @@ fn md_step(out: &mut String, step: &Value) {
 fn as_markdown(doc: &Value) -> String {
     let mut out = String::new();
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
-    out.push_str(&format!("# Superfield agent guide\n\n{}\n\n", text(&doc["about"])));
-    out.push_str(&format!("- Origin: `{}`\n- This guide: `GET {PATH}`\n- You: `{}`\n\n", text(&doc["origin"]), doc["caller"]));
+    out.push_str(&format!(
+        "# Superfield agent guide\n\n{}\n\n",
+        text(&doc["about"])
+    ));
+    out.push_str(&format!(
+        "- Origin: `{}`\n- This guide: `GET {PATH}`\n- You: `{}`\n\n",
+        text(&doc["origin"]),
+        doc["caller"]
+    ));
     out.push_str("## What to do now\n\n");
     for step in doc["next"].as_array().into_iter().flatten() {
         md_step(&mut out, step);
     }
     out.push_str("\n## Your progress\n\n");
     for s in doc["wizard"].as_array().into_iter().flatten() {
-        out.push_str(&format!("### {} [{}]\n\n", text(&s["title"]), text(&s["state"])));
+        out.push_str(&format!(
+            "### {} [{}]\n\n",
+            text(&s["title"]),
+            text(&s["state"])
+        ));
         match &s["detail"] {
             Value::String(d) if d.is_empty() => {}
             Value::String(d) => out.push_str(&format!("{d}\n\n")),
@@ -1067,17 +1164,27 @@ fn as_markdown(doc: &Value) -> String {
         text(&ci["example_flow_file"]["text"]),
         text(&ci["example_flow_file"]["rules"])
     ));
-    out.push_str(&format!("**operation.** {} Examples: `test`, `check`, `ci`.\n\n", text(&ci["operation_values"]["rule"])));
+    out.push_str(&format!(
+        "**operation.** {} Examples: `test`, `check`, `ci`.\n\n",
+        text(&ci["operation_values"]["rule"])
+    ));
     out.push_str(&format!("{}\n\n", text(&ci["names_the_workflow"])));
     for step in ci["calls"].as_array().into_iter().flatten() {
         md_step(&mut out, step);
     }
-    out.push_str(&format!("\nExample:\n\n```sh\n{}\n```\n\n", text(&ci["example"])));
+    out.push_str(&format!(
+        "\nExample:\n\n```sh\n{}\n```\n\n",
+        text(&ci["example"])
+    ));
     out.push_str("## CI memory: predictions in shadow\n\n");
     let memory = &doc["ci_memory"];
     out.push_str(&format!("{}\n\n", text(&memory["what_it_is"])));
     out.push_str("A step is predicted reusable when all of this holds:\n\n");
-    for line in memory["when_a_step_is_predicted_reusable"].as_array().into_iter().flatten() {
+    for line in memory["when_a_step_is_predicted_reusable"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         out.push_str(&format!("- {}\n", text(line)));
     }
     out.push_str(&format!(
@@ -1086,7 +1193,11 @@ fn as_markdown(doc: &Value) -> String {
         text(&memory["declare_inputs"]["example_flow_file"]),
         text(&memory["declare_inputs"]["what_the_example_shows"])
     ));
-    for line in memory["build_your_project_so_it_works"].as_array().into_iter().flatten() {
+    for line in memory["build_your_project_so_it_works"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         out.push_str(&format!("- {}\n", text(line)));
     }
     out.push_str(&format!(
@@ -1103,19 +1214,37 @@ fn as_markdown(doc: &Value) -> String {
     let back = &doc["coming_back"];
     out.push_str(&format!("{}\n\n", text(&back["first"])));
     for p in back["paths"].as_array().into_iter().flatten() {
-        out.push_str(&format!("### You hold {}\n\n{} Changes: {}.\n\n", text(&p["you_hold"]), text(&p["do"]), text(&p["changes"])));
+        out.push_str(&format!(
+            "### You hold {}\n\n{} Changes: {}.\n\n",
+            text(&p["you_hold"]),
+            text(&p["do"]),
+            text(&p["changes"])
+        ));
         if p["call"].is_object() {
             md_step(&mut out, &p["call"]);
         }
         out.push('\n');
     }
-    for key in ["fresh_address", "page_says_not_connected", "both_keys_lost", "scripts"] {
+    for key in [
+        "fresh_address",
+        "page_says_not_connected",
+        "both_keys_lost",
+        "scripts",
+    ] {
         out.push_str(&format!("{}\n\n", text(&back[key])));
     }
     out.push_str("## Services\n\n");
     for s in doc["services"].as_array().into_iter().flatten() {
-        let state = if s["available"] == true { "available" } else { "not available here" };
-        out.push_str(&format!("### {} [{state}]\n\n{}\n\n", text(&s["service"]), text(&s["for"])));
+        let state = if s["available"] == true {
+            "available"
+        } else {
+            "not available here"
+        };
+        out.push_str(&format!(
+            "### {} [{state}]\n\n{}\n\n",
+            text(&s["service"]),
+            text(&s["for"])
+        ));
         if let Some(note) = s["note"].as_str() {
             out.push_str(&format!("{note}\n\n"));
         }
@@ -1136,7 +1265,11 @@ fn as_markdown(doc: &Value) -> String {
             out.push_str(&format!("**{q}** {}\n\n", text(&f["answer"])));
             continue;
         }
-        out.push_str(&format!("### `{}`\n\n{}\n\n", text(&f["refusal"]), text(&f["meaning"])));
+        out.push_str(&format!(
+            "### `{}`\n\n{}\n\n",
+            text(&f["refusal"]),
+            text(&f["meaning"])
+        ));
         for step in f["next"].as_array().into_iter().flatten() {
             md_step(&mut out, step);
         }

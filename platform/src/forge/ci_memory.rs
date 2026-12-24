@@ -440,7 +440,11 @@ pub struct LogTotals {
 impl PredictedCheck {
     /// Whether flowd predicted that an earlier result would have stood: by an identical tree or by declared inputs.
     pub fn predicted_reuse(&self) -> bool {
-        self.would_reuse.is_some() || self.inputs.as_ref().is_some_and(|i| i.prediction == "reuse")
+        self.would_reuse.is_some()
+            || self
+                .inputs
+                .as_ref()
+                .is_some_and(|i| i.prediction == "reuse")
     }
 
     fn outcome(&self) -> &'static str {
@@ -494,18 +498,29 @@ impl Predictions {
                     .as_ref()
                     .or_else(|| inputs.and_then(|i| i.source.as_ref()));
                 let why = if check.predicted_reuse() {
-                    let by = if check.would_reuse.is_some() { "an identical tree" } else { "the same declared inputs" };
+                    let by = if check.would_reuse.is_some() {
+                        "an identical tree"
+                    } else {
+                        "the same declared inputs"
+                    };
                     match source {
-                        Some(s) => format!("{by} as the run of commit {} that passed", short(&s.source_oid)),
+                        Some(s) => format!(
+                            "{by} as the run of commit {} that passed",
+                            short(&s.source_oid)
+                        ),
                         None => by.to_string(),
                     }
                 } else {
-                    let first = inputs.and_then(|i| i.because.first()).or(check.because.first());
+                    let first = inputs
+                        .and_then(|i| i.because.first())
+                        .or(check.because.first());
                     first.cloned().unwrap_or_default()
                 };
                 let read = match inputs.and_then(|i| i.reads.as_ref()) {
                     None => "no record".to_string(),
-                    Some(r) if r.path_count == 0 && r.unusable_because.is_empty() => "opened no file".to_string(),
+                    Some(r) if r.path_count == 0 && r.unusable_because.is_empty() => {
+                        "opened no file".to_string()
+                    }
                     Some(r) if r.path_count == 0 => "no record".to_string(),
                     Some(r) => {
                         let shown: Vec<&str> = r.paths.iter().take(4).map(String::as_str).collect();
@@ -518,7 +533,11 @@ impl Predictions {
                     commit: short(&run.source_oid),
                     decided_at: run.decided_at,
                     step_id: check.step_id.clone(),
-                    predicted: if check.predicted_reuse() { "reuse" } else { "run" },
+                    predicted: if check.predicted_reuse() {
+                        "reuse"
+                    } else {
+                        "run"
+                    },
                     outcome: check.outcome(),
                     passed: check.passed,
                     millis: check.millis(),

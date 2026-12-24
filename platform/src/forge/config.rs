@@ -139,12 +139,12 @@ use super::build_store::StoreSettings;
 use super::members::{BrowserRole, ReaderGrant};
 use super::plan_client::HostedPlanClient;
 use super::project_plans::{PlanPrograms, ProjectPlans};
-use super::ReposRoot;
-use std::sync::Arc;
 use super::trunk_build::{StepReadSettings, TrunkJobs};
 use super::views::PagesStore;
 use super::workflows::WorkflowDigest;
+use super::ReposRoot;
 use super::{Component, ForgeError, ProjectRef, Unsupported};
+use std::sync::Arc;
 
 /// The setting. It names a file, and that file holds no secret. It may name files that do.
 pub const CONFIG_ENV: &str = "PLATFORM_FORGE_CONFIG";
@@ -417,7 +417,9 @@ impl FileBuildStore {
         }
         let flowd_builds = match self.flowd_builds {
             Some(f) if !(5..=3600).contains(&f.settle_after_secs) => {
-                return Err("build_store.flowd_builds.settle_after_secs must be 5 to 3600".to_string());
+                return Err(
+                    "build_store.flowd_builds.settle_after_secs must be 5 to 3600".to_string(),
+                );
             }
             Some(f) => Some(super::build_store::FlowdBuilds {
                 settle_after: Duration::from_secs(f.settle_after_secs),
@@ -425,8 +427,9 @@ impl FileBuildStore {
                     .projects
                     .iter()
                     .map(|id| {
-                        Uuid::parse_str(id)
-                            .map_err(|_| format!("build_store.flowd_builds.projects: {id:?} is no project id"))
+                        Uuid::parse_str(id).map_err(|_| {
+                            format!("build_store.flowd_builds.projects: {id:?} is no project id")
+                        })
                     })
                     .collect::<Result<_, _>>()?,
             }),
@@ -634,7 +637,8 @@ impl ForgeConfig {
                 takes_reuse: entry.reuse_decided_in.is_some(),
                 readers: entry.readers,
                 fills_build_store: entry.fills_build_store,
-                prototype_unprotected_receipt: entry.prototype_only_accept_unprotected_flowd_receipt,
+                prototype_unprotected_receipt: entry
+                    .prototype_only_accept_unprotected_flowd_receipt,
             };
             if projects.insert(id, config).is_some() {
                 return Err(format!("project {id} appears twice"));
@@ -768,7 +772,8 @@ impl ForgeConfig {
             _ => Err(ForgeError::Refused {
                 status: 409,
                 code: "forge_landing_workflow_is_the_operators".to_string(),
-                detail: "this project's landing workflow is named in the server's own file".to_string(),
+                detail: "this project's landing workflow is named in the server's own file"
+                    .to_string(),
                 retryable: false,
             }),
         }
@@ -778,13 +783,19 @@ impl ForgeConfig {
     /// checks by Sharp's trace. Only a project with a plan service of its own can turn it on.
     pub fn prototype_selects_checks(&self, project: &str) -> bool {
         match (Uuid::parse_str(project), &self.project_plans) {
-            (Ok(id), Some(plans)) if !self.projects.contains_key(&id) => plans.prototype_selects_checks(id),
+            (Ok(id), Some(plans)) if !self.projects.contains_key(&id) => {
+                plans.prototype_selects_checks(id)
+            }
             _ => false,
         }
     }
 
     /// PROTOTYPE ONLY (owner decision 24): turn check selection on or off for a project.
-    pub fn set_prototype_check_selection(&self, project: &ProjectRef, on: bool) -> Result<(), ForgeError> {
+    pub fn set_prototype_check_selection(
+        &self,
+        project: &ProjectRef,
+        on: bool,
+    ) -> Result<(), ForgeError> {
         match &self.project_plans {
             Some(plans) if !self.names(project) => {
                 plans.set_prototype_check_selection(project.project, on)
@@ -895,12 +906,15 @@ impl ForgeConfig {
             return Ok(p.repository.clone());
         }
         match &self.project_plans {
-            Some(plans) => plans.repository(project).ok_or_else(|| ForgeError::Refused {
-                status: 409,
-                code: "forge_project_plan_not_started".to_string(),
-                detail: "the project's plan starts with the first read of its tickets".to_string(),
-                retryable: true,
-            }),
+            Some(plans) => plans
+                .repository(project)
+                .ok_or_else(|| ForgeError::Refused {
+                    status: 409,
+                    code: "forge_project_plan_not_started".to_string(),
+                    detail: "the project's plan starts with the first read of its tickets"
+                        .to_string(),
+                    retryable: true,
+                }),
             None => Err(Unsupported::new(
                 "forge_project_not_configured",
                 Component::Platform,
@@ -920,9 +934,7 @@ impl ForgeConfig {
         match (self.projects.get(&id), &self.project_plans) {
             (Some(p), _) => p.repository == name,
             // A project that chose a landing workflow lands by its queue from then on (owner decision 21).
-            (None, Some(plans)) => {
-                plans.landing_workflow(id).is_some() && plans.governs(id, name)
-            }
+            (None, Some(plans)) => plans.landing_workflow(id).is_some() && plans.governs(id, name),
             (None, None) => false,
         }
     }

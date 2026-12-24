@@ -57,7 +57,9 @@ pub fn routes(mut router: Router, api: &Arc<Api>) -> Router {
     let api = api.clone();
     let t = api.clone();
     router
-        .get("/projects/:id/tickets/:ticket", move |req| page(t.clone(), req))
+        .get("/projects/:id/tickets/:ticket", move |req| {
+            page(t.clone(), req)
+        })
         .get("/projects/:id/:page", move |req| page(api.clone(), req))
 }
 

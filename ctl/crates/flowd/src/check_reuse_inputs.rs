@@ -60,7 +60,9 @@ pub(crate) const NOT_THE_PINNED_GATE: &str =
 
 /// Where the step runtime leaves what it observed of the last step of an attempt.
 pub(crate) fn observed_path(run_root: &Path, execution: &str) -> PathBuf {
-    run_root.join("step-reads").join(format!("{execution}.json"))
+    run_root
+        .join("step-reads")
+        .join(format!("{execution}.json"))
 }
 
 /// The file `fastenv exec --read-record` writes (`fastenv.exec-read-record.v1`), as far as flowd reads it.
@@ -87,9 +89,9 @@ struct TreeEntry {
 
 /// Whether `path` (a file, or a listed folder that ends in a slash) is inside one of the declared inputs.
 fn covered(declared: &[String], path: &str) -> bool {
-    declared.iter().any(|d| {
-        d == "./" || d == path || (d.ends_with('/') && path.starts_with(d.as_str()))
-    })
+    declared
+        .iter()
+        .any(|d| d == "./" || d == path || (d.ends_with('/') && path.starts_with(d.as_str())))
 }
 
 fn some(paths: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -101,7 +103,15 @@ impl AttemptEngine {
         let clone = self.clone_path(project_id);
         let out = forge_git::run_in(
             "git",
-            &["-C", clone.to_str()?, "ls-tree", "-r", "-z", "--full-tree", oid],
+            &[
+                "-C",
+                clone.to_str()?,
+                "ls-tree",
+                "-r",
+                "-z",
+                "--full-tree",
+                oid,
+            ],
             None,
         );
         if !out.exit_ok {
@@ -122,7 +132,10 @@ impl AttemptEngine {
     }
 
     /// The digest of the declared paths in a commit, and the entries it covers.
-    fn declared_digest(entries: &[TreeEntry], declared: &[String]) -> (String, BTreeMap<String, String>) {
+    fn declared_digest(
+        entries: &[TreeEntry],
+        declared: &[String],
+    ) -> (String, BTreeMap<String, String>) {
         let inside: BTreeMap<String, String> = entries
             .iter()
             .filter(|e| covered(declared, &e.path))
@@ -502,7 +515,12 @@ impl AttemptEngine {
     }
 
     /// What flowd can say about why a step failed where its declared inputs were the same as in a run that passed.
-    fn miss_cause(&self, shadow: &ShadowRecord, step: &str, inputs: &InputPrediction) -> Vec<String> {
+    fn miss_cause(
+        &self,
+        shadow: &ShadowRecord,
+        step: &str,
+        inputs: &InputPrediction,
+    ) -> Vec<String> {
         let mut cause = Vec::new();
         let Some(source) = &inputs.source else {
             return cause;
@@ -600,7 +618,11 @@ impl AttemptEngine {
             }
         }
         let clean = |steps: &BTreeMap<String, Step>| {
-            let span = |s: &Step| s.last.unwrap_or(0).saturating_sub(s.clean_from.unwrap_or(0));
+            let span = |s: &Step| {
+                s.last
+                    .unwrap_or(0)
+                    .saturating_sub(s.clean_from.unwrap_or(0))
+            };
             steps.values().map(span).min().unwrap_or(0)
         };
         let (mut counted, mut declared) = (SampleState::default(), SampleState::default());
@@ -614,14 +636,28 @@ impl AttemptEngine {
                 let Some(passed) = step.passed else { continue };
                 if step.would_reuse.is_some() {
                     let at = record.decided_at;
-                    count(&mut counted, &mut counted_steps, &step.step_id, at, !passed, 0);
+                    count(
+                        &mut counted,
+                        &mut counted_steps,
+                        &step.step_id,
+                        at,
+                        !passed,
+                        0,
+                    );
                 }
                 let Some(inputs) = step.inputs.as_ref().filter(|i| i.prediction == "reuse") else {
                     continue;
                 };
                 let millis = inputs.millis.unwrap_or(0);
                 let at = record.decided_at;
-                count(&mut declared, &mut declared_steps, &step.step_id, at, !passed, millis);
+                count(
+                    &mut declared,
+                    &mut declared_steps,
+                    &step.step_id,
+                    at,
+                    !passed,
+                    millis,
+                );
             }
         }
         counted.clean_secs = clean(&counted_steps);

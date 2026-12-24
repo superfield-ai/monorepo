@@ -90,7 +90,11 @@ pub struct Look {
 
 impl Default for Look {
     fn default() -> Self {
-        Look { scheme: "paper", accent: "none", density: "regular" }
+        Look {
+            scheme: "paper",
+            accent: "none",
+            density: "regular",
+        }
     }
 }
 
@@ -140,7 +144,10 @@ a,b.tab{color:var(--ac)}\
 /// The source expression that names [`STYLE_SHEET`] in a policy: `'sha256-<base64>'`.
 pub fn style_source() -> String {
     let hash = Sha256::digest(STYLE_SHEET.as_bytes());
-    format!("'sha256-{}'", base64::engine::general_purpose::STANDARD.encode(hash))
+    format!(
+        "'sha256-{}'",
+        base64::engine::general_purpose::STANDARD.encode(hash)
+    )
 }
 
 /// The policy of every forge page while `pages` is on. It names the one style sheet by hash, so a `style` attribute
@@ -187,7 +194,12 @@ pub struct ViewRefusal {
 
 impl ViewRefusal {
     fn new(status: u16, code: &'static str, detail: Value) -> Self {
-        ViewRefusal { status, code, detail, retryable: false }
+        ViewRefusal {
+            status,
+            code,
+            detail,
+            retryable: false,
+        }
     }
 
     /// A rule of the page document failed.
@@ -200,12 +212,20 @@ impl ViewRefusal {
     }
 
     fn entry(field: &str, rule: impl ToString) -> Self {
-        Self::new(422, "forge_entry_invalid", json!({ "field": field, "rule": rule.to_string() }))
+        Self::new(
+            422,
+            "forge_entry_invalid",
+            json!({ "field": field, "rule": rule.to_string() }),
+        )
     }
 
     fn store(what: &Path, e: impl std::fmt::Display) -> Self {
         eprintln!("forge: forge_pages_store_failed: {}: {e}", what.display());
-        Self::new(500, "forge_pages_store_failed", json!("see the server's log"))
+        Self::new(
+            500,
+            "forge_pages_store_failed",
+            json!("see the server's log"),
+        )
     }
 
     pub fn to_json(&self) -> Value {
@@ -226,7 +246,12 @@ impl From<BoardRefusal> for ViewRefusal {
         if r.rule == "chord_pin_unverified" {
             return ViewRefusal::new(500, "chord_pin_unverified", json!(r.got));
         }
-        ViewRefusal::rule(r.rule, &format!("/board{}", r.path), r.got, json!(r.allowed))
+        ViewRefusal::rule(
+            r.rule,
+            &format!("/board{}", r.path),
+            r.got,
+            json!(r.allowed),
+        )
     }
 }
 
@@ -261,7 +286,10 @@ const RESERVED_STARTS: [&str; 4] = ["superfield", "agent board", "preview", "loo
 pub fn board_entities() -> Vec<EntityModel> {
     let mut out: Vec<EntityModel> = Vec::new();
     for name in BOARD_ENTITIES {
-        let found = pages::PAGES.into_iter().flat_map(|p| p.entities).find(|e| e.name == name);
+        let found = pages::PAGES
+            .into_iter()
+            .flat_map(|p| p.entities)
+            .find(|e| e.name == name);
         if let Some(entity) = found {
             out.push(*entity);
         }
@@ -289,7 +317,10 @@ pub fn canonical(v: &Value) -> String {
 }
 
 fn digest_of(canonical: &str) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(canonical.as_bytes())))
+    format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(canonical.as_bytes()))
+    )
 }
 
 /// The 64 hex digits of a version's name, or `None` when `digest` is not one.
@@ -307,9 +338,14 @@ fn hidden_character(v: &Value, path: &str) -> Option<String> {
     };
     match v {
         Value::String(s) => hidden(s).then(|| path.to_string()),
-        Value::Array(a) => a.iter().enumerate().find_map(|(i, x)| hidden_character(x, &format!("{path}/{i}"))),
+        Value::Array(a) => a
+            .iter()
+            .enumerate()
+            .find_map(|(i, x)| hidden_character(x, &format!("{path}/{i}"))),
         Value::Object(m) => m.iter().find_map(|(k, x)| {
-            hidden(k).then(|| format!("{path}/{k}")).or_else(|| hidden_character(x, &format!("{path}/{k}")))
+            hidden(k)
+                .then(|| format!("{path}/{k}"))
+                .or_else(|| hidden_character(x, &format!("{path}/{k}")))
         }),
         _ => None,
     }
@@ -331,7 +367,9 @@ fn plain_text(v: &Value) -> Result<(), ViewRefusal> {
 
 fn reserved(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
-    RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(text.trim()))
+    RESERVED_WORDS
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(text.trim()))
         || RESERVED_STARTS.iter().any(|s| lower.starts_with(s))
 }
 
@@ -355,14 +393,21 @@ impl Checked {
     }
 }
 
-fn token(style: &Map<String, Value>, key: &str, allowed: &[&'static str], default: &'static str) -> Result<&'static str, ViewRefusal> {
+fn token(
+    style: &Map<String, Value>,
+    key: &str,
+    allowed: &[&'static str],
+    default: &'static str,
+) -> Result<&'static str, ViewRefusal> {
     match style.get(key) {
         None => Ok(default),
         Some(v) => allowed
             .iter()
             .find(|word| v.as_str() == Some(**word))
             .copied()
-            .ok_or_else(|| ViewRefusal::rule("style_token", &format!("/style/{key}"), v, json!(allowed))),
+            .ok_or_else(|| {
+                ViewRefusal::rule("style_token", &format!("/style/{key}"), v, json!(allowed))
+            }),
     }
 }
 
@@ -377,24 +422,52 @@ pub fn check(doc: &Value) -> Result<Checked, ViewRefusal> {
             json!({ "bytes": text.len(), "allowed": MAX_DOCUMENT_BYTES }),
         ));
     }
-    let top = doc
-        .as_object()
-        .ok_or_else(|| ViewRefusal::rule("shape", "", "not an object", json!(["format", "style", "board"])))?;
-    if let Some(key) = top.keys().find(|k| !["format", "style", "board"].contains(&k.as_str())) {
-        return Err(ViewRefusal::rule("unknown_field", &format!("/{key}"), key, json!(["format", "style", "board"])));
+    let top = doc.as_object().ok_or_else(|| {
+        ViewRefusal::rule(
+            "shape",
+            "",
+            "not an object",
+            json!(["format", "style", "board"]),
+        )
+    })?;
+    if let Some(key) = top
+        .keys()
+        .find(|k| !["format", "style", "board"].contains(&k.as_str()))
+    {
+        return Err(ViewRefusal::rule(
+            "unknown_field",
+            &format!("/{key}"),
+            key,
+            json!(["format", "style", "board"]),
+        ));
     }
     if top.get("format").and_then(Value::as_u64) != Some(FORMAT) {
-        let got = top.get("format").map_or("none".to_string(), Value::to_string);
+        let got = top
+            .get("format")
+            .map_or("none".to_string(), Value::to_string);
         return Err(ViewRefusal::rule("format", "/format", got, json!([FORMAT])));
     }
     plain_text(doc)?;
     let mut look = Look::default();
     if let Some(style) = top.get("style") {
-        let style = style
-            .as_object()
-            .ok_or_else(|| ViewRefusal::rule("shape", "/style", "not an object", json!(["scheme", "accent", "density"])))?;
-        if let Some(key) = style.keys().find(|k| !["scheme", "accent", "density"].contains(&k.as_str())) {
-            return Err(ViewRefusal::rule("unknown_field", &format!("/style/{key}"), key, json!(["scheme", "accent", "density"])));
+        let style = style.as_object().ok_or_else(|| {
+            ViewRefusal::rule(
+                "shape",
+                "/style",
+                "not an object",
+                json!(["scheme", "accent", "density"]),
+            )
+        })?;
+        if let Some(key) = style
+            .keys()
+            .find(|k| !["scheme", "accent", "density"].contains(&k.as_str()))
+        {
+            return Err(ViewRefusal::rule(
+                "unknown_field",
+                &format!("/style/{key}"),
+                key,
+                json!(["scheme", "accent", "density"]),
+            ));
         }
         look = Look {
             scheme: token(style, "scheme", &SCHEMES, look.scheme)?,
@@ -407,7 +480,11 @@ pub fn check(doc: &Value) -> Result<Checked, ViewRefusal> {
         Some(spec) => {
             let board = ReadOnlyBoard::new(spec, &board_entities())?;
             for (entity, column) in REQUIRED_COLUMNS {
-                if board.columns_of(entity).iter().any(|columns| !columns.iter().any(|c| c == column)) {
+                if board
+                    .columns_of(entity)
+                    .iter()
+                    .any(|columns| !columns.iter().any(|c| c == column))
+                {
                     return Err(ViewRefusal::rule(
                         "required_column",
                         "/board/surfaces/desktop",
@@ -416,7 +493,9 @@ pub fn check(doc: &Value) -> Result<Checked, ViewRefusal> {
                     ));
                 }
             }
-            let children = spec.pointer("/surfaces/desktop/children").and_then(Value::as_array);
+            let children = spec
+                .pointer("/surfaces/desktop/children")
+                .and_then(Value::as_array);
             for (i, child) in children.into_iter().flatten().enumerate() {
                 if let Some(text) = child.pointer("/props/text").and_then(Value::as_str) {
                     if reserved(text) {
@@ -432,7 +511,13 @@ pub fn check(doc: &Value) -> Result<Checked, ViewRefusal> {
             Some(board)
         }
     };
-    Ok(Checked { document: doc.clone(), digest: digest_of(&text), canonical: text, look, board })
+    Ok(Checked {
+        document: doc.clone(),
+        digest: digest_of(&text),
+        canonical: text,
+        look,
+        board,
+    })
 }
 
 /// Everything an agent needs to write a document without guessing: the tokens, the components with their props, the
@@ -511,7 +596,12 @@ pub fn vocabulary() -> Value {
 /// One whole page document with every kind of component. `pages.read` answers it, so an agent starts from a document
 /// the rules accept.
 pub fn example() -> Value {
-    let text = |names: &[&str]| -> Vec<Value> { names.iter().map(|n| json!({ "name": n, "type": "text" })).collect() };
+    let text = |names: &[&str]| -> Vec<Value> {
+        names
+            .iter()
+            .map(|n| json!({ "name": n, "type": "text" }))
+            .collect()
+    };
     json!({
         "format": FORMAT,
         "style": { "scheme": "ink", "accent": "green", "density": "regular" },
@@ -589,33 +679,60 @@ impl StoredEntry {
 
 /// The checked fields of a new entry: topic, title, detail, state.
 pub fn check_entry(body: &Value) -> Result<(String, String, String, String), ViewRefusal> {
-    let map = body.as_object().ok_or_else(|| ViewRefusal::entry("", "the body is an object"))?;
-    if let Some(key) = map.keys().find(|k| !["topic", "title", "detail", "state"].contains(&k.as_str())) {
-        return Err(ViewRefusal::entry(key, "unknown field. The fields are topic, title, detail and state"));
+    let map = body
+        .as_object()
+        .ok_or_else(|| ViewRefusal::entry("", "the body is an object"))?;
+    if let Some(key) = map
+        .keys()
+        .find(|k| !["topic", "title", "detail", "state"].contains(&k.as_str()))
+    {
+        return Err(ViewRefusal::entry(
+            key,
+            "unknown field. The fields are topic, title, detail and state",
+        ));
     }
     plain_text(body)?;
     let field = |name: &str| map.get(name).map(|v| v.as_str().map(str::to_string));
     let topic = field("topic").flatten().unwrap_or_default();
     if !valid_topic(&topic) {
-        return Err(ViewRefusal::entry("topic", format!("1 to {MAX_TOPIC} of a to z, 0 to 9 and -")));
+        return Err(ViewRefusal::entry(
+            "topic",
+            format!("1 to {MAX_TOPIC} of a to z, 0 to 9 and -"),
+        ));
     }
     let title = field("title").flatten().unwrap_or_default();
     let count = title.chars().count();
     if count == 0 || count > MAX_ENTRY_TITLE || title.trim() != title {
-        return Err(ViewRefusal::entry("title", format!("1 to {MAX_ENTRY_TITLE} characters, with no space at either end")));
+        return Err(ViewRefusal::entry(
+            "title",
+            format!("1 to {MAX_ENTRY_TITLE} characters, with no space at either end"),
+        ));
     }
     if reserved(&title) {
-        return Err(ViewRefusal::entry("title", "not a tab's name, and not a start with Superfield, Agent board, Preview or Look:"));
+        return Err(ViewRefusal::entry(
+            "title",
+            "not a tab's name, and not a start with Superfield, Agent board, Preview or Look:",
+        ));
     }
     let detail = match field("detail") {
         None => String::new(),
         Some(Some(d)) if d.chars().count() <= MAX_ENTRY_DETAIL => d,
-        Some(_) => return Err(ViewRefusal::entry("detail", format!("text of 0 to {MAX_ENTRY_DETAIL} characters"))),
+        Some(_) => {
+            return Err(ViewRefusal::entry(
+                "detail",
+                format!("text of 0 to {MAX_ENTRY_DETAIL} characters"),
+            ))
+        }
     };
     let state = match field("state") {
         None => "neutral".to_string(),
         Some(Some(s)) if STATES.contains(&s.as_str()) => s,
-        Some(_) => return Err(ViewRefusal::entry("state", format!("one of {}", STATES.join(", ")))),
+        Some(_) => {
+            return Err(ViewRefusal::entry(
+                "state",
+                format!("one of {}", STATES.join(", ")),
+            ))
+        }
     };
     Ok((topic, title, detail, state))
 }
@@ -667,7 +784,9 @@ pub struct Published {
 
 /// The time now, as seconds and as text in UTC.
 pub fn now() -> (u64, String) {
-    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let text = time::OffsetDateTime::from_unix_timestamp(i64::try_from(unix).unwrap_or(0))
         .map(|t| {
             format!(
@@ -687,7 +806,9 @@ pub fn now() -> (u64, String) {
 fn lock_of(dir: &Path) -> &'static Mutex<()> {
     static LOCKS: Mutex<BTreeMap<PathBuf, &'static Mutex<()>>> = Mutex::new(BTreeMap::new());
     let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-    locks.entry(dir.to_path_buf()).or_insert_with(|| Box::leak(Box::default()))
+    locks
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| Box::leak(Box::default()))
 }
 
 /// The page documents and entries on this host: `pages.root` of the forge's file.
@@ -708,7 +829,9 @@ impl PagesStore {
 
     /// One project's folder. Both ids are the database's.
     fn dir(&self, project: &ProjectRef) -> PathBuf {
-        self.root.join(project.tenant.to_string()).join(project.project.to_string())
+        self.root
+            .join(project.tenant.to_string())
+            .join(project.project.to_string())
     }
 
     fn made(&self, project: &ProjectRef) -> Result<PathBuf, ViewRefusal> {
@@ -725,14 +848,19 @@ impl PagesStore {
     }
 
     /// The project's lock. A writer that cannot take it is told to send the call again.
-    fn lock(&self, project: &ProjectRef) -> Result<std::sync::MutexGuard<'static, ()>, ViewRefusal> {
+    fn lock(
+        &self,
+        project: &ProjectRef,
+    ) -> Result<std::sync::MutexGuard<'static, ()>, ViewRefusal> {
         match lock_of(&self.dir(project)).try_lock() {
             Ok(held) => Ok(held),
             Err(TryLockError::Poisoned(p)) => Ok(p.into_inner()),
             Err(TryLockError::WouldBlock) => Err(ViewRefusal {
                 status: 409,
                 code: "forge_pages_busy",
-                detail: json!("another write of this project's pages is under way. Send the call again"),
+                detail: json!(
+                    "another write of this project's pages is under way. Send the call again"
+                ),
                 retryable: true,
             }),
         }
@@ -757,19 +885,30 @@ impl PagesStore {
     }
 
     /// One version, when it is stored and still hashes to its name. A file that does not is not served.
-    pub fn version(&self, project: &ProjectRef, digest: &str) -> Result<Option<StoredVersion>, ViewRefusal> {
+    pub fn version(
+        &self,
+        project: &ProjectRef,
+        digest: &str,
+    ) -> Result<Option<StoredVersion>, ViewRefusal> {
         let Some(hex) = digest_hex(digest) else {
             return Ok(None);
         };
-        let path = self.dir(project).join("versions").join(format!("{hex}.json"));
+        let path = self
+            .dir(project)
+            .join("versions")
+            .join(format!("{hex}.json"));
         let bytes = match fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(ViewRefusal::store(&path, e)),
         };
-        let stored: StoredVersion = serde_json::from_slice(&bytes).map_err(|e| ViewRefusal::store(&path, e))?;
+        let stored: StoredVersion =
+            serde_json::from_slice(&bytes).map_err(|e| ViewRefusal::store(&path, e))?;
         if stored.digest != digest || digest_of(&canonical(&stored.document)) != digest {
-            eprintln!("forge: a page document no longer hashes to its name: {}", path.display());
+            eprintln!(
+                "forge: a page document no longer hashes to its name: {}",
+                path.display()
+            );
             return Ok(None);
         }
         Ok(Some(stored))
@@ -808,7 +947,12 @@ impl PagesStore {
 
     /// Store a checked document as a version. It is not live. The same content answers the same digest, and
     /// `created` says whether this call wrote it.
-    pub fn put(&self, project: &ProjectRef, checked: &Checked, by: &str) -> Result<(StoredVersion, bool), ViewRefusal> {
+    pub fn put(
+        &self,
+        project: &ProjectRef,
+        checked: &Checked,
+        by: &str,
+    ) -> Result<(StoredVersion, bool), ViewRefusal> {
         let _held = self.lock(project)?;
         if let Some(found) = self.version(project, &checked.digest)? {
             return Ok((found, false));
@@ -820,7 +964,10 @@ impl PagesStore {
             let live = self.live(project)?;
             let was_live = |d: &str| {
                 live.live.as_deref() == Some(d)
-                    || live.moves.iter().any(|m| m.to.as_deref() == Some(d) || m.from.as_deref() == Some(d))
+                    || live
+                        .moves
+                        .iter()
+                        .any(|m| m.to.as_deref() == Some(d) || m.from.as_deref() == Some(d))
             };
             held.reverse();
             let Some(oldest) = held.iter().find(|v| !was_live(&v.digest)) else {
@@ -830,7 +977,9 @@ impl PagesStore {
                     json!({ "kept": MAX_VERSIONS, "why": "every stored version was live" }),
                 ));
             };
-            let gone = dir.join("versions").join(format!("{}.json", digest_hex(&oldest.digest).unwrap_or("")));
+            let gone = dir
+                .join("versions")
+                .join(format!("{}.json", digest_hex(&oldest.digest).unwrap_or("")));
             fs::remove_file(&gone).map_err(|e| ViewRefusal::store(&gone, e))?;
         }
         let (unix, at) = now();
@@ -841,7 +990,10 @@ impl PagesStore {
             created_unix: unix,
             document: checked.document.clone(),
         };
-        let path = dir.join("versions").join(format!("{}.json", digest_hex(&checked.digest).unwrap_or("")));
+        let path = dir.join("versions").join(format!(
+            "{}.json",
+            digest_hex(&checked.digest).unwrap_or("")
+        ));
         let bytes = serde_json::to_vec(&stored).map_err(|e| ViewRefusal::store(&path, e))?;
         Self::write_whole(&path, &bytes)?;
         Ok((stored, true))
@@ -860,30 +1012,63 @@ impl PagesStore {
         let mut live = self.live(project)?;
         let previous = live.live.clone();
         if previous.as_deref() == target {
-            return Ok(Published { live: previous.clone(), previous, changed: false });
+            return Ok(Published {
+                live: previous.clone(),
+                previous,
+                changed: false,
+            });
         }
         if previous.as_deref() != expect {
-            return Err(ViewRefusal::new(409, "forge_view_live_moved", json!({ "live": previous, "expect_live": expect })));
+            return Err(ViewRefusal::new(
+                409,
+                "forge_view_live_moved",
+                json!({ "live": previous, "expect_live": expect }),
+            ));
         }
         let (unix, at) = now();
         let recent = live.moves.iter().filter(|m| m.unix + 60 > unix).count();
         if recent >= PUBLISHES_PER_MINUTE {
-            let oldest = live.moves.iter().filter(|m| m.unix + 60 > unix).map(|m| m.unix).min().unwrap_or(unix);
-            return Err(rate_limited(PUBLISHES_PER_MINUTE, "publishes", (oldest + 60).saturating_sub(unix)));
+            let oldest = live
+                .moves
+                .iter()
+                .filter(|m| m.unix + 60 > unix)
+                .map(|m| m.unix)
+                .min()
+                .unwrap_or(unix);
+            return Err(rate_limited(
+                PUBLISHES_PER_MINUTE,
+                "publishes",
+                (oldest + 60).saturating_sub(unix),
+            ));
         }
         if let Some(digest) = target {
-            let stored = self.version(project, digest)?.ok_or_else(|| not_found(digest))?;
+            let stored = self
+                .version(project, digest)?
+                .ok_or_else(|| not_found(digest))?;
             // A version stored under older rules is not made live under today's.
             check(&stored.document)?;
         }
         let dir = self.made(project)?;
-        live.moves.insert(0, Move { at, unix, by: by.to_string(), from: previous.clone(), to: target.map(str::to_string) });
+        live.moves.insert(
+            0,
+            Move {
+                at,
+                unix,
+                by: by.to_string(),
+                from: previous.clone(),
+                to: target.map(str::to_string),
+            },
+        );
         live.moves.truncate(MAX_MOVES);
         live.live = target.map(str::to_string);
         let path = dir.join("live.json");
         let bytes = serde_json::to_vec(&live).map_err(|e| ViewRefusal::store(&path, e))?;
         Self::write_whole(&path, &bytes)?;
-        Ok(Published { live: live.live, previous, changed: true })
+        Ok(Published {
+            live: live.live,
+            previous,
+            changed: true,
+        })
     }
 
     /// The entries, newest first.
@@ -916,10 +1101,18 @@ impl PagesStore {
             return Ok((found.clone(), true));
         }
         let (unix, at) = now();
-        let recent: Vec<u64> = entries.iter().filter(|e| e.unix + 60 > unix).map(|e| e.unix).collect();
+        let recent: Vec<u64> = entries
+            .iter()
+            .filter(|e| e.unix + 60 > unix)
+            .map(|e| e.unix)
+            .collect();
         if recent.len() >= POSTS_PER_MINUTE {
             let oldest = recent.iter().min().copied().unwrap_or(unix);
-            return Err(rate_limited(POSTS_PER_MINUTE, "posts", (oldest + 60).saturating_sub(unix)));
+            return Err(rate_limited(
+                POSTS_PER_MINUTE,
+                "posts",
+                (oldest + 60).saturating_sub(unix),
+            ));
         }
         let (topic, title, detail, state) = fields;
         let entry = StoredEntry {
@@ -949,7 +1142,11 @@ impl PagesStore {
 }
 
 fn not_found(digest: &str) -> ViewRefusal {
-    ViewRefusal::new(404, "forge_view_not_found", json!({ "digest": clip(digest, 80), "why": "this project stores no such version" }))
+    ViewRefusal::new(
+        404,
+        "forge_view_not_found",
+        json!({ "digest": clip(digest, 80), "why": "this project stores no such version" }),
+    )
 }
 
 /// The refusal for a digest this project does not store.
@@ -1009,7 +1206,10 @@ fn tables(board: &ReadOnlyBoard, rows: &PageRows) -> Vec<BoardTable> {
                 ViewContent::Rows(rows) => Ok(rows
                     .into_iter()
                     .enumerate()
-                    .map(|(i, cells)| Row { id: format!("{view}-{i}"), cells })
+                    .map(|(i, cells)| Row {
+                        id: format!("{view}-{i}"),
+                        cells,
+                    })
                     .collect()),
                 ViewContent::Unavailable(why) => Err(why),
             },
@@ -1025,7 +1225,13 @@ pub fn board_html(project: Uuid, dress: &Dress, view: &BoardView<'_>) -> String 
     let base = format!("/projects/{project}");
     let mut tabs: Vec<String> = pages::PAGES
         .iter()
-        .map(|p| format!("<a href=\"{}\">{}</a>", pages::escape(&format!("{base}/{}", p.id)), pages::escape(p.title)))
+        .map(|p| {
+            format!(
+                "<a href=\"{}\">{}</a>",
+                pages::escape(&format!("{base}/{}", p.id)),
+                pages::escape(p.title)
+            )
+        })
         .collect();
     tabs.push(format!("<b class=\"tab\">{BOARD_TITLE}</b>"));
     let mut head = format!("{}\n\n", tabs.join("  "));
@@ -1036,28 +1242,50 @@ pub fn board_html(project: Uuid, dress: &Dress, view: &BoardView<'_>) -> String 
             head.push_str("No board yet. An agent adds one with pages.put and pages.publish.\n");
         }
         BoardView::NotShown(why) => {
-            head.push_str(&format!("The board is not shown: {}. An agent reads pages.read.\n", pages::escape(why)));
+            head.push_str(&format!(
+                "The board is not shown: {}. An agent reads pages.read.\n",
+                pages::escape(why)
+            ));
         }
-        BoardView::Board { checked, stored, preview, entries, rows } => {
-            let drawn = checked.board.as_ref().ok_or_else(|| "the document has no board".to_string()).and_then(|board| {
-                let content = BoardContent {
-                    entries: entries.clone().map(|list| list.iter().map(StoredEntry::row).collect()),
-                    tables: tables(board, rows),
-                };
-                let message = board.draw(BOARD_ROLE, &content).map_err(|e| e.to_string())?;
-                // The proof that the tree about to be served holds no control.
-                match control_in(&message.root) {
-                    Some(kind) => Err(format!("the drawn board holds a {kind}")),
-                    None => Ok(render_html(&message)),
-                }
-            });
+        BoardView::Board {
+            checked,
+            stored,
+            preview,
+            entries,
+            rows,
+        } => {
+            let drawn = checked
+                .board
+                .as_ref()
+                .ok_or_else(|| "the document has no board".to_string())
+                .and_then(|board| {
+                    let content = BoardContent {
+                        entries: entries
+                            .clone()
+                            .map(|list| list.iter().map(StoredEntry::row).collect()),
+                        tables: tables(board, rows),
+                    };
+                    let message = board
+                        .draw(BOARD_ROLE, &content)
+                        .map_err(|e| e.to_string())?;
+                    // The proof that the tree about to be served holds no control.
+                    match control_in(&message.root) {
+                        Some(kind) => Err(format!("the drawn board holds a {kind}")),
+                        None => Ok(render_html(&message)),
+                    }
+                });
             match drawn {
                 Err(why) => {
-                    head.push_str(&format!("The board is not shown: {}. An agent reads pages.read.\n", pages::escape(&clip(&why, 300))));
+                    head.push_str(&format!(
+                        "The board is not shown: {}. An agent reads pages.read.\n",
+                        pages::escape(&clip(&why, 300))
+                    ));
                 }
                 Ok(fragment) => {
                     if *preview {
-                        head.push_str("PREVIEW, not live. An agent makes it live with pages.publish.\n");
+                        head.push_str(
+                            "PREVIEW, not live. An agent makes it live with pages.publish.\n",
+                        );
                     }
                     head.push_str(&format!(
                         "AGENT BOARD. Written by {}, {}, version {}. Superfield did not write or check what it says.\n",

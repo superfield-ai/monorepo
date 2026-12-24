@@ -153,9 +153,17 @@ fn run_of(step_runs_json: &str) -> (Option<Value>, String, Option<String>, Optio
                 f.step_id,
                 shown,
                 f.output_bytes,
-                if shown < f.output_bytes { ", the end" } else { "" },
+                if shown < f.output_bytes {
+                    ", the end"
+                } else {
+                    ""
+                },
                 f.output_tail,
-                if f.output_tail.ends_with('\n') { "" } else { "\n" },
+                if f.output_tail.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                },
             ));
         }
         let account: Value = serde_json::from_str(&f.account_json).unwrap_or(Value::Null);
@@ -169,7 +177,12 @@ fn run_of(step_runs_json: &str) -> (Option<Value>, String, Option<String>, Optio
         .find(|r| *r != "not_reached")
         .unwrap_or(facts[0].runtime.as_str())
         .to_string();
-    (Some(json!({ "runtime": runtime, "steps": steps })), output, stop, reached)
+    (
+        Some(json!({ "runtime": runtime, "steps": steps })),
+        output,
+        stop,
+        reached,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -611,7 +624,11 @@ impl Adapter {
         }
     }
 
-    async fn cancel_attempt(&self, project: &str, execution: OperationId) -> Result<(), ClientError> {
+    async fn cancel_attempt(
+        &self,
+        project: &str,
+        execution: OperationId,
+    ) -> Result<(), ClientError> {
         self.flowd(project, |c| async move {
             c.cancel_execution(execution).await.map(|_| ())
         })
@@ -634,13 +651,8 @@ impl Adapter {
         let key = key.as_str();
         let asked = self
             .flowd(&pin.project_id, |c| async move {
-                c.request_reuse(
-                    &pin.project_id,
-                    &pin.commit_sha,
-                    &pin.workflow_version,
-                    key,
-                )
-                .await
+                c.request_reuse(&pin.project_id, &pin.commit_sha, &pin.workflow_version, key)
+                    .await
             })
             .await;
         // A cancel that came meanwhile is the run path's to answer.
@@ -862,7 +874,10 @@ fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
     let (selection_base_oid, selection_force_full) = match &params["selection"] {
         Value::Null => (String::new(), String::new()),
         Value::Object(o) => {
-            let base = o.get("base_oid").and_then(Value::as_str).unwrap_or_default();
+            let base = o
+                .get("base_oid")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if base.len() != 40 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("invalid_selection");
             }

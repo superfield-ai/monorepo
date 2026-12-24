@@ -37,14 +37,14 @@ mod moves;
 mod offhost_copy;
 mod pairing;
 // A vendor adapter behind `PaymentProvider`. Nothing selects it by configuration yet (`docs/billing.md`).
+mod guide;
+mod next;
 #[cfg_attr(not(test), allow(dead_code))]
 mod payment_adapter_stripe;
 mod payment_http;
 mod payments;
 mod pki;
 mod pre_alpha;
-mod next;
-mod guide;
 mod projects;
 mod quota;
 mod refs;
@@ -310,7 +310,10 @@ async fn run_worker() -> BoxResult<()> {
                     pre_alpha::from_env().map_err(|e| format!("worker refuses to start: {e}"))?
                 {
                     pre_alpha::spawn(
-                        melt_pg::Pool::new(registry::options_from_env().ok_or("MELT_DB_* changed")?, 1),
+                        melt_pg::Pool::new(
+                            registry::options_from_env().ok_or("MELT_DB_* changed")?,
+                            1,
+                        ),
                         amount,
                     );
                 }
