@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # scripts/gate-packages.sh — one gate job by hand: the fast gate, then the named packages' tests as one cargo
-# invocation, in the CI image. docs/engineering-strategy.md section 4, "Running gate jobs fast and right", says why.
+# invocation, on this host with no container. docs/engineering-strategy.md section 4, "Running gate jobs fast and right"
+# and "Local gates run on the host, decided 24 December 2026", say why.
 #
 #   bash scripts/gate-packages.sh [--evidence FILE] [--runner cargo|nextest] <package>...
 #
 # Run it from the root of the worktree under test, with a clean tree. It runs, in order:
-#   1. bash scripts/ci-image-hand-run.sh bash scripts/ci-gates.sh fast. A failure stops the job.
-#   2. bash scripts/ci-image-hand-run.sh cargo test --no-fail-fast -p <a> -p <b> ... --
+#   1. bash scripts/host-run.sh bash scripts/ci-gates.sh fast. A failure stops the job.
+#   2. bash scripts/host-run.sh cargo test --no-fail-fast -p <a> -p <b> ... --
 #      --test-threads=<n> --exact <skip args>, for every named package outside ctl/.
 #   3. the same command for the named ctl packages, as the `ci` lane of scripts/ci-gates.sh runs them.
 # The skip args are the rows the lane never starts: FORGE_DOCKER_API_CHILD=1 sh ci/not-run-in-ci.sh --skip-args.
@@ -22,7 +23,7 @@
 # test, so the second run covers the named packages that have a doc-testable library. The `gate` profile and the
 # test groups are in .config/nextest.toml: a failed test is retried at most 2 times, and a slow one is stopped. A test
 # that passes on a retry does not fail the job. The job prints each one, and writes `flaky sha=<HEAD> test=<name>`
-# before the evidence line. A job whose CI image has no cargo-nextest is refused (exit 2) before the fast gate.
+# before the evidence line. A job on a host with no cargo-nextest is refused (exit 2) before the fast gate.
 # <skip filter> names the same skipped tests as the skip args, each by its exact name: `not (test(=<a>) | ...)`. It is
 # what skips them. cargo-nextest 0.9.143 ignores `--skip` beside `--exact` when no test is named to run.
 #
@@ -32,7 +33,7 @@
 # (bash scripts/ci-gates.sh lane) is its gate. CI_DOCS_GUARD=off turns the refusal off.
 #
 # Each run ends one of four ways: it ran and passed; it ran and failed; it was refused, because
-# scripts/ci-image-hand-run.sh exited 3 with its `ci-image-hand-run: refused:` line before it started the command
+# scripts/host-run.sh exited 3 with its `host-run: refused:` line before it started the command
 # (the disk floor); or it was empty, because a package run exited 0 with no `test result:` line (with nextest: started
 # no test), so no test binary ran. A refused or empty run did not run. It is never read as a failed test, and never as a pass.
 #
@@ -40,18 +41,18 @@
 # (ci-tree-proofs-failed-only-reruns-and-closure-selection, docs/technical/ci-strategy.md). scripts/gate-proofs.py
 # decides. Every doubt starts the binary. These rules hold for both runners, and a pass under one runner is never
 # reused under the other.
-#   - A rerun on the same tree and CI image starts only the binaries with no pass: the failed ones, and every binary of
+#   - A rerun on the same tree and host toolchain starts only the binaries with no pass: the failed ones, and every binary of
 #     a run that was refused, empty or killed. CI_RERUN_FAILED_ONLY=off starts every binary of the job.
 #   - On another tree a binary is reused when nothing it depends on changed: the files of its package's dependency
-#     closure as trunk's ci/affected-packages.py draws it, the files they embed or declare, the global inputs, the image
-#     and the skip args. A binary whose inputs cannot be told starts, and so does one its package lists under
+#     closure as trunk's ci/affected-packages.py draws it, the files they embed or declare, the global inputs, the host
+#     toolchain id (scripts/gate-proofs.py host-id) and the skip args. A binary whose inputs cannot be told starts, and so does one its package lists under
 #     [package.metadata.ci] uncached. CI_CLOSURE_SELECT=off reuses only this tree's.
 #   - CI_FULL=1 starts every binary and reuses nothing.
 # With cargo test the job still makes one run for the non-ctl packages and one for ctl's. A run names only the packages
 # that hold a binary to start. It adds target filters (--lib, --bin, --test, --doc) when they start no binary that has a
 # pass, else it starts every binary of those packages. nextest starts exactly the binaries with no pass, by filterset.
 # A binary that ran and held no test is not started again on the same inputs, and is not counted as reused. The job
-# prints one `reused:` line per reused binary. With no image id, or no plan, everything starts and no proof is written.
+# prints one `reused:` line per reused binary. With no toolchain id, or no plan, everything starts and no proof is written.
 #
 # Evidence. The job reads HEAD when it starts and again when it ends. It writes one line, to stdout and appended
 # to FILE when --evidence is given:
@@ -65,14 +66,14 @@
 # stderr and closes with `== NOT RUN ...`. Free the cause and run the job again with the same packages: what did not
 # run has no pass, so it starts.
 # The sha is the commit whose tree ran. A tree with uncommitted or untracked files is refused, because no sha names
-# it. A HEAD that moved during the job makes the result void (exit 3): the run tested neither sha. So does a CI image
-# that changed during a job that reused a binary: the reused pass is of the old image. Void wins over
+# it. A HEAD that moved during the job makes the result void (exit 3): the run tested neither sha. So does a host
+# toolchain that changed during a job that reused a binary: the reused pass is of the old toolchain. Void wins over
 # every other verdict. A batch's evidence once named a stale sha, because the caller wrote the sha it had submitted,
 # not the one that ran.
 # Exit codes: 0 pass, 1 fail, 2 usage or refused before the job started, 3 void, 4 a run was refused or empty.
 #
 # The run ledger (scripts/ci-waste.sh, ci-run-ledger-and-waste-report). Every line of a job names the job `packages`. The
-# fast gate's lines come from scripts/ci-image-hand-run.sh. This script appends one line per package run when the job
+# fast gate's lines come from scripts/ci-gates.sh. This script appends one line per package run when the job
 # ends, named by the run, its packages and its target filters, and one `reused` line per reused binary. A void job's lines read void, and a run that was cut off reads killed.
 # Its self-test is tests/gate-packages-selftest.sh.
 set -uo pipefail
@@ -176,8 +177,8 @@ finish() {
     record void "$@"
     exit 3
   fi
-  if [ "$reused" -gt 0 ] && [ "$(proof_ids | cut -d ' ' -f 2)" != "$image" ]; then
-    echo "gate-packages: the CI image changed during the job, and $reused binaries were reused, so the result is void" >&2
+  if [ "$reused" -gt 0 ] && [ "$(proof_ids | cut -d ' ' -f 2)" != "$toolchain" ]; then
+    echo "gate-packages: the host toolchain changed during the job, and $reused binaries were reused, so the result is void" >&2
     ledger_status=void
     record void "$@"
     exit 3
@@ -215,7 +216,7 @@ hand_run() {
   [ "$kind" = fast ] || run_open="::forge-gate:: start $began $run_name"
   "${hand[@]}" "$@" 2>&1 | tee "$run_out"
   rc=${PIPESTATUS[0]}
-  if [ "$rc" = 3 ] && grep -q '^ci-image-hand-run: refused:' "$run_out"; then
+  if [ "$rc" = 3 ] && grep -q '^host-run: refused:' "$run_out"; then
     ending=refused
   elif [ "$rc" != 0 ]; then
     ending=fail
@@ -232,15 +233,15 @@ hand_run() {
   fi
 }
 
-hand=(bash scripts/ci-image-hand-run.sh)
+hand=(bash scripts/host-run.sh)
 reused=0
-image=""
+toolchain=""
 proof_ids() { "${hand[@]}" proof-ids 2>/dev/null; }
 skip=$(FORGE_DOCKER_API_CHILD=1 sh ci/not-run-in-ci.sh --skip-args) || die "ci/not-run-in-ci.sh --skip-args failed"
 read -r -a skip_args <<<"$(echo "$skip" | tr '\n' ' ')"
 
 # The ctl package names, read before the fast gate so a missing tool stops the job before anything runs. The parse
-# uses python3, which the CI image has; the image has no jq, and a jq parse once read no names there.
+# uses python3, not jq: a jq parse once read no names in the CI image, which has none.
 command -v python3 >/dev/null 2>&1 || die "python3 is not on PATH: it parses cargo metadata"
 meta=$(cargo metadata --no-deps --format-version 1) || die "cargo metadata failed"
 names=$(printf '%s' "$meta" | python3 -c '
@@ -258,14 +259,14 @@ doc_names=" $(echo "$names" | sed -n 's/^doc //p' | tr '\n' ' ') "
 
 if [ "$runner" = nextest ]; then
   "${hand[@]}" cargo nextest --version >/dev/null 2>&1 ||
-    die "cargo nextest does not run in the CI image: rebuild it (docker build -t monorepo-ci -f ci/Dockerfile .), and check the disk floor"
+    die "cargo nextest does not run on this host: install the version ci/Dockerfile pins, and check the disk floor"
 fi
 
 echo "== fast gate at $sha"
 hand_run fast bash scripts/ci-gates.sh fast
 case "$ending" in
   refused)
-    echo "gate-packages: the fast gate did not run: fast-refused (scripts/ci-image-hand-run.sh refused it)" >&2
+    echo "gate-packages: the fast gate did not run: fast-refused (scripts/host-run.sh refused it)" >&2
     not_run=("$@")
     add_reason fast-refused
     echo "== NOT RUN (a refused run is not a failed test: free the cause and run the job again)"
@@ -280,19 +281,19 @@ esac
 # The ids a proof carries, and the input fingerprint of each package. Without the ids nothing is reused or proven.
 ids=$(proof_ids) || ids=""
 if [ -n "$ids" ] && [ "${ids%% *}" = "$tree" ]; then
-  image=${ids#* }
+  toolchain=${ids#* }
   printf '%s' "$meta" >"$plans/meta.json"
   trunk=${CI_TRUNK:-${CI_BASE:-main}}
   if [ -z "${CI_TRUNK:-}${CI_BASE:-}" ] && ! git rev-parse --verify -q "$trunk^{commit}" >/dev/null &&
     git rev-parse --verify -q "origin/$trunk^{commit}" >/dev/null; then
     trunk=origin/$trunk
   fi
-  if ! python3 scripts/gate-proofs.py fingerprints --meta "$plans/meta.json" --trunk "$trunk" --toolchain "$image" \
+  if ! python3 scripts/gate-proofs.py fingerprints --meta "$plans/meta.json" --trunk "$trunk" --toolchain "$toolchain" \
     --runner "$runner" --skip="$skip" "$@" >"$plans/fingerprints.json"; then
-    image=""
+    toolchain=""
   fi
 fi
-[ -n "$image" ] || echo "gate-packages: no tree id, image id or fingerprints, so every binary starts and no proof is written" >&2
+[ -n "$toolchain" ] || echo "gate-packages: no tree id, toolchain id or fingerprints, so every binary starts and no proof is written" >&2
 # Which recorded passes count: this tree's, and those with the same inputs on another tree.
 reuse=tree,closure
 [ "${CI_CLOSURE_SELECT:-on}" != off ] || reuse=tree
@@ -307,9 +308,9 @@ plan_lane() {
   plan=$plans/lane
   rm -rf "$plan"
   lane_reused=0
-  [ -n "$image" ] || return 1
+  [ -n "$toolchain" ] || return 1
   mkdir "$plan" && python3 scripts/gate-proofs.py plan --meta "$plans/meta.json" --fingerprints "$plans/fingerprints.json" \
-    --root "$HOME/tmp/monorepo-gate-proofs" --tree "$tree" --toolchain "$image" --sha "$sha" --runner "$runner" \
+    --root "$HOME/tmp/monorepo-gate-proofs" --tree "$tree" --toolchain "$toolchain" --sha "$sha" --runner "$runner" \
     --skip="$skip" --reuse="$with" --out "$plan" "$@" >"$plan/said" || { rm -rf "$plan"; return 1; }
   lane_reused=$(sed -n 's/^reused=//p' "$plan/said")
   case "$lane_reused" in '' | *[!0-9]*) lane_reused=0; rm -rf "$plan"; return 1 ;; esac
@@ -328,7 +329,7 @@ named() {
   for a in "$@"; do [ "$a" = -p ] || out+=("$a"); done
   echo "${out[*]}"
 }
-# plan_file <run>: the plan of one run, for scripts/ci-image-hand-run.sh to write its proofs by. Empty with no plan.
+# plan_file <run>: the plan of one run, for scripts/host-run.sh to write its proofs by. Empty with no plan.
 plan_file() { [ ! -f "$plan/$1.json" ] || printf '%s' "$plan/$1.json"; }
 
 # nextest_run <package>...: the nextest run, then the doc tests. Sets `ending` to the worse of the two. The names that
@@ -422,7 +423,7 @@ package_run() {
       ;;
     refused | empty)
       if [ "$ending" = refused ]; then
-        why="floor (scripts/ci-image-hand-run.sh refused it: the disk is under its floor)"
+        why="floor (scripts/host-run.sh refused it: the disk is under its floor)"
         add_reason floor
       else
         why="empty (it exited 0 with no 'test result:' line, or nextest started no test, so no test binary ran)"

@@ -3,14 +3,15 @@
 # docs/engineering-strategy.md, "Running the gates in the CI image by hand", says why each mount is here.
 #
 #   bash scripts/ci-image-hand-run.sh seed            # once per host, on the host, with network
-#   bash scripts/ci-image-hand-run.sh warm-store [-p <package>...]   # after each merge to main, from the warm worktree
 #   bash scripts/ci-image-hand-run.sh <command...>    # in the image, such as: bash scripts/ci-gates.sh docs
 #   bash scripts/ci-image-hand-run.sh proof-ids       # print "<tree id> <image id>", the pair a run's proofs carry
 #
+# Local builds and gates do not use this script (owner decision, 24 December 2026): they use scripts/host-run.sh.
+# docs/engineering-strategy.md section 4, "Local gates run on the host", says what is left for it.
 # Run it from the worktree or checkout under test. Build the image first: docker build -t monorepo-ci -f ci/Dockerfile .
 # The build dir ~/tmp/monorepo-ci-user/<worktree name> is kept between runs of one worktree, so its target/ is
 # compiled once (owner decision, 11 December 2026). Each run ends by removing only its HOME, its melt runtime
-# root and its own compile store. Each run except warm-store records the dir's owner first, with `forgectl build-output
+# root and its own compile store. Each run records the dir's owner first, with `forgectl build-output
 # register --worktree`: the plan feature of the worktree's branch, or the worktree itself. A record that exists stays.
 # `forgectl merge-feature` (single or `--batch`) or `forgectl build-output release` frees the whole dir once the
 # feature is merged or abandoned, or once the owning worktree is gone. A run refuses to start under the disk floor (40 GB free, or
@@ -24,10 +25,6 @@
 # build dir or in its target/ with the extension log, out, txt, md, json, jsonl, tsv or xml (hidden files
 # excluded), and every file under a logs, ccsd-evidence or nextest directory there. Symlinks are never followed.
 # A copied log is removed from the build dir, so the next run does not copy it again.
-#
-# warm-store builds merged main's tests (`cargo test --no-run`) in the image and writes them to the host compile
-# store, so a new worktree restores main's crates instead of compiling them. It runs only on a clean tree whose
-# HEAD is main's commit. Branch code never writes the host store: every other run mounts it read-only.
 #
 # Result reuse on an identical tree (docs/engineering-strategy.md section 4, gate-steps-reuse-proofs-for-identical-trees).
 # A run computes the tree id of the worktree, uncommitted and untracked files included (a temporary index, git add -A,
@@ -50,7 +47,7 @@
 set -euo pipefail
 
 if [ $# -eq 0 ]; then
-    echo "usage: ci-image-hand-run.sh seed | warm-store | <command...>" >&2
+    echo "usage: ci-image-hand-run.sh seed | <command...>" >&2
     exit 2
 fi
 
@@ -97,13 +94,11 @@ ledger_end() {
 }
 # The dir's owner record, so a landing can free the dir later. It never stops the run: a forgectl that fails, hangs, is
 # absent or lacks --worktree costs one line. The child does not inherit the run lock.
-if [ "$1" != warm-store ]; then
-    reg=$d/.register.$$
-    timeout -k 5 "${MONOREPO_HAND_RUN_REGISTER_SECS:-30}" \
-        forgectl build-output register --worktree "$PWD" "$d" >"$reg" 2>&1 </dev/null 9>&- ||
-        echo "ci-image-hand-run: $d has no new owner record (exit $?): $(grep -v '^forgectl [0-9]' "$reg" | head -n 1)" >&2
-    rm -f "$reg"
-fi
+reg=$d/.register.$$
+timeout -k 5 "${MONOREPO_HAND_RUN_REGISTER_SECS:-30}" \
+    forgectl build-output register --worktree "$PWD" "$d" >"$reg" 2>&1 </dev/null 9>&- ||
+    echo "ci-image-hand-run: $d has no new owner record (exit $?): $(grep -v '^forgectl [0-9]' "$reg" | head -n 1)" >&2
+rm -f "$reg"
 
 # The disk floor. A kept build dir costs disk, so a run below the floor first frees the dirs of merged or abandoned
 # features (never a live feature's dir, never by age), then refuses if that was not enough.
@@ -175,7 +170,6 @@ end_run() {
     keep_logs || true
     find "$d" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null || true
     rm -rf "${d:?}/home" "$d/melt" "$d/rustc-store" "$d/seed-target" "$d/.gate.log"
-    if [ "${warm:-0}" = 1 ]; then rm -rf "$d"; fi
 }
 trap end_run EXIT
 
@@ -183,29 +177,6 @@ if [ "$1" = seed ] && [ $# -eq 1 ]; then
     # A host build: its own target dir, so the image's target/ never mixes with a host compile.
     CARGO_TARGET_DIR="$d/seed-target" cargo run --locked -q -p melt-runtime --example seed_test_images
     exit
-fi
-
-warm=0
-if [ "$1" = warm-store ]; then
-    # Only merged main may write the host store. The tree must be main's commit with nothing changed or added.
-    main=$(git rev-parse --verify -q 'main^{commit}') || { echo "ci-image-hand-run: warm-store: no main branch" >&2; exit 2; }
-    if [ "$(git rev-parse HEAD)" != "$main" ]; then
-        echo "ci-image-hand-run: warm-store refused: HEAD $(git rev-parse --short HEAD) is not main ($(git rev-parse --short "$main"))" >&2
-        exit 2
-    fi
-    if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
-        echo "ci-image-hand-run: warm-store refused: the tree has changes or untracked files" >&2
-        exit 2
-    fi
-    shift
-    for a in "$@"; do
-        case "$a" in -p | --package | [a-z]*) ;; *)
-            echo "ci-image-hand-run: warm-store takes only -p <package> arguments" >&2
-            exit 2
-            ;;
-        esac
-    done
-    warm=1
 fi
 
 g=$(git rev-parse --path-format=absolute --git-common-dir)
@@ -234,44 +205,25 @@ if [ -x "$wrapper" ]; then
     store=$HOME/.cache/forge-rustc-cache
     mkdir -p "$store"
     args+=(-v "$wrapper:/usr/local/bin/forge-rustc-cache:ro" -e RUSTC_WRAPPER=/usr/local/bin/forge-rustc-cache)
-    if [ "$warm" = 1 ]; then
-        args+=(-v "$store:$store" -e FORGE_RUSTC_CACHE_DIR="$store")
-    else
-        args+=(-v "$store:$store:ro" -e FORGE_RUSTC_CACHE_READ_ONLY_DIR="$store"
-            -e FORGE_RUSTC_CACHE_DIR="$d/rustc-store")
-    fi
-elif [ "$warm" = 1 ]; then
-    echo "ci-image-hand-run: warm-store needs $wrapper" >&2
-    exit 2
-fi
-
-if [ "$warm" = 1 ]; then
-    # The packages and excludes of the ci lane (scripts/ci-gates.sh): the workspace without nexum and Wham.
-    excludes=(--exclude nexum)
-    for p in wham-core wham-elements wham-font wham-ui ui-core ui-wasm wham-test wham-cdp melt-example-wham-demo; do
-        excludes+=(--exclude "$p")
-    done
-    if [ $# -eq 0 ]; then set -- --workspace "${excludes[@]}"; fi
-    set -- cargo test --locked --offline "$@" --no-run
+    args+=(-v "$store:$store:ro" -e FORGE_RUSTC_CACHE_READ_ONLY_DIR="$store"
+        -e FORGE_RUSTC_CACHE_DIR="$d/rustc-store")
 fi
 
 image=monorepo-ci
 proof_dir=""
-if [ "$warm" = 0 ]; then
-    tree_id=$(gate_tree_id)
-    image_id=$(gate_image_id)
-    if [ -n "$tree_id" ] && [ -n "$image_id" ]; then
-        # The run uses the image it measured, so a rebuild during the run cannot put two images under one proof.
-        image=sha256:$image_id
-        proof_dir=$HOME/tmp/monorepo-gate-proofs/$tree_id-$image_id
-        mkdir -p "$proof_dir"
-        args+=(-e GATE_TREE_ID="$tree_id" -e GATE_IMAGE_ID="$image_id")
-        if [ "${CI_FULL:-0}" != 1 ]; then
-            args+=(-v "$proof_dir:$proof_dir:ro" -e GATE_PROOF_DIR="$proof_dir")
-        fi
-    else
-        echo "ci-image-hand-run: no tree id or image id, so this run reuses no step and writes no proof" >&2
+tree_id=$(gate_tree_id)
+image_id=$(gate_image_id)
+if [ -n "$tree_id" ] && [ -n "$image_id" ]; then
+    # The run uses the image it measured, so a rebuild during the run cannot put two images under one proof.
+    image=sha256:$image_id
+    proof_dir=$HOME/tmp/monorepo-gate-proofs/$tree_id-$image_id
+    mkdir -p "$proof_dir"
+    args+=(-e GATE_TREE_ID="$tree_id" -e GATE_IMAGE_ID="$image_id")
+    if [ "${CI_FULL:-0}" != 1 ]; then
+        args+=(-v "$proof_dir:$proof_dir:ro" -e GATE_PROOF_DIR="$proof_dir")
     fi
+else
+    echo "ci-image-hand-run: no tree id or image id, so this run reuses no step and writes no proof" >&2
 fi
 if [ -n "${CI_FULL:-}" ]; then args+=(-e CI_FULL="$CI_FULL"); fi
 # scripts/ci-gates.sh in the container never keeps proofs of its own: this script does, under the image's id.

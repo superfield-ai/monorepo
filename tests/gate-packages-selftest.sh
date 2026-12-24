@@ -2,7 +2,7 @@
 # tests/gate-packages-selftest.sh — the gate helper scripts/gate-packages.sh (gate-batches-and-helper-in-repo,
 # docs/engineering-strategy.md section 4, "Running gate jobs fast and right").
 #
-# The real script runs in a temp repository with a fake scripts/ci-image-hand-run.sh, a fake ci/not-run-in-ci.sh and
+# The real script runs in a temp repository with a fake scripts/host-run.sh, a fake ci/not-run-in-ci.sh and
 # a fake `cargo metadata`. The rules:
 #   order    — the fast gate runs first, then one `cargo test --no-fail-fast` over every non-ctl package, then one
 #              over the ctl packages, each with `-- --test-threads=4 --exact` and the skip args;
@@ -40,14 +40,14 @@
 #   nextest failure, doc failure — a failed nextest run or a failed doc run makes the job fail, and the other runs
 #              still run;
 #   nextest empty — a nextest run that starts no test is refused with reason=empty;
-#   no nextest — a CI image without cargo-nextest refuses the job (exit 2) before the fast gate;
+#   no nextest — a host without cargo-nextest refuses the job (exit 2) before the fast gate;
 #   runner   — an unknown --runner value is refused (exit 2) before anything runs;
 #   doc defeat, skip defeat, flaky defeat — a copy that runs no doc test and a copy with no skip filter fail the
 #              nextest case, and a copy that reads no FLAKY line fails the flaky case.
 #   docs     — a docs-only change is refused (exit 2) before anything runs, a change with a Rust file is not, and
 #              CI_DOCS_GUARD=off lets the docs-only one run (ci-docs-lane-without-cargo-and-docs-only-refusals);
 #   docs defeat — a copy without the refusal runs the job, and the docs case then fails;
-#   ledger   — through the real scripts/ci-image-hand-run.sh with a fake docker, a job appends its fast gate's lines and
+#   ledger   — through the real scripts/host-run.sh with a fake cargo, a job appends its fast gate's lines and
 #              one line per package run to the run ledger, each with the job `packages`, under both runners
 #              (ci-run-ledger-and-waste-report);
 #   ledger outcomes — a failed, refused, empty, void or cut-off package run reads as that, and never as ok, and a
@@ -70,7 +70,7 @@ mkdir -p "$W/scripts" "$W/ci" "$T/bin"
 git -C "$W" init -q -b main
 git -C "$W" config user.name t
 git -C "$W" config user.email t@t
-cat >"$W/scripts/ci-image-hand-run.sh" <<'HAND'
+cat >"$W/scripts/host-run.sh" <<'HAND'
 #!/usr/bin/env bash
 # Fake hand run: log the command; fail fast on FAST_RC; refuse the fast gate on REFUSE_FAST; run DURING (a shell
 # command) once, inside the first package run; refuse a cargo run that names a package in REFUSE_PKGS; fail one that
@@ -78,7 +78,7 @@ cat >"$W/scripts/ci-image-hand-run.sh" <<'HAND'
 [ "$1" = proof-ids ] && exit 1
 echo "$*" >>"$FAKE_LOG"
 refuse() {
-  echo "ci-image-hand-run: refused: 28 GB free is still under the 40 GB floor." >&2
+  echo "host-run: refused: 28 GB free is still under the 40 GB floor." >&2
   exit 3
 }
 if [ "$1 $2 $3" = "bash scripts/ci-gates.sh fast" ]; then
@@ -118,7 +118,7 @@ printf '#!/bin/sh\necho "jq: command not found" >&2\nexit 127\n' >"$T/bin/jq"
 mkdir -p "$T/nopy"
 printf '#!/bin/sh\necho "python3: command not found" >&2\nexit 127\n' >"$T/nopy/python3"
 chmod +x "$T/bin/cargo" "$T/bin/jq" "$T/nopy/python3"
-printf 'scripts/gate-packages.sh\n' >"$W/.gitignore"
+printf 'scripts/gate-packages.sh\ntarget/\n' >"$W/.gitignore"
 git -C "$W" add -A
 git -C "$W" commit -q -m base
 
@@ -371,30 +371,28 @@ git -C "$W" commit -q -m code
 gp "$GP" -- alpha
 [ "$rc" = 0 ] && [ -s "$T/log" ] || fail "docs: a change with a Rust file gave exit $rc: $(cat "$T/out" "$T/err")"
 
-# ledger: the real hand run and a fake docker that starts the command, so the fast gate's lines are the hand run's.
+# ledger: the real host run, a fake scripts/ci-gates.sh that records itself as the real one does, and a fake cargo.
 unset CI_LEDGER CI_LEDGER_JOB FORGECTL_CI_REPORT CI_FULL
-cp "$W/scripts/ci-image-hand-run.sh" "$T/fake-hand.sh"
-cp "$ROOT/scripts/ci-image-hand-run.sh" "$ROOT/scripts/ci-waste.sh" "$ROOT/scripts/gate-proofs.py" "$W/scripts/"
+cp "$W/scripts/host-run.sh" "$T/fake-hand.sh"
+cp "$ROOT/scripts/host-run.sh" "$ROOT/scripts/ci-waste.sh" "$ROOT/scripts/gate-proofs.py" "$W/scripts/"
 cat >"$W/scripts/ci-gates.sh" <<'GATES'
-echo "::forge-gate:: start 1766000000 alpha step"
-echo "::forge-gate:: end 1766000007 7 ok alpha step"
-echo "::forge-gate:: end 1766000007 0 reused beta step"
+l=$(bash scripts/ci-waste.sh start --job fast)
+[ -z "$l" ] || printf '%s\n' "::forge-gate:: start 1766000000 alpha step" "::forge-gate:: end 1766000007 7 ok alpha step" \
+  "::forge-gate:: end 1766000007 0 reused beta step" | bash scripts/ci-waste.sh append "$l" done
 GATES
-cat >"$T/bin/docker" <<'DOCKER'
+cp "$T/bin/cargo" "$T/cargo.metadata"
+cat >"$T/bin/cargo" <<CARGO
 #!/usr/bin/env bash
-if [ "$1" = image ]; then echo sha256:aaaa1111; exit; fi
-while [ "$1" != sha256:aaaa1111 ]; do shift; done
-if [ "$2 $3" = "bash -c" ]; then shift 4; fi # a package run joins its two streams in the container
-case "$2 $3" in
-  "bash scripts/ci-gates.sh") bash scripts/ci-gates.sh fast ;;
-  "cargo nextest") echo "    Starting 2 tests across 1 binary" ;;
+case "\$1" in
+  metadata) exec bash "$T/cargo.metadata" metadata ;;
+  nextest) echo "    Starting 2 tests across 1 binary" ;;
   *) echo "test result: ok. 1 passed; 0 failed" ;;
 esac
-DOCKER
-printf '#!/bin/sh\nexit 0\n' >"$T/bin/forgectl" # the hand run registers its build dir: never with a real one
-chmod +x "$T/bin/docker" "$T/bin/forgectl"
+CARGO
+printf '#!/bin/sh\nexit 0\n' >"$T/bin/forgectl" # the host run registers its build dir: never with a real one
+chmod +x "$T/bin/cargo" "$T/bin/forgectl"
 git -C "$W" add -A
-git -C "$W" commit -q -m "real hand run"
+git -C "$W" commit -q -m "real host run"
 L="$T/ledger.tsv"
 # ledger_is <row>...: the ledger holds exactly these rows, `job|check|seconds|how|result`, for HEAD and its tree. A
 # package run's seconds are its own, so its row says `s` there.
@@ -423,9 +421,10 @@ sed -e '/^export CI_LEDGER_JOB=packages$/d' -e 's/ start --job packages/ start/'
 cmp -s "$GP" "$T/defeat-job.sh" && fail "ledger defeat: the sed changed nothing"
 if ledger_case "$T/defeat-job.sh" 2>/dev/null; then fail "ledger defeat: the ledger case passed with no job name"; fi
 
-# ledger outcomes: the fake hand run again, which records nothing itself.
-cp "$T/fake-hand.sh" "$W/scripts/ci-image-hand-run.sh"
-git -C "$W" commit -q -am "fake hand run"
+# ledger outcomes: the fake host run again, which records nothing itself.
+cp "$T/cargo.metadata" "$T/bin/cargo"
+cp "$T/fake-hand.sh" "$W/scripts/host-run.sh"
+git -C "$W" commit -q -am "fake host run"
 outcome() { # outcome <exit code> [VAR=value...] -- <row>...: one job over alpha and forgectl
   local want=$1 envs=()
   shift
@@ -470,8 +469,8 @@ git -C "$W" commit -q -m docs
 LANE=docs outcome 2 -- "packages|package job: alpha forgectl|0|not-run|refused" || fail "ledger outcomes: docs"
 
 # Reuse (ci-tree-proofs-failed-only-reruns-and-closure-selection). The real scripts/gate-packages.sh,
-# scripts/gate-proofs.py, scripts/ci-image-hand-run.sh and ci/affected-packages.py run in a fixture workspace with a
-# fake `docker`, which runs the command here, and a stub `cargo`, which records every test binary it starts:
+# scripts/gate-proofs.py, scripts/host-run.sh and ci/affected-packages.py run in a fixture workspace with a fake
+# `rustc`, whose version is the toolchain, and a stub `cargo`, which records every test binary it starts:
 #   failed only — one of three binaries failed: the rerun starts that one and passes with reused=2, and the ledger holds
 #              one `reused` line per reused binary;
 #   whole package — a filter that would start a proven binary is not used, and a package with only passes stays out;
@@ -481,34 +480,22 @@ LANE=docs outcome 2 -- "packages|package job: alpha forgectl|0|not-run|refused" 
 #   selector — a branch that empties the closure in ci/affected-packages.py starts everything;
 #   full, switches — CI_FULL=1, CI_RERUN_FAILED_ONLY=off and CI_CLOSURE_SELECT=off;
 #   refused, killed — a run that did not finish proves nothing;
-#   image    — another CI image reuses nothing, and an image that changes during a job that reused a pass voids it;
+#   toolchain — another host toolchain reuses nothing, and one that changes during a job that reused a pass voids it;
 #   taken back — a pass is gone once the same binary fails on the same tree;
 #   no test  — a binary that holds no test is not started again and not counted;
 #   nextest  — the same rules under --runner nextest, which starts exactly the binaries with no pass.
 R="$T/reuse"
 mkdir -p "$R/bin"
 printf '#!/bin/sh\nexit 0\n' >"$R/bin/forgectl"
-cat >"$R/bin/docker" <<'DOCKER'
-#!/usr/bin/env bash
-if [ "$1" = image ]; then cat "$FAKE_IMAGE"; exit 0; fi
-shift
-envs=()
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --rm | --init) shift ;;
-    --pull | --network | --user | -w | -v) shift 2 ;;
-    -e) case "$2" in GATE_*=* | CI_*=*) envs+=("$2") ;; esac; shift 2 ;;
-    *) break ;;
-  esac
-done
-shift
-env "${envs[@]}" "$@"
-DOCKER
+cat >"$R/bin/rustc" <<'RUSTC'
+#!/bin/sh
+cat "$FAKE_TOOLCHAIN"
+RUSTC
 cat >"$R/bin/cargo" <<'CARGO'
 #!/usr/bin/env python3
 """The stub cargo. `metadata` prints the fixture's packages. A test run appends each binary it starts to STARTS, and its
 own arguments to CALLS. FAIL_BINS names the binaries that fail, KILL makes the run die after its first binary, and
-NEW_IMAGE changes the CI image during the run."""
+NEW_TOOLCHAIN changes the rustc version during the run."""
 import json, os, re, sys
 W, args = os.environ["FIXTURE"], sys.argv[1:]
 PK = {  # name: (directory, dependencies, metadata.ci, targets)
@@ -532,6 +519,9 @@ if args[0] == "metadata":
                     "dependencies": [{"name": x} for x in deps], "metadata": {"ci": ci} if ci else None})
     print(json.dumps({"packages": out, "workspace_root": W, "workspace_members": list(PK)}))
     sys.exit(0)
+if args == ["-V"]:
+    print("cargo 1.0.0")
+    sys.exit(0)
 if args == ["nextest", "--version"]:
     sys.exit(0)
 with open(os.environ["CALLS"], "a") as f:
@@ -554,7 +544,7 @@ for p in pkgs:
             continue
         picked.append((p, kind, name))
 picked.sort(key=lambda b: b[1] == "doc")
-deps = os.path.join(os.environ["HOME"], "tmp/monorepo-ci-user", os.path.basename(W), "target/debug/deps")
+deps = os.path.join(os.environ["CARGO_TARGET_DIR"], "debug/deps")
 os.makedirs(deps, exist_ok=True)
 full = sum(f"{p}/{name}" not in EMPTY for p, _, name in picked)
 if nextest:
@@ -580,8 +570,8 @@ for p, kind, name in picked:
         failed.append(f"-p {p} " + (f"--{kind}" if kind in ("lib", "doc") else f"--{kind} {name}"))
     if os.environ.get("KILL"):
         sys.exit(137)
-    if os.environ.get("NEW_IMAGE"):
-        open(os.environ["FAKE_IMAGE"], "w").write("sha256:" + os.environ["NEW_IMAGE"] + "\n")
+    if os.environ.get("NEW_TOOLCHAIN"):
+        open(os.environ["FAKE_TOOLCHAIN"], "w").write("rustc " + os.environ["NEW_TOOLCHAIN"] + "\n")
 if nextest:
     print(f"     Summary [   0.1s] {full} tests run: {full - len(failed)} passed, 0 skipped")
 elif failed:
@@ -589,7 +579,7 @@ elif failed:
           sep="\n", file=sys.stderr)
 sys.exit((100 if nextest else 101) if failed else 0)
 CARGO
-chmod +x "$R/bin/docker" "$R/bin/cargo" "$R/bin/forgectl"
+chmod +x "$R/bin/rustc" "$R/bin/cargo" "$R/bin/forgectl"
 cp "$R/bin/cargo" "$R/cargo.kept"
 
 # world [gate-packages.sh [gate-proofs.py [affected-packages.py]]]: a new fixture workspace and an empty proof store.
@@ -600,10 +590,11 @@ world() {
   cp "${1:-$GP}" "$F/scripts/gate-packages.sh"
   cp "${2:-$ROOT/scripts/gate-proofs.py}" "$F/scripts/gate-proofs.py"
   cp "${3:-$ROOT/ci/affected-packages.py}" "$F/ci/affected-packages.py"
-  cp "$ROOT/scripts/ci-image-hand-run.sh" "$ROOT/scripts/ci-waste.sh" "$F/scripts/"
+  cp "$ROOT/scripts/host-run.sh" "$ROOT/scripts/ci-waste.sh" "$F/scripts/"
   echo 'exit 0' >"$F/scripts/ci-gates.sh"
   cp "$W/ci/not-run-in-ci.sh" "$F/ci/"
   printf "ci:\n  profiles:\n    - name: docs\n      when_only: ['**/*.md', 'docs/**']\n" >"$F/.forgectl.yaml"
+  echo 'target/' >"$F/.gitignore"
   echo lock >"$F/Cargo.lock"
   echo data >"$F/data/table.txt"
   echo doc >"$F/docs/a.md"
@@ -616,7 +607,7 @@ world() {
   git -C "$F" config user.email t@t
   change base
   git -C "$F" checkout -q -b work
-  echo sha256:aaaa1111 >"$R/image"
+  echo "rustc aaaa1111" >"$R/toolchain"
   cp "$R/cargo.kept" "$R/bin/cargo"
 }
 change() { git -C "$F" add -A && git -C "$F" commit -q --allow-empty -m "$1"; }
@@ -630,7 +621,7 @@ job() {
   : >"$R/calls"
   rc=0
   (cd "$F" && env -u CI_TRUNK -u CI_BASE -u CI_FULL -u CI_LEDGER -u CI_RERUN_FAILED_ONLY -u CI_CLOSURE_SELECT \
-    PATH="$R/bin:$PATH" HOME="$R/home" FIXTURE="$F" STARTS="$R/starts" CALLS="$R/calls" FAKE_IMAGE="$R/image" \
+    PATH="$R/bin:$PATH" HOME="$R/home" FIXTURE="$F" STARTS="$R/starts" CALLS="$R/calls" FAKE_TOOLCHAIN="$R/toolchain" \
     CI_LEDGER_FILE="$R/ledger" MONOREPO_HAND_RUN_FLOOR_GB=0 "${envs[@]}" \
     timeout 60 bash scripts/gate-packages.sh --evidence "$R/ev" "$@" >"$T/out" 2>"$T/err" </dev/null) || rc=$?
   started=$(sort "$R/starts" | tr '\n' ' ')
@@ -760,12 +751,12 @@ is 4 "" refused 0 || fail "refused: $(show)"
 job -- alpha
 is 0 "alpha/one alpha/three alpha/two" pass 0 || fail "killed, refused: a binary was reused: $(show)"
 
-# image: another image starts everything. An image that changes during a job with a reused pass voids it.
-echo sha256:bbbb2222 >"$R/image"
+# toolchain: another one starts everything. One that changes during a job with a reused pass voids it.
+echo "rustc bbbb2222" >"$R/toolchain"
 job FAIL_BINS=alpha/two -- alpha
-is 1 "alpha/one alpha/three alpha/two" fail 0 || fail "image: $(show)"
-job NEW_IMAGE=cccc3333 -- alpha
-is 3 alpha/two void 2 || fail "image changed: $(show)"
+is 1 "alpha/one alpha/three alpha/two" fail 0 || fail "toolchain: $(show)"
+job NEW_TOOLCHAIN=cccc3333 -- alpha
+is 3 alpha/two void 2 || fail "toolchain changed: $(show)"
 
 # taken back: the full run fails a binary that had a pass on this tree, so the next run starts it.
 world
@@ -807,5 +798,5 @@ defeat closure ci/affected-packages.py \
   closure_case "mid/doc mid/mid"
 defeat reads scripts/gate-proofs.py 's/list\(ci\.get\("reads", \[\]\)\) \+ //' reads_case ""
 defeat unknown scripts/gate-proofs.py 's/^            if why:$/            if False:/' unknown_case ""
-echo "gate-packages-selftest: reuse ok (failed only, ledger, whole package, one run, closure, reads, unknown, lock, selector, full, switches, killed, refused, image, taken back, no test, nextest, four defeat runs)"
+echo "gate-packages-selftest: reuse ok (failed only, ledger, whole package, one run, closure, reads, unknown, lock, selector, full, switches, killed, refused, toolchain, taken back, no test, nextest, four defeat runs)"
 echo "gate-packages-selftest: ok (ledger, ledger outcomes, ledger defeat, docs, docs defeat, nextest, flaky, nextest failure, doc failure, nextest empty, no nextest, runner, doc defeat, skip defeat, flaky defeat, order, pass, cap, cap defeat, fast, failure, dirty, moved, defeat, no jq, tool, tool defeat, no package, refused ctl, fast refused, fail refused, empty, no pass, refused defeat, empty defeat)"
