@@ -151,7 +151,8 @@ impl PlanSharp {
 // Intent: workflow registration, the queue's run and a landing work for a project an agent made, with no operator step,
 //         and no project reaches another's workflows or attempts.
 // Approach: see the module text. flowd enforces the separation: the session is bound to the project.
-// Status: implemented, compile only, untested.
+// Status: implemented. `tests/forge_tenants.rs` registers, runs and lands through it with a test flowd. That flowd refuses
+//         one project's session another project is untested here.
 /// `project_plans.flowd` of the forge's file, checked.
 #[derive(Debug, Clone)]
 pub struct PlanFlowd {

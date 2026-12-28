@@ -23,7 +23,8 @@
 //         asset or control can reach a browser.
 // Approach: every rule is in `check`, which the API runs before it stores and the page runs again before it draws.
 //           The store is three files per project behind one lock. The board is drawn by Melt and framed by Platform.
-// Status: implemented, compile only, untested. It ran on the development host's demo, no test. Everything in it is
+// Status: implemented. `tests/forge_tenants.rs` tests that another organization reads and changes none of it. What it
+//         draws and refuses is untested, and ran on the development host's demo. Everything in it is
 //         deduced from canon, not decided by the owner, except the requirement itself.
 
 use std::collections::BTreeMap;

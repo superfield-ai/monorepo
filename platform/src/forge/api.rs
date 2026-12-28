@@ -9,7 +9,8 @@
 //           its scope. `src/forge_worker.rs` answers each id. `api_catalog.rs` lists the `Served` rows. A read is
 //           offered to members and to project readers. A command is offered to members only. To build a `Refused` row,
 //           give `forge_worker.rs` a real answer for its id and mark the row `Served`.
-// Status: implemented, compile only, untested. Every row but `Exists` is off until `PLATFORM_FORGE_CONFIG` is set.
+// Status: implemented. `tests/forge_tenants.rs` needs a case for every row, and tests that the row reaches no other
+//         organization. Every row but `Exists` is off until `PLATFORM_FORGE_CONFIG` is set.
 /// Whether an operation reads or commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {

@@ -15,7 +15,9 @@ use super::{Component, ForgeError, ProjectRef, Unsupported};
 //           decision 10, not written by the owner. The second is the operator's list in the forge configuration
 //           (`config::ForgeConfig::browser_role`), kept as an extra, optional source. `billing` alone, with no
 //           pairing checked on this request, never implies the reader role.
-// Status: implemented, compile only, untested. `src/forge_worker.rs` makes a `PairedBrowser` only after it has read
+// Status: implemented. `tests/forge_tenants.rs` tests that a paired browser reads its own organization's projects and no
+//         other's. A revoked pairing and the operator's list are untested. `src/forge_worker.rs` makes a
+//         `PairedBrowser` only after it has read
 //         in the database, on this request, that the address is the unrevoked pairing address of an agent that still
 //         has a tenant. No table holds a grant, and no API adds or removes one.
 /// Proof that the database said, on this request, that a browser's pairing address is held by a live agent of
