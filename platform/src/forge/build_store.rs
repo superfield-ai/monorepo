@@ -54,7 +54,8 @@ const PROGRAM_BUDGET: u64 = 32 << 30;
 //           guess. The state is files beside the store and not tables: the schema may not change while the forge is
 //           off, and a lost cache takes its records with it. Each tenant's store has one lock, and one worker process
 //           owns the directory. A sweep waits for the lock. An agent's call never does: it is told to try again.
-// Status: implemented, compile only, untested. Off until `build_store` is in the forge's configuration. The sweep
+// Status: implemented. `tests/forge_tenants.rs` tests that `stats` and `set_budget` are about the caller's own store.
+//         The rest is untested. Off until `build_store` is in the forge's configuration. The sweep
 //         (`src/forge_store.rs`) binds and frees. `stats` and `set_budget` have routes. `trunk_build` opens, closes
 //         and warms, only with `build_store.jobs`. A ticket's own builds are opened by nobody: flowd runs them, and it
 //         reports none to Platform, so `free` calls their commits never built.

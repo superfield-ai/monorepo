@@ -1,6 +1,7 @@
-//! A flowd for tests that run in another product (`platform/tests/forge_landing.rs`). It is never installed.
+//! A flowd for tests that run in another product (`platform/tests/forge_landing.rs`, `platform/tests/forge_tenants.rs`).
+//! It is never installed.
 //!
-//! Usage: `landing_test_flowd --dir <dir> --policy <policy.yaml> --seed-file <file> --key-id <rk-hex> --profile <protected|developer> --project <id>`
+//! Usage: `landing_test_flowd --dir <dir> --policy <policy.yaml> --seed-file <file> --key-id <rk-hex> --profile <protected|developer> [--project <id>]`
 //!
 //! Real here: the policy loader, the durable store, the attempt engine with its private clone and its worktrees, the
 //! sessions, the receipt signer, gRPC over TLS, and the v1 gate socket with its policy check.
@@ -12,6 +13,9 @@
 //! It writes into `--dir`: `ca.crt`, `executor.token` (a session that runs attempts), `plan.token` (a session that
 //! registers workflows and reads attempts) and the socket `gate.sock`. Then it prints `ready <https address>` on
 //! stdout. It ends when its stdin closes, so it never outlives the test that started it.
+//!
+//! With `--project` both sessions are bound to that project. Without it both are parents that delegate one session for
+//! each project, as flowd's `hosted_projects` rule wants.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -97,7 +101,7 @@ fn run() -> Result<(), String> {
             .ok_or(format!("{name} is required"))
     };
     let dir = PathBuf::from(arg("--dir")?);
-    let project = arg("--project")?;
+    let project = given.get("--project").cloned();
     let profile = match arg("--profile")?.as_str() {
         "protected" => InstallProfile::Protected,
         "developer" => InstallProfile::Developer,
@@ -145,8 +149,12 @@ fn run() -> Result<(), String> {
             .enroll_controller(
                 admin.as_str(),
                 session,
-                actions.iter().map(|a| a.to_string()).collect(),
-                Some(project.clone()),
+                actions
+                    .iter()
+                    .chain(project.is_none().then_some(&"session.delegate"))
+                    .map(|a| a.to_string())
+                    .collect(),
+                project.clone(),
                 Default::default(),
                 true,
                 3600,
@@ -191,7 +199,8 @@ fn run() -> Result<(), String> {
     })
 }
 
-/// flowd's v1 socket, whose policy grants this uid `merge-feature`: a landing asks it before trunk moves.
+/// flowd's v1 socket, whose policy grants this uid `merge-feature` and `force-close`: a landing asks it before trunk moves,
+/// and so does the close of a ticket whose work is on trunk.
 fn gate_socket(dir: &Path) -> Result<(), String> {
     let socket = dir.join("gate.sock");
     let listener = forge_flowd::server::bind(&socket).map_err(|e| format!("gate socket: {e:?}"))?;
@@ -208,7 +217,7 @@ fn gate_socket(dir: &Path) -> Result<(), String> {
             // SAFETY: getuid cannot fail and touches no memory.
             uid: unsafe { libc::getuid() },
             project: "*".to_string(),
-            commands: vec!["merge-feature".to_string()],
+            commands: vec!["merge-feature".to_string(), "force-close".to_string()],
             expires_at: None,
             features: vec!["*".to_string()],
         }],

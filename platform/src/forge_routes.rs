@@ -37,7 +37,8 @@ const MAX_PARAM: usize = 512;
 // Intent: agents act by API, and humans read four pages in a paired browser.
 // Approach: the routes are the rows of `forge::api::OPERATIONS`, so the table, the routes and the catalog cannot
 //           disagree. A page is one worker operation that answers a whole document.
-// Status: implemented, compile only, untested. A new operation needs a row there and an arm in `forge_worker.rs`, and
+// Status: implemented. `tests/forge_tenants.rs` sends every operation and opens every page, as the owner and as another
+//         organization. A new operation needs a row there, an arm in `forge_worker.rs` and a case in that test, and
 //         nothing here.
 /// Add the forge's routes, when it is on.
 pub fn routes(mut router: Router, api: &Arc<Api>) -> Router {
